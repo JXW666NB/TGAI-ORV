@@ -1120,8 +1120,42 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
                 aux_terms.append((_f * _P).sum() * _aux_a)
         return mo.reshape(B, Tlen, d)
 
-    if cfg.get("attn_res"):
-        # 与 CLI.forward_logits 的 attn_res 分支同一个实现（不复制第二份）
+    _ar_legacy = os.environ.get("TG_ATTNRES_CKPT_LEGACY", "").strip().lower() in ("1", "true", "on", "yes")
+    if cfg.get("attn_res") and use_ckpt and not _ar_legacy:
+        # ★ 2026-12-04（3B 断崖修复）：残差数学（block_attn_res）**必须在 checkpoint 内**。
+        #   旧实现把 res 数学放在 AR.run_attn_res_layers 外层，重算只覆盖 attn/mlp 本体
+        #   ⇒ 整栈残差图保留（O(L²)）。实测 4090 48GB / 50L：42.69 GiB / 2.56 s → 35.91 / 0.55。
+        #   新实现：attn 半段 = res + attn（一个 checkpoint，输入 partial + 已完成 blocks）；
+        #           mlp 半段 = res + mlp（另一个 checkpoint，输入 new_partial + blocks）。
+        AR = CLI._attnres_module()
+        _bs = int(cfg.get("attn_res_block", 4) or 4)
+        _blocks = []
+        for Li, L in enumerate(P["layers"]):
+            kind = kinds[Li]
+            counts["csa" if kind == "csa" else "global"] += 1
+            _do_ckpt = use_ckpt and (_ckpt_lim <= 0 or Li < _ckpt_lim)
+
+            def _f_attn(partial, *blk, Li=Li, L=L, kind=kind):
+                h = AR.block_attn_res(list(blk), partial, L["res_w_attn"], L["res_gn_attn"])
+                return partial + _attn_half(h, Li, L, kind)
+
+            xs = (x,) + tuple(_blocks)
+            newp = (CLI._checkpoint_layer_multi(_f_attn, xs) if _do_ckpt
+                    else _f_attn(*xs))
+            if (Li + 1) % _bs == 0:
+                _blocks.append(newp)
+
+            def _f_mlp(newp, *blk, Li=Li, L=L):
+                h = AR.block_attn_res(list(blk), newp, L["res_w_mlp"], L["res_gn_mlp"])
+                return _mlp_half(h, Li, L)
+
+            xs2 = (newp,) + tuple(_blocks)
+            m = (CLI._checkpoint_layer_multi(_f_mlp, xs2) if _do_ckpt
+                 else _f_mlp(*xs2))
+            x = newp + m
+    elif cfg.get("attn_res"):
+        # 旧路径：res 数学在 checkpoint 外（小模型上更快：24L 0.46s vs 新路径 0.59s）；
+        # 大模型会保留整栈残差图（O(L²)），仅在小模型或 TG_ATTNRES_CKPT_LEGACY=1 时使用。
         AR = CLI._attnres_module()
         _bs = int(cfg.get("attn_res_block", 4) or 4)
         _layers = []

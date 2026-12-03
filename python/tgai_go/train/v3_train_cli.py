@@ -792,6 +792,45 @@ def _checkpoint_layer(fn, x):
     return res
 
 
+def _checkpoint_layer_multi(fn, xs):
+    """多输入版本的 `_checkpoint_layer`：`fn(*xs)` → 单个张量。
+
+    2026-12-04：AttnRes 的残差数学（block_attn_res）必须在重算范围内，
+    否则整栈残差图会全保留（实测 50L：42.69→35.91 GiB、2.56→0.55 s/step）。
+    输入是一组张量（partial + 已完成的 block 列表），反向时整层重跑。
+    """
+    Tn = T.Tensor
+    if not xs:
+        return fn(*xs)
+    for x in xs:
+        if not isinstance(x, Tn) or not x.requires_grad:
+            return fn(*xs)
+    out = fn(*[x.detach() for x in xs])
+    res = Tn._from_gpu(out._gpu, requires_grad=True, _parents=tuple(xs))
+
+    def bw(g, grads):
+        sub = fn(*xs)
+        saved = [(x._parents, x._backward) for x in xs]
+        for x in xs:
+            x._parents = ()
+            x._backward = None
+            x.grad = None
+        try:
+            sub.backward(g)
+        finally:
+            for x, (p, b) in zip(xs, saved):
+                x._parents, x._backward = p, b
+        from . import _acc as _acc_fn
+        for x in xs:
+            if x.grad is not None:
+                _acc_fn(grads, x, x.grad._gpu)
+                x.grad = None
+
+    res._backward = bw
+    bw._is_checkpoint = True
+    return res
+
+
 def forward_logits(P, cfg, kinds, plan, cos, sin, ids, opts=None,
                    counts=None, state=None):
     """整栈前向 → `logits (T, vocab)`。**训练步与对拍脚本共用这一条**。
