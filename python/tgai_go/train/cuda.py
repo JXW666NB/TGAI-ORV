@@ -18,6 +18,38 @@ from __future__ import annotations
 import glob
 import ctypes
 import os
+
+# ---- 分配器诊断（TG_ALLOC_DEBUG=1 时退出打印；默认只增计数器）----
+_ALLOC_DBG = {"alloc": 0, "alloc_us": 0.0, "trims": 0, "shed": 0,
+              "allocfail": 0, "near": 0, "poolhit": 0, "poolmiss": 0,
+              "trims": 0, "empty_cache": 0, "take": 0, "hist": {}, "cap_gib": 0.0}
+try:
+    import atexit as _atexit
+    import time as _time_mod
+
+    def _alloc_dbg_dump():
+        if not os.environ.get("TG_ALLOC_DEBUG"):
+            return
+        d = _ALLOC_DBG
+        print("[alloc-dbg] alloc=%d alloc_ms=%.1f trims=%d shed=%d allocfail=%d near=%d cap=%.1fGiB"
+              % (d["alloc"], d["alloc_us"] / 1000.0, d["trims"], d["shed"],
+                 d["allocfail"], d["near"], d.get("cap_gib", 0.0)), flush=True)
+        pool = d.get("pool")
+        if pool is not None:
+            try:
+                st = pool.pool_stats()
+                mt = st.get("miss_top") or []
+                print("[alloc-dbg] pool hits=%s misses=%s trims=%s live=%.2fGiB cached=%.2fGiB"
+                      % (st.get("hits"), st.get("misses"), st.get("trims"),
+                         st.get("live_bytes", 0) / (1024 ** 3), st.get("cached_bytes", 0) / (1024 ** 3)),
+                      flush=True)
+                print("[alloc-dbg] miss_top: " + ", ".join("%.1fMiB x%s" % (sz / 1048576.0, n) for sz, n in mt[:10]), flush=True)
+            except Exception as ex:  # noqa: BLE001
+                print("[alloc-dbg] pool_stats err:", ex, flush=True)
+
+    _atexit.register(_alloc_dbg_dump)
+except Exception:  # noqa: BLE001
+    pass
 import re
 import sys
 import time
@@ -5057,6 +5089,7 @@ class CudaRuntime:
             return
 
     def empty_cache(self):
+        _ALLOC_DBG['empty_cache'] = _ALLOC_DBG.get('empty_cache', 0) + 1
         """同步默认流，然后把池里的空闲块真正 cuMemFree。不影响还活着的张量。"""
         if not self._pool_free:
             self._pool_cached_bytes = 0
@@ -5184,9 +5217,16 @@ class CudaRuntime:
         return rec[1]
 
     def _pool_take(self, bucket):
+        """从池里取一块**精确尺寸**的空闲显存（返回 (ptr, size)，失败 (0,0)）。
+
+        2026-12-04：曾试过"借用更大的空闲块"，实测会把峰值抬高 ~1.5 GiB 并导致
+        2.86B 模型 OOM，已回退。要治碎片化应该做 split/merge + 根指针引用计数，
+        而不是整块借用。
+        """
+        _ALLOC_DBG['take'] = _ALLOC_DBG.get('take', 0) + 1
         chain = self._pool_free.get(bucket)
         if not chain:
-            return 0
+            return 0, 0
         node = chain.pop()
         if not chain:
             del self._pool_free[bucket]
@@ -5196,8 +5236,8 @@ class CudaRuntime:
         if isinstance(node, tuple):
             ptr, ev = node
             self._pool_ev_spare.append(ev)
-            return int(ptr)
-        return int(node)
+            return int(ptr), int(bucket)
+        return int(node), int(bucket)
 
     def _pool_ev_acquire(self):
         """从备用池取一个 CUDA event；没有就新建。
@@ -5258,6 +5298,8 @@ class CudaRuntime:
         cap = total - reserve
         self._pool_cap = max(8 << 30, min(cap, total - (1 << 30)))
         self._pool_cap_adapted = True            # 成功才置位
+        _ALLOC_DBG["cap_gib"] = self._pool_cap / (1024 ** 3)
+        _ALLOC_DBG["pool"] = self
         # 便于排查：只在 TG_POOL_DEBUG 下打印，避免污染正常日志
         if os.environ.get("TG_POOL_DEBUG"):
             print("[pool] 自适应池上限 %.1f GiB（设备总量 %.1f GiB）"
@@ -5281,7 +5323,9 @@ class CudaRuntime:
         if self.cu is None:
             return
         if self._pool_cached_bytes + int(size) > self._pool_cap:
+            _ALLOC_DBG['trims'] += 1
             self._pool_trim_to(self._pool_cap)
+        
         if self._lfast is None:
             self._lfast = _launch_fast_enabled()
         if self._lfast:
@@ -5396,6 +5440,7 @@ class CudaRuntime:
             self._pool_trimming = False
 
     def _pool_trim_to(self, limit, sync=True):
+        _ALLOC_DBG['trims'] += 1
         """从最小的空闲块开始真正释放，直到缓存不超过 limit。sync 时先等默认流。"""
         if self._pool_frozen():
             return
@@ -5709,7 +5754,7 @@ class CudaRuntime:
             ap = self._arena_alloc(bucket)
             if ap:
                 return ap
-        ptr = self._pool_take(bucket)
+        ptr, _ = self._pool_take(bucket)
         if not ptr and not self._alloc_retry and not self._capturing:
             # ★ 这里原来的判据是**硬编码 12.2 GiB**：一旦 live+cached 超过它就
             #   cuCtxSynchronize() + 释放缓存。工作集本来就 13 GiB 左右，于是**每次未命中
@@ -5725,9 +5770,13 @@ class CudaRuntime:
             #   做不到判断时（总量未知）保持原行为，绝不牺牲 OOM 兜底。
             tot = self._device_total_bytes()
             _occupied = int(self._pool_live_bytes + self._pool_cached_bytes)
-            _near = (tot <= 0) or (_occupied + int(bucket) > int(tot * 0.88))
+            _near = (tot <= 0) or (_occupied + int(bucket) >
+                                    int(tot - float(os.environ.get("TG_ALLOC_GUARD_GIB", "1.0")) * (1 << 30)))
+            if _near:
+                _ALLOC_DBG['near'] += 1
             free_b = self.free_device_bytes() if _near else None
             if free_b is not None and free_b < need and self._pool_cached_bytes:
+                _ALLOC_DBG['shed'] += 1
                 self._alloc_retry = True
                 try:
                     self._activate()
@@ -5735,7 +5784,7 @@ class CudaRuntime:
                     # 这里是**分配失败**的兜底路径（且上面已整设备同步过），
                     # 所以显式要求 trim。主动 trim 已从 free() 移除，见 _pool_shed_ready 文档。
                     self._pool_shed_ready(force=True)
-                    ptr = self._pool_take(bucket)
+                    ptr, _ = self._pool_take(bucket)
                 finally:
                     self._alloc_retry = False
         got = bucket
@@ -5744,6 +5793,7 @@ class CudaRuntime:
                 self._pool_free.setdefault(got, []).append(ptr)
                 self._pool_cached_bytes += int(got)
                 raise CudaError("空闲链上的块仍被活张量占用: 0x%x" % int(ptr) + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+            _ALLOC_DBG['poolhit'] += 1
             self._pool_hits += 1
             self._pool_checkout(ptr, got)
             return ptr
@@ -5762,9 +5812,13 @@ class CudaRuntime:
         # 只有真正要向驱动要内存时才需要设上下文；池命中那条路一个 CUDA API 都不调。
         self._activate()
         raw = ctypes.c_uint64()
+        _t_alloc = _time_mod.perf_counter()
         rc = self.cu.cuMemAlloc(ctypes.byref(raw), ctypes.c_size_t(bucket))
+        _ALLOC_DBG['alloc'] += 1
+        _ALLOC_DBG['alloc_us'] += (_time_mod.perf_counter() - _t_alloc) * 1e6
         if rc != 0 and self._pool_free:
             # 池里是别的尺寸。先还给驱动再试一次，避免「缓存着不用的块」把活张量挤到 OOM。
+            _ALLOC_DBG['allocfail'] += 1
             self.empty_cache()
             raw = ctypes.c_uint64()
             rc = self.cu.cuMemAlloc(ctypes.byref(raw), ctypes.c_size_t(bucket))
@@ -5774,6 +5828,7 @@ class CudaRuntime:
             raise CudaError("cuMemAlloc 返回空指针" + "。修法：调小 batch/seq，或开梯度检查点（cfg[GRAD_CKPT]=True）；也可设 TG_POOL_GB 限制池上限")
 
         ptr = int(raw.value)
+        _ALLOC_DBG['poolmiss'] += 1
         self._pool_misses += 1
         self._pool_miss_hist[bucket] = self._pool_miss_hist.get(bucket, 0) + 1
         self._pool_checkout(ptr, bucket)
