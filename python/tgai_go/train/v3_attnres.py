@@ -105,3 +105,73 @@ def run_attn_res_layers(x, layers, attn_res, mlp_res, block_size=2):
         h = block_attn_res(blocks, partial, w, gw)
         partial = partial + mlp_part(h)
     return partial
+
+def block_attn_res_fast(blocks, partial_block, w, norm_w, eps=1e-6):
+    """与 `block_attn_res` 数学等价、少 2/3 算子的实现（2026-12-04）。
+
+    原实现每块要 `rms_norm` = (x/d)*γ 两趟整张量运算，再做 `@w`；
+    这里把 γ 和 w 预组合成 u=γ·w，打分变成 `(t @ u) / d`：
+        sum_d(rms_norm(t,γ)*w) == (sum_d(t*γ*w)) / sqrt(mean(t²)+eps)
+    d 只用「平方均值 + 加 eps + sqrt」三步拿到。梯度仍按同一公式反传
+    （d 依赖 t，参与求导，和 rms_norm 一致）。
+
+    blocks：已完成 block 的 [B,T,D] 列表；partial_block：当前部分和。
+    w/γ：本层 res 伪查询与 RMSNorm 权重。
+    """
+    import tgai_go.train as T
+
+    blocks = list(blocks)
+    if not blocks:
+        return partial_block
+    D = int(partial_block.shape[-1])
+    B, Tn = int(partial_block.shape[0]), int(partial_block.shape[1])
+    R = B * Tn
+    u = (norm_w * w).reshape(D, 1)
+
+    def _logit(t):
+        d = ((t * t).mean(-1, keepdim=True) + eps).sqrt()
+        return (t.reshape(R, D) @ u).reshape(B, Tn) / d.reshape(B, Tn)
+
+    Vs = blocks + [partial_block]
+    lg = [_logit(t) for t in Vs]
+    es = [x.exp() for x in lg]
+    ssum = es[0]
+    for e in es[1:]:
+        ssum = ssum + e
+    out = None
+    for e, V_t in zip(es, Vs):
+        term = (e / ssum).reshape(B, Tn, 1) * V_t
+        out = term if out is None else out + term
+    return out
+
+def block_attn_res_cat(blocks, partial_block, w, norm_w, eps=1e-6):
+    """cat 向量化版：把 n 个 block + partial 拼成一个张量，全套打分恒定 ~7 个算子。
+
+    2026-12-04：逐 block 实现在 4090 上要 ~4.8 ms/次（13 blocks），而 PyT 用
+    stack+einsum 只要几个算子。ORV 的 CUDA `stack` 未实现，但 `cat` 有（含反向），
+    B=1 时沿 dim0 拼接等价于多 batch 拼行，可直接做整批 matmul / softmax / 加权和。
+    数学与 `block_attn_res` 完全一致（logit = (t@(γ·w))/sqrt(mean(t²)+eps)）。
+
+    B>1 时保守回退到逐块 fast 实现（保持正确性优先）。
+    """
+    import tgai_go.train as T
+
+    blocks = list(blocks)
+    if not blocks:
+        return partial_block
+    if int(partial_block.shape[0]) != 1:
+        return block_attn_res_fast(blocks, partial_block, w, norm_w, eps)
+    D = int(partial_block.shape[-1])
+    Tn = int(partial_block.shape[1])
+    Vs = blocks + [partial_block]
+    NB = len(Vs)
+    V = T.cat(Vs, dim=0)                                  # [NB, Tn, D]
+    u = (norm_w * w).reshape(D, 1)
+    lg = (V.reshape(NB * Tn, D) @ u).reshape(NB, Tn)
+    d = ((V * V).mean(-1, keepdim=True) + eps).sqrt().reshape(NB, Tn)
+    lg = lg / d
+    es = lg.exp()
+    ssum = es.sum(axis=0)                                 # (Tn,)
+    p = es / ssum
+    out = (p.reshape(NB, Tn, 1) * V).sum(axis=0)          # (Tn, D)
+    return out.reshape(1, Tn, D)

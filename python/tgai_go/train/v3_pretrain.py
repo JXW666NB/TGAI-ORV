@@ -1136,7 +1136,8 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
             _do_ckpt = use_ckpt and (_ckpt_lim <= 0 or Li < _ckpt_lim)
 
             def _f_attn(partial, *blk, Li=Li, L=L, kind=kind):
-                h = AR.block_attn_res(list(blk), partial, L["res_w_attn"], L["res_gn_attn"])
+                h = AR.block_attn_res_cat(list(blk), partial,
+                                           L["res_w_attn"], L["res_gn_attn"])
                 return partial + _attn_half(h, Li, L, kind)
 
             xs = (x,) + tuple(_blocks)
@@ -1146,7 +1147,8 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
                 _blocks.append(newp)
 
             def _f_mlp(newp, *blk, Li=Li, L=L):
-                h = AR.block_attn_res(list(blk), newp, L["res_w_mlp"], L["res_gn_mlp"])
+                h = AR.block_attn_res_cat(list(blk), newp,
+                                           L["res_w_mlp"], L["res_gn_mlp"])
                 return _mlp_half(h, Li, L)
 
             xs2 = (newp,) + tuple(_blocks)
