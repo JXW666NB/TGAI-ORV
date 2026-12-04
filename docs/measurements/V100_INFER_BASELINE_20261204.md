@@ -51,3 +51,18 @@ cmd = [r"C:\Python311\python.exe", "-u", r"D:\tgai\TGAI-GO-wt\tgai_server.py",
 - 同一机器、同一模型、同一 prompt 集、同一采样参数；
 - 指标：TTFT、decode tok/s、端到端 tok/s、并发聚合吞吐（batch=1/2/4/8）、显存峰值、首 token 前 CPU 时间；
 - 每个升级项都必须先记录**改动前基线**，并用同一脚本复测（脚本：`_review/_v100_bench2.py`）。
+
+## 并发与扩展性（2026-12-04 实测，验收 harness `bench/infer/bench_serving.py`）
+
+| 并发 | 聚合吞吐 | TTFT p50 | TTFT p95 | 单请求 p95 |
+|---:|---:|---:|---:|---:|
+| 1 | 82.3 tok/s | 0.188 s | 0.188 s | 1.15 s |
+| 4 | 80.5 tok/s | 1.820 s | 2.375 s | 3.34 s |
+| 8 | 77.2 tok/s | 4.048 s | 6.799 s | 7.77 s |
+
+- **聚合吞吐不随并发增长（≈1.0×）**，但 **TTFT 随并发线性恶化**（C=8 p95 6.8 s）。
+- KV 槽池 POOL=4 vs POOL=8：吞吐相同（100.8 vs 99.4 tok/s）、显存相同（13.7 GiB）⇒ 加槽无效。
+- 结论：单序列 decode 是**权重带宽瓶颈**（3.0B fp16 权重 5.65 GiB/token，V100 上限 ≈159 tok/s，实测 ~63% 效率），
+  并发只能排队。企业级吞吐必须做 **batched decode / continuous batching**（规格见
+  `docs/design/GO_BATCHED_DECODE_SPEC.md`）。
+
