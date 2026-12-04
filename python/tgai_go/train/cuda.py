@@ -25,8 +25,23 @@ _ALLOC_DBG = {"alloc": 0, "alloc_us": 0.0, "trims": 0, "shed": 0,
               "allocfail": 0, "near": 0, "poolhit": 0, "poolmiss": 0,
               "trims": 0, "empty_cache": 0, "take": 0, "hist": {}, "cap_gib": 0.0}
 
+# ---- 调用点归因（TG_LAUNCH_TRACE=1；只统计前 5 万次，开销可忽略）----
+_LAUNCH_TRACE = {"site": {}, "n": 0, "limit": 50000}
+try:
+    def _launch_trace_dump():
+        if not os.environ.get("TG_LAUNCH_TRACE"):
+            return
+        d = _LAUNCH_TRACE["site"]
+        top = sorted(d.items(), key=lambda kv: -kv[1])[:20]
+        msg = "[launch-trace] sites=%d launches=%d\n" % (len(d), _LAUNCH_TRACE["n"])
+        for k, v in top:
+            msg += "  %7d  %s\n" % (v, k)
+        os.write(1, msg.encode("utf-8", "replace"))
+    _atexit.register(_launch_trace_dump)
+except Exception:  # noqa: BLE001
+    pass
 # ---- launch 计数（TG_LAUNCH_STATS=1 时退出打印；默认零成本自增）----
-_LAUNCH_DBG = {"n": 0}
+_LAUNCH_DBG = {"n": 0, "by_name": {}}
 try:
     def _launch_dbg_dump():
         if not os.environ.get("TG_LAUNCH_STATS"):
@@ -5160,6 +5175,17 @@ class CudaRuntime:
         except Exception:                    # noqa: BLE001 - 老版本没有这个字段
             self._pool_miss_hist = {}
 
+    def launch_stats(self):
+
+        """kernel 发射计数（TG_LAUNCH_STATS 用）。"""
+
+        d = _LAUNCH_DBG
+
+        return {"n": int(d["n"]),
+
+                "by_name": dict(d.get("by_name") or {})}
+
+
     def pool_stats(self):
         """命中 / 未命中 / 当前占用 / 池峰值。占用 = 活张量 + 池中空闲块。
 
@@ -6164,6 +6190,16 @@ class CudaRuntime:
         选择，函数的其它行为（参数模板、捕获路径、计数）完全不变。
         """
         _LAUNCH_DBG['n'] += 1
+        if os.environ.get("TG_LAUNCH_STATS"):
+            _bn = _LAUNCH_DBG["by_name"]
+            _bn[name] = _bn.get(name, 0) + 1
+        if os.environ.get("TG_LAUNCH_TRACE") and _LAUNCH_TRACE["n"] < _LAUNCH_TRACE["limit"]:
+            import traceback as _tb
+            _LAUNCH_TRACE["n"] += 1
+            _fr = _tb.extract_stack(limit=7)[:-1]
+            _key = "<-".join(f.name for f in reversed(_fr[-4:]))
+            _site = _LAUNCH_TRACE["site"]
+            _site[_key] = _site.get(_key, 0) + 1
         self._activate()
         st = self._stream if stream is None else stream
         if self._capturing and name == "adamw_update" and module is None:

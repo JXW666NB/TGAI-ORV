@@ -1893,6 +1893,10 @@ def main(argv=None):
         return {str(k): np.asarray(v, np.float32).astype(float).tolist()
                 for k, v in _moe_state["bias"].items()}
     try:
+        try:
+            _LC0 = rt.launch_stats()["n"] if os.environ.get("TG_LAUNCH_STATS") else 0
+        except Exception:  # noqa: BLE001
+            _LC0 = 0
         for step in range(start_step, stop_step):
             lr = sched.step()
             t0 = _now()
@@ -2190,10 +2194,12 @@ def main(argv=None):
               % (_prefix, int(step) + 1, _world, _dp.backend), flush=True)
     if os.environ.get("TG_LAUNCH_STATS"):
         try:
-            from . import cuda as _cuda_mod
-            _n = int(_cuda_mod._LAUNCH_DBG["n"])
-            _msg = ("[launch-dbg] kernel_launches=%d steps=%d per_step=%.1f\n"
-                    % (_n, int(a.steps), _n / float(max(1, int(a.steps)))))
+            _st = rt.launch_stats()
+            _per = (_st["n"] - int(globals().get("_LC0", 0))) / float(max(1, int(step) + 1 - start_step))
+            _top = sorted((_st.get("by_name") or {}).items(), key=lambda kv: -kv[1])[:15]
+            _msg = ("[launch-dbg] total=%d per_step=%.1f | top(kernel:count): %s\n"
+                    % (_st["n"], _per,
+                       ", ".join("%s:%d" % (k, v) for k, v in _top)))
         except Exception as _e:  # noqa: BLE001
             _msg = "[launch-dbg] error: %r\n" % (_e,)
         os.write(1, _msg.encode("utf-8", "replace"))
