@@ -43,7 +43,8 @@ class Int8AdamWGpu(object):
         self.wd = float(weight_decay)
         self.block = int(block)
         self.state = str(state)
-        if self.state not in ("m8v16", "int8"):
+        self._sqrt_v = (self.state == "int8sqrt")
+        if self.state not in ("m8v16", "int8", "int8sqrt"):
             raise ValueError("state 只能是 'm8v16'（推荐）或 'int8'（实测发散）"
                              % () + "。修法：用 state='m8v16'")
         if self.block <= 0 or self.block % 32 != 0:
@@ -111,7 +112,8 @@ class Int8AdamWGpu(object):
         else:
             rt.adamw_multi_int8(ents, self.b1, 1.0 - self.b1, self.b2,
                                 1.0 - self.b2, self.lr, self.lr * self.wd,
-                                self.eps, bc1, bc2, self.block, grad_scale=gs)
+                                self.eps, bc1, bc2, self.block, grad_scale=gs,
+                                sqrt_v=getattr(self, "_sqrt_v", False))
         # 参数变了 ⇒ fp16 权重影子作废（同 Fp16MomAdamW 的处理）
         try:
             rt.f16_cache_clear()

@@ -1367,7 +1367,7 @@ def build_arg_parser():
     g.add_argument("--wd", type=float, default=0.1, help="AdamW weight decay（参考实现 0.1）")
     g.add_argument("--opt", default="adamw",
                    choices=["adamw", "muon", "fp16mom", "adafactor", "int8", "int8gpu",
-                            "int8offload"],
+                            "int8offload", "int8sqrt"],
                    help="优化器。状态显存（每参数）：adamw 8B / muon(fp16 动量) 2B / fp16mom 4B "
                         "/ adafactor 因子化 O(n+m) / int8 约 1-2B / int8gpu 2.1-3.1B（GPU 侧）"
                         "/ int8offload 2.125B（状态放主机内存，单卡大模型用）。"
@@ -1679,6 +1679,18 @@ def main(argv=None):
         print("[int8offload] 状态常驻主机 %.2f GiB（%.3f 字节/参数），chunk=%d MiB(≈%.1fM 参数)"
               % (opt.host_bytes() / (1024 ** 3), opt.bytes_per_param(),
                  _cmb, _cpp / 1e6), flush=True)
+    elif a.opt == "int8sqrt":
+        # ★ 2026-12-04 实验路径：m/v 都用**平方根域** int8（2.125 B/参数）。
+        #   目标：修掉纯 int8 的 v 下溢发散，比 m8v16 省约 0.94 B/参数。
+        if not getattr(a, "allow_lossy_int8", False):
+            raise SystemExit("--opt int8sqrt 是量化有损路径：请显式加 --allow-lossy-int8")
+        from tgai_go.train.int8_adamw_gpu import Int8AdamWGpu
+        opt = Int8AdamWGpu(params, lr=float(a.lr),
+                           betas=(float(a.beta1), float(a.beta2)),
+                           eps=float(a.eps), weight_decay=float(a.wd),
+                           block=64, state="int8sqrt")
+        print("[int8sqrt] m/v 均 sqrt 域 int8，%.3f 字节/参数"
+              % opt.bytes_per_param(), flush=True)
     elif a.opt == "fp16mom":
         from tgai_go.train.opt_fp16mv import Fp16MomAdamW
         # ★ 2026-11-19 修「默认值陷阱」：`fp16` 存二阶动量必然下溢 ——

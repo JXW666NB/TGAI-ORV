@@ -2868,7 +2868,11 @@ extern "C" __global__ void adamw_multi_int8(
          物理上先 scale 再读 g[i] 与本式**同为一次 mul.rn**，故逐位等价；
          省掉裁剪那一趟 读+写 6.8 GB。 */
       float gi = g[i] * grad_scale;
-      m = (float)mq[i] * sm;
+      {
+        /* m 存 signed-sqrt 域：m = q·|q|·scale */
+        float _qmv = (float)mq[i];
+        m = _qmv * fabsf(_qmv) * sm;
+      }
       v = (float)vq[i] * sv;
       m = b1 * m + omb1 * gi;
       v = b2 * v + omb2 * gi * gi;
@@ -2888,12 +2892,13 @@ extern "C" __global__ void adamw_multi_int8(
     amx_m = fmaxf(amx_m, __shfl_xor_sync(0xffffffffu, amx_m, o));
     amx_v = fmaxf(amx_v, __shfl_xor_sync(0xffffffffu, amx_v, o));
   }
-  float nsm = amx_m > 0.f ? amx_m / 127.f : 1.f;
+  /* m 存 signed-sqrt 域：scale=(sqrt(max)/127)² = max/16129 */
+  float nsm = amx_m > 0.f ? amx_m / 16129.f : 0.f;
   float nsv = amx_v > 0.f ? amx_v / 127.f : 1.f;
   /* ★ 2026-12-04：量化改成「乘倒数」，去掉每元素两次 float 除法。
      1.5B 参数一步约 3e9 次除法，实测让 int8 状态比 m8v16 慢 74%（0.638 vs 0.366 s）。
      倒数只在每线程算一次（1/nsm、1/nsv），逐元素用 __float2int_rn 直接量化。 */
-  float rsm = 1.f / nsm;
+  float rsm = amx_m > 0.f ? 127.f / sqrtf(amx_m) : 0.f;
   float rsv = 1.f / nsv;
   if (lane == 0) {
     msk[nb_in] = nsm;
@@ -2902,10 +2907,109 @@ extern "C" __global__ void adamw_multi_int8(
   for (int k = 0; k < per; ++k) {
     long i = i0 + lane + k * 32;
     if (i < n) {
-      float q1 = mv[k] * rsm;
+      float q1 = sqrtf(fabsf(mv[k])) * rsm * (mv[k] < 0.f ? -1.f : 1.f);
       float q2 = vv[k] * rsv;
       q1 = q1 > 127.f ? 127.f : (q1 < -127.f ? -127.f : q1);
       q2 = q2 > 127.f ? 127.f : (q2 < -127.f ? -127.f : q2);
+      mq[i] = (signed char)__float2int_rn(q1);
+      vq[i] = (signed char)__float2int_rn(q2);
+    }
+  }
+}
+
+extern "C" __global__ void adamw_multi_i8sqrt(
+    const unsigned long long* ps, const unsigned long long* gs,
+    const unsigned long long* mqs, const unsigned long long* vqs,
+    const unsigned long long* mss, const unsigned long long* vss,
+    const int* sizes, const int* boffs, int n_tensors, int block,
+    float b1, float omb1, float b2, float omb2,
+    float lr, float wd_lr, float eps, float bc1, float bc2,
+    float grad_scale) {
+  int gw = ((int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x) >> 5;
+  int lane = (int)threadIdx.x & 31;
+  int per = block / 32;                     /* 每线程负责几个元素 */
+  if (per < 1) per = 1;
+  if (per > 8) per = 8;                     /* mv/vv 定长 8，BLOCK<=256 */
+  /* ★ 2026-12-04：与 m8v16 对齐，改成**块偏移 + 二分定位张量**。
+     原来是线性扫描 109 个张量（23M 个 warp × 平均 50 次迭代）；24L 实测优化器段
+     0.311 s/步，m8v16 只要 0.076 s。 */
+  int lo = 0;
+  int hi = n_tensors - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (gw < boffs[mid + 1]) hi = mid; else lo = mid + 1;
+  }
+  int ti = lo;
+  long nb_in = (long)gw - (long)boffs[ti];
+  long n = (long)sizes[ti];
+  long i0 = nb_in * block;
+  if (i0 >= n) return;
+
+  float* p = (float*)ps[ti];
+  const float* g = (const float*)gs[ti];
+  signed char* mq = (signed char*)mqs[ti];
+  signed char* vq = (signed char*)vqs[ti];
+  float* msk = (float*)mss[ti];
+  float* vsk = (float*)vss[ti];
+  float sm = msk[nb_in];
+  float sv = vsk[nb_in];
+
+  float mv[8];
+  float vv[8];
+  float amx_m = 0.f;
+  float amx_v = 0.f;
+  for (int k = 0; k < per; ++k) {
+    long i = i0 + lane + k * 32;
+    float m = 0.f;
+    float v = 0.f;
+    if (i < n) {
+      /* ★ 梯度裁剪的缩放**融合在这里**（grad_scale 由调用方给 1.0 时逐位不变）。
+         物理上先 scale 再读 g[i] 与本式**同为一次 mul.rn**，故逐位等价；
+         省掉裁剪那一趟 读+写 6.8 GB。 */
+      float gi = g[i] * grad_scale;
+      m = (float)mq[i] * sm;
+      {
+        /* v 存 sqrt 域：v = q² · scale */
+        float _qv = (float)vq[i];
+        v = _qv * _qv * sv;
+      }
+      m = b1 * m + omb1 * gi;
+      v = b2 * v + omb2 * gi * gi;
+      float mh = m / bc1;
+      float vh = v / bc2;
+      float upd = mh / (sqrtf(vh) + eps);
+      float pv = p[i];
+      pv -= lr * (upd + wd_lr * pv);
+      p[i] = pv;
+      amx_m = fmaxf(amx_m, fabsf(m));
+      amx_v = fmaxf(amx_v, fabsf(v));
+    }
+    mv[k] = m;
+    vv[k] = v;
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    amx_m = fmaxf(amx_m, __shfl_xor_sync(0xffffffffu, amx_m, o));
+    amx_v = fmaxf(amx_v, __shfl_xor_sync(0xffffffffu, amx_v, o));
+  }
+  float nsm = amx_m > 0.f ? amx_m / 127.f : 1.f;
+  /* v 存 sqrt 域：scale=(sqrt(max)/127)² = max/16129 */
+  float nsv = amx_v > 0.f ? amx_v / 16129.f : 0.f;
+  /* ★ 2026-12-04：量化改成「乘倒数」，去掉每元素两次 float 除法。
+     1.5B 参数一步约 3e9 次除法，实测让 int8 状态比 m8v16 慢 74%（0.638 vs 0.366 s）。
+     倒数只在每线程算一次（1/nsm、1/nsv），逐元素用 __float2int_rn 直接量化。 */
+  float rsm = 1.f / nsm;
+  float rsv = amx_v > 0.f ? 127.f / sqrtf(amx_v) : 0.f;
+  if (lane == 0) {
+    msk[nb_in] = nsm;
+    vsk[nb_in] = nsv;
+  }
+  for (int k = 0; k < per; ++k) {
+    long i = i0 + lane + k * 32;
+    if (i < n) {
+      float q1 = mv[k] * rsm;
+      float q2 = sqrtf(vv[k]) * rsv;
+      q1 = q1 > 127.f ? 127.f : (q1 < -127.f ? -127.f : q1);
+      q2 = q2 > 127.f ? 127.f : (q2 < 0.f ? 0.f : q2);
       mq[i] = (signed char)__float2int_rn(q1);
       vq[i] = (signed char)__float2int_rn(q2);
     }
@@ -10103,7 +10207,7 @@ class CudaRuntime:
         for ent in entries:
             for buf in ent:
                 self._split_forget_ptr(buf)
-        key = (tuple(id(x) for ent in entries for x in ent), block)
+        key = (tuple(id(x) for ent in entries for x in ent), block, bool(sqrt_v))
         tb = getattr(self, "_lion_table", None)
         if tb is None or tb[0] != key:
             def _ptrs(idx):
@@ -10352,7 +10456,7 @@ class CudaRuntime:
         }
 
     def adamw_multi_int8(self, entries, b1, omb1, b2, omb2, lr, wd_lr, eps,
-                         bc1, bc2, block=64, grad_scale=1.0):
+                         bc1, bc2, block=64, grad_scale=1.0, sqrt_v=False):
         """一次发射更新全部参数，动量是 **int8 + 每 block 一个 fp32 scale**。
 
         `entries` 里每项是 `(p, g, mq, vq, ms, vs)`；`mq/vq` 是 int8 缓冲，
@@ -10416,7 +10520,7 @@ class CudaRuntime:
             return
         grid, tpb = self._ewise_grid(int(warps) * 32)
         self._activate()
-        self.launch("adamw_multi_int8", grid, tpb, [
+        self.launch("adamw_multi_i8sqrt" if sqrt_v else "adamw_multi_int8", grid, tpb, [
             self._ptr(ps), self._ptr(gs), self._ptr(mqs), self._ptr(vqs),
             self._ptr(mss), self._ptr(vss), self._ptr(szs), self._ptr(bos),
             (int(n_par), ctypes.c_int), (int(block), ctypes.c_int),
