@@ -2795,7 +2795,7 @@ extern "C" __global__ void adamw_multi_int8(
     const unsigned long long* ps, const unsigned long long* gs,
     const unsigned long long* mqs, const unsigned long long* vqs,
     const unsigned long long* mss, const unsigned long long* vss,
-    const int* sizes, int n_tensors, int block,
+    const int* sizes, const int* boffs, int n_tensors, int block,
     float b1, float omb1, float b2, float omb2,
     float lr, float wd_lr, float eps, float bc1, float bc2,
     float grad_scale) {
@@ -2804,15 +2804,17 @@ extern "C" __global__ void adamw_multi_int8(
   int per = block / 32;                     /* 每线程负责几个元素 */
   if (per < 1) per = 1;
   if (per > 8) per = 8;                     /* mv/vv 定长 8，BLOCK<=256 */
-  int ti = 0;
-  long acc = 0;
-  for (; ti < n_tensors; ++ti) {
-    long nb = ((long)sizes[ti] + block - 1) / block;
-    if (gw < acc + nb) break;
-    acc += nb;
+  /* ★ 2026-12-04：与 m8v16 对齐，改成**块偏移 + 二分定位张量**。
+     原来是线性扫描 109 个张量（23M 个 warp × 平均 50 次迭代）；24L 实测优化器段
+     0.311 s/步，m8v16 只要 0.076 s。 */
+  int lo = 0;
+  int hi = n_tensors - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (gw < boffs[mid + 1]) hi = mid; else lo = mid + 1;
   }
-  if (ti >= n_tensors) return;
-  long nb_in = (long)gw - acc;
+  int ti = lo;
+  long nb_in = (long)gw - (long)boffs[ti];
   long n = (long)sizes[ti];
   long i0 = nb_in * block;
   if (i0 >= n) return;
@@ -2861,6 +2863,11 @@ extern "C" __global__ void adamw_multi_int8(
   }
   float nsm = amx_m > 0.f ? amx_m / 127.f : 1.f;
   float nsv = amx_v > 0.f ? amx_v / 127.f : 1.f;
+  /* ★ 2026-12-04：量化改成「乘倒数」，去掉每元素两次 float 除法。
+     1.5B 参数一步约 3e9 次除法，实测让 int8 状态比 m8v16 慢 74%（0.638 vs 0.366 s）。
+     倒数只在每线程算一次（1/nsm、1/nsv），逐元素用 __float2int_rn 直接量化。 */
+  float rsm = 1.f / nsm;
+  float rsv = 1.f / nsv;
   if (lane == 0) {
     msk[nb_in] = nsm;
     vsk[nb_in] = nsv;
@@ -2868,10 +2875,12 @@ extern "C" __global__ void adamw_multi_int8(
   for (int k = 0; k < per; ++k) {
     long i = i0 + lane + k * 32;
     if (i < n) {
-      float q1 = rintf(mv[k] / nsm);
-      float q2 = rintf(vv[k] / nsv);
-      mq[i] = (signed char)(q1 > 127.f ? 127.f : (q1 < -127.f ? -127.f : q1));
-      vq[i] = (signed char)(q2 > 127.f ? 127.f : (q2 < -127.f ? -127.f : q2));
+      float q1 = mv[k] * rsm;
+      float q2 = vv[k] * rsv;
+      q1 = q1 > 127.f ? 127.f : (q1 < -127.f ? -127.f : q1);
+      q2 = q2 > 127.f ? 127.f : (q2 < -127.f ? -127.f : q2);
+      mq[i] = (signed char)__float2int_rn(q1);
+      vq[i] = (signed char)__float2int_rn(q2);
     }
   }
 }
@@ -10344,17 +10353,23 @@ class CudaRuntime:
             for i in range(n_par):
                 _check(i)
             szs = self.h2d(np.array(sizes, np.int32), dtype=np.int32)
-            warps = sum((n + block - 1) // block for n in sizes)
-            tb = (key, ps, gs, mqs, vqs, mss, vss, szs, n_par, warps)
+            # ★ 2026-12-04：块偏移（内核二分用），与 m8v16 同一套
+            boff = [0]
+            for n in sizes:
+                boff.append(boff[-1] + (n + block - 1) // block)
+            bos = self.h2d(np.array(boff, np.int64).astype(np.int32),
+                           dtype=np.int32)
+            warps = boff[-1]
+            tb = (key, ps, gs, mqs, vqs, mss, vss, szs, bos, n_par, warps)
             self._adamw_i8_table = tb
-        _, ps, gs, mqs, vqs, mss, vss, szs, n_par, warps = tb
+        _, ps, gs, mqs, vqs, mss, vss, szs, bos, n_par, warps = tb
         if warps <= 0:
             return
         grid, tpb = self._ewise_grid(int(warps) * 32)
         self._activate()
         self.launch("adamw_multi_int8", grid, tpb, [
             self._ptr(ps), self._ptr(gs), self._ptr(mqs), self._ptr(vqs),
-            self._ptr(mss), self._ptr(vss), self._ptr(szs),
+            self._ptr(mss), self._ptr(vss), self._ptr(szs), self._ptr(bos),
             (int(n_par), ctypes.c_int), (int(block), ctypes.c_int),
             (float(b1), ctypes.c_float), (float(omb1), ctypes.c_float),
             (float(b2), ctypes.c_float), (float(omb2), ctypes.c_float),
