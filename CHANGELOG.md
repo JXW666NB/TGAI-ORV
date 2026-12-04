@@ -1,3 +1,25 @@
+## [1.0.35] - 2026-12-04
+
+新增 `--opt int8sqrt`（2.125 B/参数、sqrt 域量化）、AttnRes 打分对 batch>1 的向量化、
+内核级 bf16 梯度支持（默认关），以及一批实测文档与诊断开关。
+
+- **`--opt int8sqrt`**：m/v 都用**平方根域** int8 量化（`q=sign·round(sqrt(|x|)·127/sqrt(max))`，
+  反量化 `x=q·|q|·max/127²`），2.125 B/参数。原纯 int8 的 v 下溢发散被修复：
+  1.71B/40 步对 fp32 真值 loss 最大偏差 3.4e-2（旧 int8 是 2.1e-1）、gnorm 平均 2.55%
+  （旧 int8 7.02%，m8v16 3.80%）；100 步不发散。3.32B 峰值 35.74→**32.76 GiB**（-2.98）。
+  仍属有损路径，需显式 `--allow-lossy-int8`。
+- **AttnRes 打分 batch>1 向量化**：`block_attn_res_cat` 原来对 B>1 回退到逐 block Python 路径
+  （每步发射 12.8k、吞吐不随 batch 涨）。改为把 `[NB*B,Tn,D]` 按块主序整批运算 + 128 MiB
+  工作集预算；1.71B b2 吞吐 +24%、b4 +10%，3.32B b2 +45%、b4 +20%，每步发射减半。
+- **`grad_bf16` 内核支持（P1，默认关）**：`adamw_multi_m8v16` / `adamw_multi_i8sqrt`
+  增加读 bf16 梯度的尾参；硬门验证「bf16 梯度」与「等价 fp32 舍入梯度」参数/状态**逐位一致**，
+  默认路径确定性 A/B 20 步**逐位不变**。为后续「梯度 bf16 存储省 2 B/参数」铺路。
+- **诊断开关**：`TG_LAUNCH_STATS=1`（每步 kernel 发射数 + top 内核）、
+  `TG_LAUNCH_TRACE=1`（按 Python 调用点归因）。
+- `int8sqrt` 纳入 `_defer_clip`（梯度裁剪缩放融合进优化器内核，省一趟全量读+写）。
+- 文档：`docs/measurements/`（scaling 曲线、3B 审计、micro-batch 与 GPU 利用率、
+  int8sqrt 对拍、ORV↔PyT 数学对齐）、`docs/design/`（融合方案、bf16 显存方案）。
+
 ## [1.0.34] - 2026-12-04
 
 新增 `--opt int8offload`：优化器状态放 pinned 主机内存，**单卡 4090 48GB 可训练 5B**。

@@ -165,6 +165,8 @@ int8 优化器内核二分定位）就在这条线上：3B 从「53L OOM、步�
 1.21 s、显存与 PyT 持平」。已知限制：int8 状态有损（24L/40 步 gnorm 最大偏 26%），
 保持 `--allow-lossy-int8` 显式开启；单卡 48GB 的 5B/7B 需要 bf16 权重/梯度或 ZeRO/EP。
 
+
+**1.0.35 更新**：`--opt int8sqrt`（2.125 B/参数，sqrt 域量化，3.32B 峰值再降 2.98 GiB，对 fp32 真值偏差不高于 m8v16）；AttnRes 打分对 batch>1 向量化（b2 吞吐 +24%~45%，每步发射减半）；`grad_bf16` 内核支持（P1，默认关）。实测见 `docs/measurements/` 与 `docs/design/`。
 **5B 单卡训练（1.0.34）**：`--amp tf32 --opt int8offload` 把优化器状态放 pinned 主机内存，
 单卡 4090 48GB 可训 **5.07B / seq512 / batch1**：**1.89 s/步、38.6 GiB 峰值**（270 tok/s）。
 配方与实测见 [`docs/measurements/bench_5b_4090_offload.md`](docs/measurements/bench_5b_4090_offload.md)；
