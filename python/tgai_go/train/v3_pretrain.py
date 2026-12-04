@@ -1722,7 +1722,7 @@ def main(argv=None):
     # ★ 梯度裁剪的缩放**融合进优化器内核**（只有 int8gpu 的 Int8AdamWGpu 支持）：
     #   defer 模式不物理缩放 6.8 GB 梯度，只返回 (norm, scale)，由内核读梯度时乘。
     #   其它优化器一律保持旧的物理缩放路径（拿到的仍是 float，行为不变）。
-    _defer_clip = (a.opt in ("int8gpu", "int8offload"))
+    _defer_clip = (a.opt in ("int8gpu", "int8offload", "int8sqrt"))
     # checkpoint 的优化器状态目前只实现了 AdamW 的 (t, m/v) 落盘。
     # 别的优化器不是"存不下"，而是存了也不能正确续训 —— 必须明确拒绝，不能静默错。
     if a.opt not in ("adamw", "fp16mom") and (a.ckpt_every > 0 or a.resume):
