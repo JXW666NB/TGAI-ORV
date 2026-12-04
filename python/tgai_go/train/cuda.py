@@ -2924,7 +2924,7 @@ extern "C" __global__ void adamw_multi_i8sqrt(
     const int* sizes, const int* boffs, int n_tensors, int block,
     float b1, float omb1, float b2, float omb2,
     float lr, float wd_lr, float eps, float bc1, float bc2,
-    float grad_scale) {
+    float grad_scale, int gbf16) {
   int gw = ((int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x) >> 5;
   int lane = (int)threadIdx.x & 31;
   int per = block / 32;                     /* 每线程负责几个元素 */
@@ -2947,6 +2947,7 @@ extern "C" __global__ void adamw_multi_i8sqrt(
 
   float* p = (float*)ps[ti];
   const float* g = (const float*)gs[ti];
+    const unsigned short* g16 = (const unsigned short*)gs[ti];
   signed char* mq = (signed char*)mqs[ti];
   signed char* vq = (signed char*)vqs[ti];
   float* msk = (float*)mss[ti];
@@ -2966,7 +2967,10 @@ extern "C" __global__ void adamw_multi_i8sqrt(
       /* ★ 梯度裁剪的缩放**融合在这里**（grad_scale 由调用方给 1.0 时逐位不变）。
          物理上先 scale 再读 g[i] 与本式**同为一次 mul.rn**，故逐位等价；
          省掉裁剪那一趟 读+写 6.8 GB。 */
-      float gi = g[i] * grad_scale;
+      float _gv = gbf16
+          ? __uint_as_float(((unsigned int)g16[i]) << 16)
+          : g[i];
+      float gi = _gv * grad_scale;
       m = (float)mq[i] * sm;
       {
         /* v 存 sqrt 域：v = q² · scale */
@@ -3033,7 +3037,7 @@ extern "C" __global__ void adamw_multi_m8v16(
     const int* sizes, const int* boffs, int n_tensors, int block,
     float b1, float omb1, float b2, float omb2,
     float lr, float wd_lr, float eps, float bc1, float bc2,
-    float grad_scale) {
+    float grad_scale, int gbf16) {
   int gw = ((int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x) >> 5;
   int lane = (int)threadIdx.x & 31;
   int per = block / 32;
@@ -3055,6 +3059,7 @@ extern "C" __global__ void adamw_multi_m8v16(
 
   float* p = (float*)ps[ti];
   const float* g = (const float*)gs[ti];
+    const unsigned short* g16 = (const unsigned short*)gs[ti];
   signed char* mq = (signed char*)mqs[ti];
   float* msk = (float*)mss[ti];
   unsigned short* vb = (unsigned short*)vbs[ti];
@@ -3069,7 +3074,10 @@ extern "C" __global__ void adamw_multi_m8v16(
       /* ★ 与 `adamw_multi_int8` 同一处融合：读入即乘 grad_scale。
          `gi` 的全部下游用途（omb1*gi、omb2*gi*gi）自动继承缩放后的值，
          内核里没有第二处 `g[...]` 读取。 */
-      float gi = g[i] * grad_scale;
+      float _gv = gbf16
+          ? __uint_as_float(((unsigned int)g16[i]) << 16)
+          : g[i];
+      float gi = _gv * grad_scale;
       m = (float)mq[i] * sm;
       float v = __uint_as_float((unsigned int)vb[i] << 16);
       m = b1 * m + omb1 * gi;
@@ -10207,7 +10215,8 @@ class CudaRuntime:
         for ent in entries:
             for buf in ent:
                 self._split_forget_ptr(buf)
-        key = (tuple(id(x) for ent in entries for x in ent), block, bool(sqrt_v))
+        key = (tuple(id(x) for ent in entries for x in ent), block, bool(sqrt_v),
+               bool(grad_bf16))
         tb = getattr(self, "_lion_table", None)
         if tb is None or tb[0] != key:
             def _ptrs(idx):
@@ -10456,7 +10465,8 @@ class CudaRuntime:
         }
 
     def adamw_multi_int8(self, entries, b1, omb1, b2, omb2, lr, wd_lr, eps,
-                         bc1, bc2, block=64, grad_scale=1.0, sqrt_v=False):
+                         bc1, bc2, block=64, grad_scale=1.0, sqrt_v=False,
+                         grad_bf16=False):
         """一次发射更新全部参数，动量是 **int8 + 每 block 一个 fp32 scale**。
 
         `entries` 里每项是 `(p, g, mq, vq, ms, vs)`；`mq/vq` 是 int8 缓冲，
@@ -10477,7 +10487,8 @@ class CudaRuntime:
         for ent in entries:
             for buf in ent:
                 self._split_forget_ptr(buf)
-        key = (tuple(id(x) for ent in entries for x in ent), block)
+        key = (tuple(id(x) for ent in entries for x in ent), block,
+               bool(grad_bf16))
         tb = getattr(self, "_adamw_i8_table", None)
         if tb is None or tb[0] != key:
             n_par = len(entries)
@@ -10530,10 +10541,11 @@ class CudaRuntime:
             (float(eps), ctypes.c_float),
             (float(bc1), ctypes.c_float), (float(bc2), ctypes.c_float),
             (float(grad_scale), ctypes.c_float),
+            (1 if grad_bf16 else 0, ctypes.c_int),
         ])
 
     def adamw_multi_m8v16(self, entries, b1, omb1, b2, omb2, lr, wd_lr, eps,
-                          bc1, bc2, block=64, grad_scale=1.0):
+                          bc1, bc2, block=64, grad_scale=1.0, grad_bf16=False):
         """一次发射更新全部参数：`m` 是 int8 分块、`v` 是 bf16。
 
         `entries` 每项 `(p, g, mq, ms, vb)`：`mq` int8、`ms` 每 block 一个 fp32、`vb` uint16(bf16)。
@@ -10598,6 +10610,7 @@ class CudaRuntime:
             (float(eps), ctypes.c_float),
             (float(bc1), ctypes.c_float), (float(bc2), ctypes.c_float),
             (float(grad_scale), ctypes.c_float),
+            (1 if grad_bf16 else 0, ctypes.c_int),
         ])
 
     def adamw(self, p, g, m, v, b1, omb1, b2, omb2, lr, wd_lr, eps, bc1, bc2, do_wd):
