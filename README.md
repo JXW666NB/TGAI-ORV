@@ -148,6 +148,24 @@ CSA 全局分支默认 `cq=2048`：**seq ≤ 2048 自动走原路径、逐位不
   不代表 8 层 d=512 MoE 在 32 GB 上能开 8192；旧表「8192 跑不了」对**大模型配置**仍然成立。
 - 原始日志：`docs/measurements/rebench_1032_v100.txt`。
 
+### 现行：1.0.33 复测（RTX 4090 48GB · 2026-12-04 · 3B 规模 · 与 PyTorch 同口径对照）
+
+口径：`d=1024 / E=4 / top_k=2 / d_ff=3328 / vocab=96000 / seq=512 / batch=1`、attn-res block=4、
+qk-norm、moe-post-norm、grad-ckpt；ORV `--opt int8gpu --amp gemm --grad-ckpt`，PyT 侧
+bnb 8bit + ckpt。完整数据与复测脚本说明：[`docs/measurements/bench_1033_4090_3b.md`](docs/measurements/bench_1033_4090_3b.md)。
+
+| 规模 | ORV 默认(m8v16) | ORV int8（有损）| PyTorch | ORV/PyT 步时 |
+|---|---:|---:|---:|---:|
+| 1.43B (24L) | 0.429 s / 18.66 GiB | 0.433 s / 17.33 GiB | 0.584 s / 15.77 GiB | 0.73× |
+| 2.86B (50L) | 1.110 s / 36.11 GiB | **1.114 s / 33.52 GiB** | 1.259 s / 33.19 GiB | **0.88×** |
+| 3.13B (53L) | 1.222 s / 38.12 GiB | **1.207 s / 35.39 GiB** | 1.248 s / 35.30 GiB | **0.98×** |
+
+1.0.33 的四个训练修复（AttnRes 残差重算、AttnRes 打分 cat 向量化、分配器临界保护、
+int8 优化器内核二分定位）就在这条线上：3B 从「53L OOM、步时 2.7 s」变为「53L 可训练、
+1.21 s、显存与 PyT 持平」。已知限制：int8 状态有损（24L/40 步 gnorm 最大偏 26%），
+保持 `--allow-lossy-int8` 显式开启；单卡 48GB 的 5B/7B 需要 bf16 权重/梯度或 ZeRO/EP。
+
+
 ### 历史：四档执行策略的相对关系（V100 32GB · 数据 ≤ v1.0.2x · 2026-11-15）
 
 | 档位 | 峰值显存 | 步时 | 相对 PyTorch |
