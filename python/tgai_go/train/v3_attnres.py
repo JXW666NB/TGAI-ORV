@@ -152,26 +152,35 @@ def block_attn_res_cat(blocks, partial_block, w, norm_w, eps=1e-6):
     B=1 时沿 dim0 拼接等价于多 batch 拼行，可直接做整批 matmul / softmax / 加权和。
     数学与 `block_attn_res` 完全一致（logit = (t@(γ·w))/sqrt(mean(t²)+eps)）。
 
-    B>1 时保守回退到逐块 fast 实现（保持正确性优先）。
+    ★ 2026-12-04：B>1 也走同一向量化路径（原实现回退逐 block 慢路径，导致
+    batch>1 时每步 kernel 发射 ~1.9×、吞吐不升）。做法：cat 后把
+    [NB*B, Tn, D] 视为「块主序」的 [NB, B*Tn, D]，softmax 沿块维归一、
+    按块加权求和后 reshape 回 [B, Tn, D]。B=1 与旧实现操作序列完全相同。
     """
     import tgai_go.train as T
 
     blocks = list(blocks)
     if not blocks:
         return partial_block
-    if int(partial_block.shape[0]) != 1:
-        return block_attn_res_fast(blocks, partial_block, w, norm_w, eps)
+    B = int(partial_block.shape[0])
     D = int(partial_block.shape[-1])
     Tn = int(partial_block.shape[1])
     Vs = blocks + [partial_block]
     NB = len(Vs)
-    V = T.cat(Vs, dim=0)                                  # [NB, Tn, D]
+    # 工作集预算：cat 路径会同时持有 V 与 2 个同形临时量（~3×）。
+    # 超过 128 MiB 时改走逐块路径（3.32B/batch8 实测：整批 cat 4.97 s vs 逐块 4.31 s）。
+    _BYTES_V = NB * (B * Tn) * D * 4
+    if _BYTES_V > (128 << 20):
+        return block_attn_res_fast(blocks, partial_block, w, norm_w, eps)
+    V = T.cat(Vs, dim=0)                                  # [NB*B, Tn, D]（块主序）
+    R = B * Tn
     u = (norm_w * w).reshape(D, 1)
-    lg = (V.reshape(NB * Tn, D) @ u).reshape(NB, Tn)
-    d = ((V * V).mean(-1, keepdim=True) + eps).sqrt().reshape(NB, Tn)
+    lg = (V.reshape(NB * R, D) @ u).reshape(NB, R)         # [NB, B*Tn]
+    d = ((V * V).mean(-1, keepdim=True) + eps).sqrt().reshape(NB, R)
     lg = lg / d
     es = lg.exp()
-    ssum = es.sum(axis=0)                                 # (Tn,)
+    ssum = es.sum(axis=0)                                 # [B*Tn]：沿块维归一
     p = es / ssum
-    out = (p.reshape(NB, Tn, 1) * V).sum(axis=0)          # (Tn, D)
-    return out.reshape(1, Tn, D)
+    V3 = V.reshape(NB, R, D)
+    out = (p.reshape(NB, R, 1) * V3).sum(axis=0)          # [B*Tn, D]
+    return out.reshape(B, Tn, D)
