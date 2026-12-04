@@ -1,3 +1,27 @@
+## [1.0.33] - 2026-12-04
+
+大模型训练（3B/5B 规模）性能与显存修复：4090 48GB 上 3B(53L) 从不可训练到
+**1.21 s/步、35.4 GiB**，综合追平 PyTorch 同口径（1.25 s / 35.3 GiB）。
+
+- **AttnRes 残差数学纳入梯度重算**（`--attn-res`）：旧实现只把 attn/mlp 本体包进
+  checkpoint，残差打分在 checkpoint 外 ⇒ 整栈残差图 O(L²) 保留。50L 实测
+  42.69 GiB / 2.72 s → 36.11 GiB / 1.86 s；53L 从 OOM 变为可训练。新增
+  `CLI._checkpoint_layer_multi`（多输入梯度重算）。
+- **AttnRes 打分 `cat` 向量化**：逐 block 实现每层约 5n 个算子（4.8 ms/次 @13 blocks），
+  改成 `cat` 拼批后恒定约 7 个算子。50L 1.86 → **1.11 s**，53L → **1.21 s**。
+- **分配器临界保护修正**：`_near` 由“占用 > 设备 88%”改为“距总量 < 1 GiB”
+  （`TG_ALLOC_GUARD_GIB` 可配）。旧判据在 3B 显存占用约 90% 时每次未命中都
+  `cuCtxSynchronize + empty_cache`；49L 2.418 → **1.254 s**。新增 `TG_ALLOC_DEBUG=1`
+  常驻诊断（alloc/trim/shed/allocfail/near/池命中率，零成本）。
+- **int8 优化器内核修复**：`adamw_multi_int8` 一直用线性扫描定位张量（109 个 × 23M
+  warp），m8v16 早已是“块偏移 + 二分”——补上后优化器段 0.311 → **0.037 s/步**；
+  量化除法改乘倒数 + `__float2int_rn`。int8 状态（2.125 B/参数）下 50L **33.52 GiB**、
+  53L **35.39 GiB**，显存与 PyT 持平。
+- ⚠️ int8 状态为**有损量化**：24L/40 步对拍 gnorm 最大偏 26%、loss 偏 1.2%，
+  仍保持 `--allow-lossy-int8` 显式开启，默认 m8v16。
+- `--attn-res` 数值：step0 loss 与旧实现差 ≤2e-6；多步因浮点求和顺序有约 1e-3 级差异
+  （非逐位）。不启用 `--attn-res` 的默认路径完全不受影响。
+
 ## [1.0.32] - 2026-11-25
 
 - **重建 Vulkan 引擎** `_native/libtgai_engine_vk.dll`：用 1.0.31 的修复后源码在
