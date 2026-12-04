@@ -2188,6 +2188,15 @@ def main(argv=None):
     else:
         print("%s[done] step=%d world=%d backend=%s"
               % (_prefix, int(step) + 1, _world, _dp.backend), flush=True)
+    if os.environ.get("TG_LAUNCH_STATS"):
+        try:
+            from . import cuda as _cuda_mod
+            _n = int(_cuda_mod._LAUNCH_DBG["n"])
+            _msg = ("[launch-dbg] kernel_launches=%d steps=%d per_step=%.1f\n"
+                    % (_n, int(a.steps), _n / float(max(1, int(a.steps)))))
+        except Exception as _e:  # noqa: BLE001
+            _msg = "[launch-dbg] error: %r\n" % (_e,)
+        os.write(1, _msg.encode("utf-8", "replace"))
     return 0
 
 

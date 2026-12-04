@@ -18,11 +18,23 @@ from __future__ import annotations
 import glob
 import ctypes
 import os
+import atexit as _atexit
 
 # ---- 分配器诊断（TG_ALLOC_DEBUG=1 时退出打印；默认只增计数器）----
 _ALLOC_DBG = {"alloc": 0, "alloc_us": 0.0, "trims": 0, "shed": 0,
               "allocfail": 0, "near": 0, "poolhit": 0, "poolmiss": 0,
               "trims": 0, "empty_cache": 0, "take": 0, "hist": {}, "cap_gib": 0.0}
+
+# ---- launch 计数（TG_LAUNCH_STATS=1 时退出打印；默认零成本自增）----
+_LAUNCH_DBG = {"n": 0}
+try:
+    def _launch_dbg_dump():
+        if not os.environ.get("TG_LAUNCH_STATS"):
+            return
+        print("[launch-dbg] kernel_launches=%d" % _LAUNCH_DBG["n"], flush=True)
+    _atexit.register(_launch_dbg_dump)
+except Exception:  # noqa: BLE001
+    pass
 try:
     import atexit as _atexit
     import time as _time_mod
@@ -6151,6 +6163,7 @@ class CudaRuntime:
         必须在集合通信那条流上，否则会和主流上的反向内核竞争）。除了这一处
         选择，函数的其它行为（参数模板、捕获路径、计数）完全不变。
         """
+        _LAUNCH_DBG['n'] += 1
         self._activate()
         st = self._stream if stream is None else stream
         if self._capturing and name == "adamw_update" and module is None:
