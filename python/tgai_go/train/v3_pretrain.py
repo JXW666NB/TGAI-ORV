@@ -1366,10 +1366,15 @@ def build_arg_parser():
     g.add_argument("--warmup-ratio", type=float, default=0.01)
     g.add_argument("--wd", type=float, default=0.1, help="AdamW weight decay（参考实现 0.1）")
     g.add_argument("--opt", default="adamw",
-                   choices=["adamw", "muon", "fp16mom", "adafactor", "int8", "int8gpu"],
+                   choices=["adamw", "muon", "fp16mom", "adafactor", "int8", "int8gpu",
+                            "int8offload"],
                    help="优化器。状态显存（每参数）：adamw 8B / muon(fp16 动量) 2B / fp16mom 4B "
-                        "/ adafactor 因子化 O(n+m) / int8 约 1-2B。"
+                        "/ adafactor 因子化 O(n+m) / int8 约 1-2B / int8gpu 2.1-3.1B（GPU 侧）"
+                        "/ int8offload 2.125B（状态放主机内存，单卡大模型用）。"
                         "★ 注意：非 adamw 时 checkpoint 的优化器状态暂不支持续训（会明确拒绝）")
+    g.add_argument("--opt-chunk-mb", dest="opt_chunk_mb", type=int, default=256,
+                   help="--opt int8offload 每步流式搬运的 chunk 大小（MiB，默认 256）。"
+                        "越大 PCIe 往返次数越少，但 GPU 侧临时状态缓冲区越大")
     g.add_argument("--opt-state", dest="opt_state", default=None,
                    choices=["fp16", "bf16", "fp32"],
                    help="--opt fp16mom 的动量存储精度。实测 fp16 会让 Adam 的二阶动量 v"
@@ -1660,6 +1665,20 @@ def main(argv=None):
                            block=64, state=st)
         print("[int8gpu] state=%s，动量 %.3f 字节/参数（bf16 4.0，fp32 8.0）"
               % (st, opt.bytes_per_param()), flush=True)
+    elif a.opt == "int8offload":
+        # ★ 2026-12-04：m/v 状态常驻主机内存，按 chunk 流式进出 GPU。
+        #   数值与 --opt int8gpu --allow-lossy-int8 完全一致（同一个内核与量化）。
+        #   目标：48GB 单卡跑 5B（GPU 只剩 fp32 权重 + 梯度 ≈ 37.3 GiB）。
+        from tgai_go.train.int8_offload import Int8AdamWOffload
+        _cmb = max(8, int(getattr(a, "opt_chunk_mb", 256) or 256))
+        _cpp = max(1, int(_cmb * 1024 * 1024 / 2.125))
+        opt = Int8AdamWOffload(params, lr=float(a.lr),
+                               betas=(float(a.beta1), float(a.beta2)),
+                               eps=float(a.eps), weight_decay=float(a.wd),
+                               block=64, chunk_params=_cpp)
+        print("[int8offload] 状态常驻主机 %.2f GiB（%.3f 字节/参数），chunk=%d MiB(≈%.1fM 参数)"
+              % (opt.host_bytes() / (1024 ** 3), opt.bytes_per_param(),
+                 _cmb, _cpp / 1e6), flush=True)
     elif a.opt == "fp16mom":
         from tgai_go.train.opt_fp16mv import Fp16MomAdamW
         # ★ 2026-11-19 修「默认值陷阱」：`fp16` 存二阶动量必然下溢 ——
@@ -1691,7 +1710,7 @@ def main(argv=None):
     # ★ 梯度裁剪的缩放**融合进优化器内核**（只有 int8gpu 的 Int8AdamWGpu 支持）：
     #   defer 模式不物理缩放 6.8 GB 梯度，只返回 (norm, scale)，由内核读梯度时乘。
     #   其它优化器一律保持旧的物理缩放路径（拿到的仍是 float，行为不变）。
-    _defer_clip = (a.opt == "int8gpu")
+    _defer_clip = (a.opt in ("int8gpu", "int8offload"))
     # checkpoint 的优化器状态目前只实现了 AdamW 的 (t, m/v) 落盘。
     # 别的优化器不是"存不下"，而是存了也不能正确续训 —— 必须明确拒绝，不能静默错。
     if a.opt not in ("adamw", "fp16mom") and (a.ckpt_every > 0 or a.resume):

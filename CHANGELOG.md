@@ -1,3 +1,19 @@
+## [1.0.34] - 2026-12-04
+
+新增 `--opt int8offload`：优化器状态放 pinned 主机内存，**单卡 4090 48GB 可训练 5B**。
+
+- `Int8AdamWOffload`（`tgai_go/train/int8_offload.py`）：m/v int8 状态（2.125 B/参数）
+  常驻 pinned 主机内存；参数按 chunk 固定分组，每步把状态拷入 GPU、调现有
+  `adamw_multi_int8` 内核算完再拷回。主机↔设备传的是量化字节 + fp32 scale，
+  **数值与 `--opt int8gpu --allow-lossy-int8` 逐位一致**（24L/4 步确定性模式验证）。
+- device 侧只保留一份按最大 chunk 分配的共享缓冲，避免峰值被整份状态抬高。
+- 实测（4090 48GB，d=1280/L=46/seq512/batch1/attn-res/ckpt，5.07B）：
+  **1.89 s/步、38.61 GiB 峰值**（270 tok/s）；3B(50L) 用 offload 为 1.60 s / 27.89 GiB。
+- 新增 `--opt-chunk-mb`（默认 256）控制流式搬运粒度。
+- 新增文档 `docs/measurements/bench_5b_4090_offload.md`：5B 配方、实测数据、
+  单卡上限（约 5.2B）与 7B 不可行性分析（权重+梯度 52 GiB > 47.4 GiB）。
+- 注意：`int8offload` 与其它非 AdamW 优化器一样**不支持 checkpoint 续训**（CLI 明确拒绝）。
+
 ## [1.0.33] - 2026-12-04
 
 大模型训练（3B/5B 规模）性能与显存修复：4090 48GB 上 3B(53L) 从不可训练到
