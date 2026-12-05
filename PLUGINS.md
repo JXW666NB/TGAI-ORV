@@ -4,7 +4,7 @@ ORV 的插件系统让第三方**不改核心**就能加算子、层、优化器
 
 ## 插件形式
 
-1. **单文件**（如 `polaris.py`）
+1. **单文件**（如 `tgai_go/train/optim_polaris.py`，现已内置）
 2. **wheel + entry point**（推荐分发）
 3. 包内 `import xxx` 触发注册
 
@@ -59,4 +59,4 @@ def register(T=None, replace=False):
 
 | 插件 | 类型 | 状态 | 作者 |
 |---|---|---|---|
-| `tgai-polaris` | 优化器（Muon 系）| experimental；CUDA 路径有近似待修 | BLLM |
+| `Polaris`（内置，v1.0.36+） | 优化器（Muon 系）| experimental；CUDA 路径用整体 RMS 近似 | BLLM |

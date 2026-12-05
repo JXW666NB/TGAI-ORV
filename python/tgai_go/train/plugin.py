@@ -608,7 +608,7 @@ def _builtin_optimizer(name):
     这里直接读**类属性字典**（`type(inst).__dict__`），不会递归进 `__getattr__`；
     再用白名单过滤，避免把 `Accumulator`、`lr_scheduler` 这类名字也当成优化器。
     """
-    if name not in ("AdamW", "SGD", "Adafactor", "LAMB", "Lion", "Muon"):
+    if name not in ("AdamW", "SGD", "Adafactor", "LAMB", "Lion", "Muon", "Polaris"):
         return None
     try:
         from . import optim as _optim_inst

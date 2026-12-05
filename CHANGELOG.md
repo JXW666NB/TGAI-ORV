@@ -1,3 +1,16 @@
+## [1.0.36] - 2026-12-05
+
+**内置 POLARIS 优化器**（社区插件 `tgai-polaris` 1.0.0 整体收入仓库，作者 BLLM）。
+
+- 位置 `python/tgai_go/train/optim_polaris.py`（单文件、自包含、不依赖 torch），随 `tgai-orv` wheel 分发；
+  `import tgai_go.train as T` 后 `T.optim.Polaris` **直接可用**，不再需要 `pip install tgai-polaris`。
+- 外部 wheel 仍兼容：同名以先登记者为准，必要时 `T.plugin.optimizer("Polaris", cls, replace=True)` 覆盖。
+- **默认训练优化器不变**（仍是 `--opt int8gpu`）；Polaris 为 experimental，需显式 `--opt Polaris`。
+- 验证：本机 CPU（注册幂等 / 2D+1D 混合参数 5 步 / `status()` 字段 / zero_grad 契约）；
+  CUDA 路径沿用作者真机验证（本机无 GPU 复验）。
+- 数值口径冲突如实记录：本仓库历史基准（旧版）同 lr 明显差于 AdamW；作者 v1.0.0 自建玩具任务优于 AdamW；
+  未在同一基准对齐，故不进默认路径。
+
 ## [1.0.35] - 2026-12-04
 
 新增 `--opt int8sqrt`（2.125 B/参数、sqrt 域量化）、AttnRes 打分对 batch>1 的向量化、

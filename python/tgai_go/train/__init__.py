@@ -5912,6 +5912,18 @@ optim = _OptimModule()
 from . import plugin as _plugin_mod
 from . import ops_plugin as _ops_plugin
 
+# ── 内置插件：POLARIS 优化器（社区作者 BLLM，v1.0.36 起随包分发）──────────
+# 目的：`import tgai_go.train as T` 之后 `T.optim.Polaris` **直接可用**，不再需要
+# `pip install tgai-polaris`。外部 wheel 仍然兼容：同名以**先登记者**为准，
+# 需要强制覆盖时用 `T.plugin.optimizer("Polaris", cls, replace=True)`。
+from . import optim_polaris as _polaris_plugin  # noqa: E402
+_OptimModule.Polaris = _polaris_plugin.Polaris   # 类属性：即使插件登记表被清空也仍可取到
+if _plugin_mod.resolve_optimizer("Polaris") is None:
+    try:
+        _plugin_mod.optimizer("Polaris", _polaris_plugin.Polaris, works_inplace=False)
+    except Exception:  # 理论上不会到这里（前面已判空），防御其它插件并发登记
+        pass
+
 
 def build(name, **kwargs):
     """按插件登记的骨架名构建模型：`T.build("deepseek_v3", n_routed=256, ...)`。

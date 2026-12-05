@@ -394,16 +394,18 @@ MIT，见 [`LICENSE`](LICENSE)。
 
 ORV 的插件系统允许第三方**不改核心**就扩展算子、层与优化器。目前社区的示例插件：
 
-### Polaris（社区示例插件 · experimental）
+### Polaris（内置优化器 · experimental，v1.0.36 起随包分发）
 
 自适应正交融合优化器（Muon 系：2D 权重走 Polar-Express 正交化 + 逐行 RMS + Cautious 门，1D 参数走 AdamW），
-由社区用户 **yyfdfs** 开发并作为官方示例插件收录。安装 `pip install tgai-polaris`，用法
+由社区用户 **BLLM**（早期文档记为 yyfdfs）开发。**v1.0.36 起已作为内置插件收入仓库**，`import tgai_go.train as T` 后即可用，**不再需要安装** `tgai-polaris`，用法
 `opt = T.optim.Polaris(params, lr=1e-3)`；它的真正价值是**插件 API 的参考实现**（注册幂等、`status()` 诊断、
 entry point 发现、CPU/CUDA 双路径）。
 
-**数值现状（如实公开）**：同 lr 下末段 loss 明显不如 AdamW，且 CUDA 路径与 CPU 路径**并非完全等价**
-（「逐行 RMS ≈ 整体 RMS」的近似已定位、待修）。因此它**不是**默认优化器的替代品 —— 官方默认仍是
-`--opt int8gpu`。实测表与说明见 [`docs/BENCHMARKS_HISTORY.md`](docs/BENCHMARKS_HISTORY.md) §7。
+**内置状态**：源码在 `python/tgai_go/train/optim_polaris.py`，随 `tgai-orv` wheel 分发；同名以先登记者为准（外部 `pip install tgai-polaris` 仍可覆盖）。
+
+**数值现状（如实公开）**：本仓库历史基准（旧版插件）同 lr 下末段 loss 明显不如 AdamW，且 CUDA 路径与 CPU 路径
+**并非完全等价**（「逐行 RMS ≈ 整体 RMS」的近似已定位、待修）；插件作者 v1.0.0 在自建玩具任务上则报告优于 AdamW。
+两种口径**未在同一基准上对齐**，因此它**不是**默认优化器的替代品 —— 官方默认仍是 `--opt int8gpu`，要用请显式 `--opt Polaris`。实测表与说明见 [`docs/BENCHMARKS_HISTORY.md`](docs/BENCHMARKS_HISTORY.md) §7。
 
 - 作者主页：<https://github.com/yyfdfsyyf-source>
 - 插件规范：[`PLUGINS.md`](PLUGINS.md)
