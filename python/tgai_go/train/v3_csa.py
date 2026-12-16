@@ -348,6 +348,13 @@ def _chunk_layout(seg, c):
         new_doc = np.zeros(B * Tc, bool)
         new_doc[0] = True
         new_doc[1:] = slot_doc[1:] != slot_doc[:-1]
+        # ★ 2026-12-16 修复：多 batch 且相邻 batch 文档号相同（典型：每样本单文档
+        #   seg 全 0，或 batch0 尾文档号 == batch1 首文档号）时，batch 边界处
+        #   slot_doc 不变，旧逻辑不会重置 first_slot ⇒ batch1 的 slot_pos 变成
+        #   Tc..2Tc-1（而不是 0..Tc-1），分段卷积把 batch1 的边界当成「文档内
+        #   继续」并错取 dummy/跨槽源行，实测 B=2 seg 全 0 时 CSA 层输出差 0.035。
+        #   （两文档 seg 恰好因 batch 边界文档号 1→0 变化而掩盖了该 bug。）
+        new_doc[np.arange(B) * Tc] = True
         first_slot = np.maximum.accumulate(np.where(new_doc, np.arange(B * Tc), 0))
         slot_pos = np.arange(B * Tc) - first_slot
         slot_pos = np.where(has, slot_pos, 0)
@@ -479,8 +486,13 @@ def _mask_local_seg(seg, layout, Tc, lk):
     """seg 路径的局部分支掩码（与参考实现 `model_v3.py:929-943` 同式）。
 
     key 是压缩后的 chunk（最后 lk 个），可见条件 = 同文档 & 该 chunk 有效 & 因果
-    （`key_chunk <= tok_chunk`）& 参考实现的右对齐比较 `j <= i - (lq-lk)`。
-    两者同时成立才可见。
+    （`key_chunk <= tok_chunk`）。
+    ★ 2026-12-16 修复：旧实现额外叠加了无 seg 分支的「右对齐比较」
+      `j <= i - (lq-lk)`，而参考实现 seg 分支（`model_v3.py:929-943`）**没有**
+      这一项。旧实现会导致 seg 路径下每个 token 少看局部 key（前 T-lk 个 token
+      局部输出恒 0），与参考 seg 路径对拍 loss 差 3.5e-3（T=64/c=4）。
+      无 seg 分支仍按参考实现的右对齐语义（`_mask_local_fixed`）。
+      两条语义不同是参考实现既有行为，这里分别照抄。
     """
     seg = np.asarray(seg, np.int32)
     B, Tlen = seg.shape
@@ -494,12 +506,10 @@ def _mask_local_seg(seg, layout, Tc, lk):
     cl = cseg[:, Tc - lk:]
     cl_ok = valid_chunk[:, Tc - lk:]
     key_chunk = np.arange(Tc - lk, Tc)[None, None, :]
-    iq = np.arange(Tlen)[None, :, None]
-    right_aligned = np.arange(lk)[None, None, :] < (iq + (lk - Tlen + 1))
     same = ((seg.reshape(B, Tlen, 1) == cl.reshape(B, 1, lk))
             & (seg >= 0).reshape(B, Tlen, 1)
             & cl_ok.reshape(B, 1, lk))
-    vis = same & (key_chunk <= tok_chunk.reshape(B, Tlen, 1)) & right_aligned
+    vis = same & (key_chunk <= tok_chunk.reshape(B, Tlen, 1))
     m = np.where(vis, 0.0, NEG_BIG).astype(np.float32)
     row = vis.any(axis=-1).astype(np.float32)
     return (np.ascontiguousarray(m.reshape(B, 1, Tlen, lk)),

@@ -86,6 +86,7 @@ import argparse
 import ast
 import glob
 import json
+import math
 import os
 import struct
 import subprocess
@@ -108,6 +109,7 @@ from tgai_go.train import v3_ops as V
 from tgai_go.train import v3_masks as MK
 from tgai_go.train import v3_train_cli as CLI
 from tgai_go.train import optim_muon as OM
+from tgai_go.train import observability as OBS
 
 __all__ = ["PackedCorpus", "build_arg_parser", "main",
            "param_slots", "save_params", "load_params",
@@ -669,19 +671,37 @@ class PackedCorpus(object):
             self._shard_orders[int(epoch)] = got
         return got
 
-    def window_order(self, epoch, rank):
-        key = (int(epoch), int(rank))
+    def _orders_for_epoch(self, epoch):
+        """每个 rank（= shard_order 中的位置）的分片内窗口顺序。
+
+        ★ 2026-12-16 对齐 PyTorch `train_v3.PackedDataset.order(epoch)`：
+          同一个 RNG（`seed + epoch*100003`）先 `permutation(n_shards)` 得分片顺序，
+          再按该顺序**依次** `permutation(n_windows[si])` 得分片内顺序。
+          旧实现给每个分片单独用 `mix=seed*1000003+epoch*100003+si*7919` 起 RNG，
+          与 PyTorch 的窗口顺序不一致（同 seed/同分片/同 epoch 下 batch 内容不同）
+          ⇒ 生产配置逐 step 对拍必须对齐数据顺序。
+        """
+        key = int(epoch)
         got = self._orders.get(key)
         if got is None:
-            si = int(self.shard_order(epoch)[rank])
-            n = self._wins[si]
-            # 与 train_v3.py 同族：seed + epoch*100003，再掺物理分片号
-            mix = (self.seed * 1000003 + int(epoch) * 100003 + si * 7919) % (2 ** 62)
-            got = np.random.default_rng(int(mix)).permutation(n).astype(np.int64)
+            rng = np.random.default_rng(self.seed + key * 100003)
+            shard_order = rng.permutation(self.n_shards).astype(np.int64)
+            got = []
+            for si in shard_order:
+                got.append(rng.permutation(int(self._wins[int(si)])).astype(np.int64))
             if len(self._orders) > self.ORDER_CACHE:
                 self._orders.clear()
             self._orders[key] = got
         return got
+
+    def window_order(self, epoch, rank):
+        return self._orders_for_epoch(epoch)[int(rank)]
+
+    def rewind(self, epoch=0, rank=0, offset=0):
+        """把读取游标拨到 (epoch, rank, offset)，用于验证集固定顺序（PyT epoch=999）。"""
+        self.epoch = int(epoch)
+        self.rank = int(rank)
+        self.offset = int(offset)
 
     # ---- 取数据 ----
     def _load(self, si):
@@ -1275,7 +1295,7 @@ def _overlap_order(P, params):
 
 def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
                  top_k=2, shared=True, use_seg=True, ce_chunk=0, moe_state=None,
-                 return_qk_max=False):
+                 return_qk_max=False, include_aux=True):
     """一次前向 + shift 后的 CE。返回 `(loss, meta)`，`loss` 是 0 维张量。
 
     与参考实现（`model_v3.py:1368-1515`）对齐的三点：
@@ -1409,7 +1429,7 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
         if shared:
             mo = mo + V.situ_glu_orv(hn, L["S1"], L["S2"], L["S3"])
         # ★ MoE 辅助项（系数为 0 时这段完全跳过 ⇒ 与以前逐位相同）
-        if _aux_z or _aux_a:
+        if include_aux and (_aux_z or _aux_a):
             _E = int(L["router"].shape[0])
             _N = int(hn.shape[0])
             _lg = (hn @ L["router"].transpose(0, 1)) if _aux_z else None
@@ -1521,6 +1541,26 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
             _qk[_li, :_n] = _hm[:_n]
         meta["qk_max"] = _qk
     return loss, meta
+
+
+def eval_val_batches(P, cfg, kinds, cos, sin, batches,
+                     top_k=2, shared=True, use_seg=True, ce_chunk=0):
+    """在给定 [(ids, labels, seg), ...] 上算验证 CE（**不含** aux/z-loss）。
+
+    与 PyTorch `Trainer.validate` 同口径：每个 batch 单独算 token-mean CE，
+    最后对 **batch 取算术平均**（不是 token 加权）。返回 (mean_loss, n_batches, per_batch)。
+    """
+    vals = []
+    with T.no_grad():
+        for ids, labels, seg in batches:
+            loss, _meta = forward_loss(
+                P, cfg, kinds, cos, sin, ids, labels, seg,
+                top_k=top_k, shared=shared, use_seg=use_seg, ce_chunk=ce_chunk,
+                moe_state=None, return_qk_max=False, include_aux=False)
+            vals.append(_scalar(loss))
+    if not vals:
+        return float("nan"), 0, []
+    return float(sum(vals) / float(len(vals))), len(vals), vals
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -1793,6 +1833,29 @@ def build_arg_parser():
     g.add_argument("--fp16-gemm", action="store_true",
                    help="打开 fp16 GEMM（V100 实测慢 16.7%% 且多占 3GB，仅复现用）")
     g.add_argument("--log-every", type=int, default=10)
+    # ---- 可观测性：验证 / BPB / 6σ 尖峰告警（对齐 PyTorch train_v3）----
+    g.add_argument("--val-data", nargs="+", default=None,
+                   help="验证集分片（目录/文件/通配符，格式同 --data）。"
+                        "--val-every>0 时必须提供（PyT 在缺省时会回退训练集；"
+                        "ORV 明确拒绝，避免把训练集当验证集）")
+    g.add_argument("--val-every", type=int, default=0, metavar="N",
+                   help="每 N 个 optimizer step 做一次验证（默认 0=关闭；"
+                        "生产参考值 1000，触发点=(step+1)%%N==0）")
+    g.add_argument("--val-batches", type=int, default=32, metavar="N",
+                   help="每次验证取多少个 batch（batch 大小 = --batch micro-batch；"
+                        "每个 batch 算 token-mean CE，最终对 batch 取算术平均，"
+                        "对齐 PyT Trainer.validate）")
+    g.add_argument("--bytes-per-token", type=float, default=3.5035, metavar="B",
+                   help="语料 bytes/token；BPB = loss_nat / (bytes_per_token * ln2)"
+                        "（PyT 默认 3.5035；生产 V3 1.5B 传 4.7363）")
+    g.add_argument("--spike-window", type=int, default=128, metavar="N",
+                   help="尖峰检测滚动窗口（PyT 默认 128；窗口至少 20 个样本才开始判定）")
+    g.add_argument("--spike-sigma", type=float, default=6.0, metavar="S",
+                   help="尖峰阈值 z > sigma（PyT OLMo-core 口径：前 window-1 个 loss 的"
+                        "总体均值/总体标准差；默认 6.0）")
+    g.add_argument("--on-spike", default="warn", choices=["warn", "abort"],
+                   help="检测到尖峰的动作：warn=只告警继续（PyT 生产用法）；"
+                        "abort=记录后中止并落盘现场（ORV 未实现 PyT 的 rollback）")
     g.add_argument("--dp", type=int, default=0, metavar="N",
                    help="数据并行 world 大小（0 = 读 TGAI_DP_WORLD，默认 1 = 单卡）。"
                         "rank 仍由 TGAI_DP_RANK 指定，且每个进程必须只看见一张卡"
@@ -2007,6 +2070,23 @@ def main(argv=None):
     accum = int(a.accum)
     if accum < 1:
         raise SystemExit("--accum 必须 >= 1（实际 %d）" % accum)
+    if int(a.val_every) < 0:
+        raise SystemExit("--val-every 必须 >= 0（实际 %d）" % int(a.val_every))
+    if int(a.val_every) > 0:
+        if not a.val_data:
+            raise SystemExit(
+                "--val-every=%d 需要 --val-data（独立验证集分片）。"
+                "PyTorch train_v3 缺省会把训练集当验证集并打警告；ORV 明确拒绝，"
+                "避免验证指标虚报。修法：给 --val-data <验证集路径>"
+                % int(a.val_every))
+        if int(a.val_batches) < 1:
+            raise SystemExit("--val-batches 必须 >= 1（实际 %d）" % int(a.val_batches))
+    if float(a.bytes_per_token) <= 0.0:
+        raise SystemExit("--bytes-per-token 必须 > 0（实际 %r）" % (a.bytes_per_token,))
+    if int(a.spike_window) < 1:
+        raise SystemExit("--spike-window 必须 >= 1（实际 %d）" % int(a.spike_window))
+    if float(a.spike_sigma) < 0.0:
+        raise SystemExit("--spike-sigma 必须 >= 0（实际 %r）" % (a.spike_sigma,))
     _opt_meta = {}
     if a.opt == "muon":
         if str(a.ns_dtype).lower() != "fp32":
@@ -2066,6 +2146,21 @@ def main(argv=None):
         print("[data] WARN %d shards have no 'labels' array -> labels=ids"
               " (doc-start tokens stay supervised)" % (corpus.n_no_labels,), flush=True)
     corpus.check_vocab()
+    _val_corpus = None
+    _val_total = 0
+    if int(a.val_every) > 0:
+        _val_paths = expand_data_paths(a.val_data)
+        _val_corpus = PackedCorpus(_val_paths, seq=a.seq, seed=seed + 1,
+                                   bin_dtype=a.bin_dtype, vocab=a.vocab, verbose=False)
+        _val_corpus.check_vocab(verbose=False)
+        _val_total = int(_val_corpus.total_windows)
+        print("[val] shards=%d windows=%d tokens=%d batches/val=%d (micro_batch=%d) "
+              "bytes/token=%.4f bpb_const=%.6f order=PyT order(epoch=999)"
+              % (_val_corpus.n_shards, _val_total, _val_corpus.total_tokens,
+                 int(a.val_batches), int(a.batch), float(a.bytes_per_token),
+                 float(a.bytes_per_token) * math.log(2.0)), flush=True)
+        if any(os.path.abspath(p) == os.path.abspath(_val_paths[0]) for p in paths):
+            print("[val] WARN --val-data 与 --data 指向同一分片路径，验证=训练！", flush=True)
 
     # ---- 设备 ----
     T.set_default_device("cuda")
@@ -2392,10 +2487,19 @@ def main(argv=None):
 
     hist_tail = []
     losses, secs = [], []
+    ce_losses, aux_losses = [], []
     comm_hist = []                 # 每步 all_reduce 的墙钟（world=1 时全是 None）
     t_run0 = _now()
     step = start_step - 1
     aborted = None
+    spikes = list(saved.get("spikes") or []) if saved is not None else []
+    val_history = list(saved.get("val_history") or []) if saved is not None else []
+    best_val = (float(saved["best_val"])
+                if (saved is not None and saved.get("best_val") is not None)
+                else float("inf"))
+    best_val_step = saved.get("best_val_step") if saved is not None else None
+    _spike_det = OBS.SpikeDetector(window=int(a.spike_window),
+                                   sigma=float(a.spike_sigma))
     # ★ MoE 平衡状态：bias 跨步保留（随 checkpoint 存盘），scores/usage 每步刷新。
     _moe_state = {"bias": {}, "scores": {}, "usage": {}}
     if saved is not None and saved.get("moe_bias"):
@@ -2427,6 +2531,7 @@ def main(argv=None):
             _moe_state["usage"].clear()           # 只留本步使用率给 sign/aux-free bias 更新用
             _qk_collect = bool(_qk_tau > 0 and (step % _qk_every == 0))
             _micro_losses = []
+            _micro_aux = []
             _fwd_s = 0.0
             _bwd_s = 0.0
             _comm_sum = 0.0
@@ -2464,6 +2569,7 @@ def main(argv=None):
                     aborted = ("loss", lv_micro, step, ids, labels, seg)
                     break
                 _micro_losses.append(lv_micro)
+                _micro_aux.append(float(fmeta.get("aux", 0.0) or 0.0))
                 # ★ 数据并行「反向即归约」：必须在 backward **之前**装钩子
                 #   （accum==1 才用重叠；accum>1 时每个 micro 结束后 all_reduce，
                 #    数学等价，只是不做反向重叠）。
@@ -2537,6 +2643,9 @@ def main(argv=None):
                 continue
             _n_used = len(_micro_losses)
             lv = sum(_micro_losses) / float(_n_used)
+            _aux_mean = (sum(_micro_aux) / float(_n_used)) if _micro_aux else 0.0
+            ce_loss = (sum(x - y for x, y in zip(_micro_losses, _micro_aux))
+                       / float(_n_used))
             _comm_s = _comm_sum if _comm_any else None
             _t_opt = _now()
             # ★ 诊断钩子：把**每个参数**的梯度范数落盘（`TG_DP_DUMP_GRADS=<前缀>`）。
@@ -2605,7 +2714,54 @@ def main(argv=None):
                 print("%s[phase] fwd=%.4fs bwd=%.4fs opt=%.4fs total=%.4fs rest=%.4fs"
                       % (_prefix, _fwd_s, _bwd_s, _opt_s, dt,
                          dt - _fwd_s - _bwd_s - _opt_s), flush=True)
+            _done = int(step) + 1
+            _spike_info = _spike_det.check(ce_loss)
+            _spiked = bool(_spike_info["spike"])
+            _val = None
+            _val_vm = None
+            _val_nb = 0
+            _val_improved = False
+            if (int(a.val_every) > 0 and (_done % int(a.val_every) == 0)
+                    and _is_main and _val_corpus is not None):
+                # 对齐 PyTorch Trainer.validate：ds.order(epoch=999)
+                _val_corpus.rewind(epoch=999)
+                _bs = max(1, int(a.batch))
+                _limit = min(int(a.val_batches) * _bs, int(_val_total))
+                _batches = []
+                _taken = 0
+                while _taken < _limit:
+                    _nb = min(_bs, _limit - _taken)
+                    _batches.append(_val_corpus.take(_nb))
+                    _taken += _nb
+                _val, _val_nb, _per = eval_val_batches(
+                    P, cfg, kinds, _rope_tables, sin, _batches,
+                    top_k=int(a.top_k), shared=(not a.no_shared),
+                    use_seg=(not a.no_seg),
+                    ce_chunk=_ce_chunk_rows(getattr(a, "ce_chunk", 0)))
+                _val_vm = OBS.val_metrics(_val, float(a.bytes_per_token))
+                _val_improved = bool(_val < best_val)
+                if _val_improved:
+                    best_val = float(_val)
+                    best_val_step = int(_done)
+                val_history.append({
+                    "step": int(_done), "val": float(_val),
+                    "ppl": float(_val_vm["ppl"]), "bpb": float(_val_vm["bpb"]),
+                    "bpb_k": float(_val_vm["bpb_k"]),
+                    "bytes_per_token": float(a.bytes_per_token),
+                    "batches": int(_val_nb)})
+            if _spiked:
+                _srec = {"step": int(_done), "loss": float(ce_loss),
+                         "mean": float(_spike_info["mean"]),
+                         "std": float(_spike_info["std"]),
+                         "z": float(_spike_info["z"])}
+                spikes.append(_srec)
+                print("%s[spike] step=%d ce_loss=%.6f mean=%.6f std=%.6f z=%.2f (>%.1f) "
+                      "action=%s" % (_prefix, _done, ce_loss, _srec["mean"],
+                                     _srec["std"], _srec["z"], float(a.spike_sigma),
+                                     str(a.on_spike)), flush=True)
             losses.append(lv)
+            ce_losses.append(ce_loss)
+            aux_losses.append(_aux_mean)
             secs.append(dt)
             comm_hist.append(_comm_s)
             hist_tail.append([int(step), round(lv, 8)])
@@ -2614,6 +2770,8 @@ def main(argv=None):
             tok = int(a.batch) * int(_n_used) * int(cfg["seq"])
             rec = {"step": int(step), "loss": lv, "lr": float(lr), "gnorm": gnorm,
                    "accum": int(_accum), "micro": int(_n_used),
+                   "ce_loss": ce_loss, "aux": _aux_mean,
+                   "spike": _spiked,
                    "sec": dt, "tok": tok, "tok_s": tok / dt if dt > 0 else 0.0,
                    "comm_s": _comm_s,
                    "consumed": int(corpus.consumed),
@@ -2622,6 +2780,13 @@ def main(argv=None):
             if _qk_tau > 0 and _qk_max is not None:
                 rec["qk_max"] = float(np.max(_qk_max))
                 rec["qk_clipped"] = int(_qk_step_clip)
+            if _spike_info["z"] is not None:
+                rec["spike_z"] = float(_spike_info["z"])
+            if _val is not None:
+                rec["val_loss"] = float(_val)
+                rec["val_bpb"] = float(_val_vm["bpb"])
+                rec["val_ppl"] = float(_val_vm["ppl"])
+                rec["val_batches"] = int(_val_nb)
             if log_f is not None:
                 log_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 log_f.flush()
@@ -2630,12 +2795,18 @@ def main(argv=None):
                 ps = rt.pool_stats()
                 _qk_log = ((" qkmax=%.2f clip=%d" % (float(np.max(_qk_max)), _qk_step_clip))
                            if (_qk_tau > 0 and _qk_max is not None) else "")
+                _val_log = ((" val=%.4f ppl=%.2f bpb=%.3f%s"
+                             % (_val, _val_vm["ppl"], _val_vm["bpb"],
+                                " best" if _val_improved else ""))
+                            if _val is not None else "")
+                _spike_log = ((" SPIKE(z=%.2f)" % _spike_info["z"])
+                              if _spiked else "")
                 print("%sstep %6d/%d loss=%.6f lr=%.3e gnorm=%9.3f %.3fs tok/s=%8.1f "
-                      "peak_live=%.2fGiB consumed=%d%s%s"
+                      "peak_live=%.2fGiB consumed=%d%s%s%s%s"
                       % (_prefix, step, stop_step, lv, lr, gnorm, dt, rec["tok_s"],
                          _gib(ps["peak_live_bytes"]), corpus.consumed,
                          "" if _comm_s is None else " comm=%.3fs" % _comm_s,
-                         _qk_log),
+                          _qk_log, _val_log, _spike_log),
                       flush=True)
             # ---- 周期性存档（★ 只有 rank0 写盘）----
             if (a.out and _is_main and int(a.ckpt_every) > 0
@@ -2646,10 +2817,18 @@ def main(argv=None):
                                            "accum": int(accum), "opt": str(a.opt),
                                            "opt_meta": _opt_meta,
                                            "moe_bias": _moe_bias_json(),
+                                           "best_val": (None if not math.isfinite(best_val)
+                                                        else float(best_val)),
+                                           "best_val_step": best_val_step,
+                                           "val_history": val_history,
+                                           "spikes": spikes[-50:],
                                            "history_tail": hist_tail},
                              extra_meta={"loss": lv, "lr": float(lr)})
                 rm = ckpt.rotate(a.out, int(a.keep))
                 print("[ckpt] %s rotated_out=%d" % (d, len(rm)), flush=True)
+            if _spiked and str(a.on_spike) == "abort":
+                aborted = ("spike", float(_spike_info["z"]), step, ids, labels, seg)
+                break
     finally:
         stop_ev.set()
         th.join(timeout=3)
@@ -2664,25 +2843,26 @@ def main(argv=None):
     # ---- NaN/Inf：停下 + 存现场（绝不静默继续）----
     if aborted is not None:
         kind, value, bad_step, ids, labels, seg = aborted
+        _atag = "spike" if kind == "spike" else "nan"
         # ★ 每个 rank 都有自己的现场；文件名带 rank 后缀，避免 rank1 覆盖 rank0
         _nan_suf = "" if _is_main else "_r%d" % int(_dp.rank)
-        dump = os.path.join(a.out or ".", "nan",
-                            "nan_step_%06d%s" % (int(bad_step), _nan_suf))
+        dump = os.path.join(a.out or ".", _atag,
+                            "%s_step_%06d%s" % (_atag, int(bad_step), _nan_suf))
         os.makedirs(dump, exist_ok=True)
         np.savez(os.path.join(dump, "batch.npz"), ids=ids, labels=labels, seg=seg)
         try:
             save_params(os.path.join(dump, "params"), P)
             save_optimizer(os.path.join(dump, "opt"), opt)
             with open(os.path.join(dump, "train_state.json"), "w", encoding="utf-8") as f:
-                json.dump({"schema": SCHEMA, "step": int(bad_step), "kind": "nan_dump",
+                json.dump({"schema": SCHEMA, "step": int(bad_step), "kind": _atag + "_dump",
                            "seed": seed, "model": _jsonable(cfg), "schedule": dict(sc),
                            "data": corpus.state_dict(), "history_tail": hist_tail,
                            "bad": {"kind": kind, "value": value}}, f,
                           ensure_ascii=False, indent=1)
         except Exception as e:                    # pragma: no cover - 现场落盘失败
-            print("%s[nan] WARN 现场落盘失败：%s" % (_prefix, e), flush=True)
-        print("%s[nan] ABORT step=%d %s=%r dump=%s"
-              % (_prefix, bad_step, kind, value, dump), flush=True)
+            print("%s[%s] WARN 现场落盘失败：%s" % (_prefix, _atag, e), flush=True)
+        print("%s[%s] ABORT step=%d %s=%r dump=%s"
+              % (_prefix, _atag, bad_step, kind, value, dump), flush=True)
         if _is_main:
             print("RESULT " + json.dumps({"status": "aborted", "kind": kind,
                                           "value": value, "step": int(bad_step),
@@ -2699,6 +2879,11 @@ def main(argv=None):
                                           "accum": int(accum), "opt": str(a.opt),
                                           "opt_meta": _opt_meta,
                                           "moe_bias": _moe_bias_json(),
+                                          "best_val": (None if not math.isfinite(best_val)
+                                                       else float(best_val)),
+                                          "best_val_step": best_val_step,
+                                          "val_history": val_history,
+                                          "spikes": spikes[-50:],
                                           "history_tail": hist_tail},
                              extra_meta={"loss": losses[-1] if losses else None,
                                          "final": True})
@@ -2723,8 +2908,22 @@ def main(argv=None):
         "kinds": kinds,
         "step_range": [int(start_step), int(step) + 1],
         "losses": [round(x, 8) for x in losses],
+        "ce_losses": [round(x, 8) for x in ce_losses],
+        "aux_losses": [round(x, 8) for x in aux_losses],
         "loss_first": losses[0] if losses else None,
         "loss_last": losses[-1] if losses else None,
+        "val_history": val_history,
+        "best_val": (None if not math.isfinite(best_val) else float(best_val)),
+        "best_val_step": best_val_step,
+        "val_every": int(a.val_every),
+        "val_batches": int(a.val_batches),
+        "val_data": (list(a.val_data) if a.val_data else None),
+        "bytes_per_token": float(a.bytes_per_token),
+        "bpb_k": float(a.bytes_per_token) * math.log(2.0),
+        "spikes": spikes,
+        "spike": {"window": int(a.spike_window),
+                  "sigma": float(a.spike_sigma),
+                  "on_spike": str(a.on_spike)},
         "step_s_mean": float(np.mean(secs)) if secs else None,
         "step_s_steady": float(np.mean(steady)) if steady else None,
         "tok_s_steady": (int(a.batch) * accum * int(cfg["seq"]) / float(np.mean(steady))
