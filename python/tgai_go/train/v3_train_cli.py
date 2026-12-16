@@ -136,6 +136,7 @@ import time
 import numpy as np
 
 from tgai_go import train as T
+from tgai_go.train import moe_balance as MB
 from tgai_go.train import v3_moe as MOE
 from tgai_go.train import v3_ops as V
 
@@ -611,26 +612,15 @@ def update_moe_bias(P, cfg, state):
     **定义相同**。累加精度（fp32 vs fp64）会让 b 有 ~1e-7 量级抖动 —— 这是本实现唯一
     的非逐位等价点，对拍里已量化。
     """
-    scores = (state or {}).get("scores") or {}
-    if not scores:
-        return
+    if not state:
+        return 0
+    balance = cfg.get("moe_balance", "sign")
     top_k = int(cfg.get("top_k", 2) or 2)
     E = int(cfg["E"])
-    kk = min(top_k + 1, E)
-    q = 1.0 - float(top_k) / float(E)
-    bias = state.setdefault("bias", {})
-    for i, s in scores.items():
-        s = np.asarray(s, np.float32)
-        b = bias.get(i)
-        if b is None:
-            b = np.zeros(E, np.float32)
-        sel = s + np.asarray(b, np.float32).reshape(1, E)
-        # 第 kk 大的值：`-sel` 的第 kk 小（partition 是 O(N·E)，不排序）
-        alpha = -np.partition(-sel, kk - 1, axis=1)[:, kk - 1]
-        r = alpha[:, None] - s
-        b_hat = -np.quantile(r, q, axis=0)
-        b_hat = b_hat - b_hat.mean()
-        bias[i] = np.asarray(b_hat, np.float32)
+    gamma = float(cfg.get("moe_bias_lr", 1e-3) or 1e-3)
+    # 通用实现：quantile 读 state["scores"]；sign/aux-free 读 state["usage"]；
+    # 都在 opt.step() 之后调用（旧调用方只传 {"bias","scores"} 也保持兼容）。
+    return MB.update_bias(state, balance, top_k, E, bias_lr=gamma)
 
 
 def _embed(ids, P, cfg, seq, d):

@@ -101,6 +101,7 @@ _STEP_SYNC = os.environ.get("TG_STEP_SYNC", "1") != "0"
 
 from tgai_go import train as T
 from tgai_go.train import ckpt
+from tgai_go.train import moe_balance as MB
 from tgai_go.train import v3_moe as MOE
 from tgai_go.train import v3_ops as V
 from tgai_go.train import v3_masks as MK
@@ -116,29 +117,15 @@ NPY_MAGIC = b"\x93NUMPY"
 IGNORE_INDEX = -100            # 与 data_v3 / model_v3 的忽略值一致
 
 
-def _aux_coefs():
-    """读 MoE 辅助项系数：`(z_loss 系数, aux_bal 系数)`，默认都是 0。
+def _aux_coefs(cfg=None):
+    """读 MoE 辅助项系数：`(z_loss 系数, aux_bal 系数)`。
 
-    对齐 HOPE V3 的 `moe_router_z_loss` / `moe_aux_alpha`（各 1e-4）。
-    默认 0 ⇒ `forward_loss` 里那段**完全跳过**，训练损失与 1.0.7 逐位相同。
-    非法值抛 ValueError（不静默当 0，免得"以为开了其实没开"）。
+    优先级：cfg 的 `moe_router_z_loss` / `moe_aux_alpha`（与 PyTorch 参考同名）
+    → 环境变量 `ORV_Z_LOSS` / `ORV_AUX_BAL`（旧接口，兼容）→ 默认 0。
+    默认 0 ⇒ `forward_loss` 里那段**完全跳过**；非法值抛 ValueError（不静默当 0）。
     """
-    out = []
-    for nm in ("ORV_Z_LOSS", "ORV_AUX_BAL"):
-        raw = os.environ.get(nm, "")
-        if raw == "":
-            out.append(0.0)
-            continue
-        try:
-            v = float(raw)
-        except ValueError:
-            raise ValueError(
-                "%s=%r 不是数字。修法：传浮点数（如 0.0001），或删掉该环境变量"
-                % (nm, raw))
-        if v < 0:
-            raise ValueError("%s 不能为负（实际 %r）。修法：传 >=0 的浮点数" % (nm, v))
-        out.append(v)
-    return tuple(out)
+    return (MB.resolve_coef(cfg, "moe_router_z_loss", "ORV_Z_LOSS", 0.0),
+            MB.resolve_coef(cfg, "moe_aux_alpha", "ORV_AUX_BAL", 0.0))
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -1022,7 +1009,7 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
     #       P   = probs.mean(0)                        # 平均路由概率（有梯度）
     #       aux = z * moe_router_z_loss + (f*P).sum() * moe_aux_alpha
     #   系数默认 0 ⇒ **行为与以前逐位相同**；用 ORV_Z_LOSS / ORV_AUX_BAL 打开。
-    _aux_z, _aux_a = _aux_coefs()
+    _aux_z, _aux_a = _aux_coefs(cfg)
     aux_terms = []
     B, Tlen = int(ids.shape[0]), int(ids.shape[1])
     d = int(cfg["d"])
@@ -1077,11 +1064,11 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
     def _mlp_half(h, Li, L):
         hn = V.rmsnorm_orv(h, L["ln2"]).reshape(B * Tlen, d)
         _bal = cfg.get("moe_balance", "sign")
+        _bias = None
+        if moe_state is not None:
+            _bias = (moe_state.get("bias") or {}).get(Li)
         if _bal == "quantile":
             # K3 QB：sigmoid 亲和度 + 选中集合内重归一化；b 只影响选择（参考 ①②③）
-            _bias = None
-            if moe_state is not None:
-                _bias = (moe_state.get("bias") or {}).get(Li)
             eids, gates, _s = CLI._route_quantile(hn, L["router"], int(top_k), _bias)
             if moe_state is not None:
                 _sv = _s.to_numpy() if hasattr(_s, "to_numpy") else _s
@@ -1091,12 +1078,22 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
                                           L["W1"], L["W2"], L["W3"])
             else:
                 mo = MOE.moe_topk_orv(hn, eids, gates, L["W1"], L["W2"], L["W3"])
-        elif int(top_k) == 1:
+        elif int(top_k) == 1 and _bias is None:
             eids, g, _s = MOE.route_top1(hn, L["router"])
             mo = MOE.moe_dispatch_orv(hn, eids, g, L["W1"], L["W2"], L["W3"])
         else:
-            eids, gates, _s = MOE.route_topk(hn, L["router"], int(top_k))
-            mo = MOE.moe_topk_orv(hn, eids, gates, L["W1"], L["W2"], L["W3"])
+            # sign/aux-free：全专家 softmax；bias 只影响选择，门控用原始亲和度（PyT MoEv3）
+            eids, gates, _s = MOE.route_topk(hn, L["router"], int(top_k), _bias)
+            if int(top_k) == 1:
+                mo = MOE.moe_dispatch_orv(hn, eids[:, 0], gates[:, 0],
+                                          L["W1"], L["W2"], L["W3"])
+            else:
+                mo = MOE.moe_topk_orv(hn, eids, gates, L["W1"], L["W2"], L["W3"])
+        # 记录本步使用率（sign/aux-free 的 bias 更新用；每步开头清一次）
+        if _bal != "quantile" and moe_state is not None:
+            _E_ = int(L["router"].shape[0])
+            moe_state.setdefault("usage", {})[Li] = MB.usage_from_eids(
+                eids, int(hn.shape[0]), _E_)
         # 参考 MoEv3.forward：routed 聚合 → post_norm → (+ 共享专家)，顺序不能反
         if cfg.get("moe_post_norm"):
             mo = V.rmsnorm_orv(mo, L["post_norm"])
@@ -1106,18 +1103,9 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
         if _aux_z or _aux_a:
             _E = int(L["router"].shape[0])
             _N = int(hn.shape[0])
-            if _aux_z:
-                _lg = hn @ L["router"].transpose(0, 1)
-                # `x_j - log_softmax_j == lse`（对每列成立），见 nn.MoE._router_z_loss
-                _lp = T.functional.log_softmax(_lg, axis=-1)
-                _lse = (_lg - _lp).sum(axis=-1) / float(_E)
-                aux_terms.append((_lse * _lse).mean() * _aux_z)
-            if _aux_a:
-                _cnt = np.bincount(np.asarray(eids).reshape(-1), minlength=_E)
-                _f = T.tensor((_E / float(int(top_k) * _N))
-                              * _cnt.astype(np.float32))
-                _P = _s.sum(axis=0) * (1.0 / float(_N))
-                aux_terms.append((_f * _P).sum() * _aux_a)
+            _lg = (hn @ L["router"].transpose(0, 1)) if _aux_z else None
+            aux_terms.extend(MB.aux_terms(_lg, _s, eids, _E, int(top_k), _N,
+                                          z_coef=_aux_z, aux_coef=_aux_a))
         return mo.reshape(B, Tlen, d)
 
     _ar_legacy = os.environ.get("TG_ATTNRES_CKPT_LEGACY", "").strip().lower() in ("1", "true", "on", "yes")
@@ -1210,7 +1198,7 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
             _acc = _acc + _t
         loss = loss + _acc
         try:
-            _aux_val = float(_acc.read() if hasattr(_acc, "read") else _acc.data)
+            _aux_val = _scalar(_acc)
         except Exception:              # noqa: BLE001 - 纯日志用，取不到就留 0
             _aux_val = float("nan")
     meta = {"counts": counts, "n_csa": n_csa, "n_global": len(kinds) - n_csa,
@@ -1332,6 +1320,15 @@ def build_arg_parser():
     g.add_argument("--pad-id", dest="pad_id", type=int, default=None, metavar="N",
                    help="padding token id（参考 pad_token_id=256；该行恒 0 且不给梯度）。"
                         "默认不启用")
+    g.add_argument("--z-loss", dest="z_loss", type=float, default=None, metavar="COEF",
+                   help="MoE router z-loss 系数（参考 moe_router_z_loss=1e-4）。"
+                        "不给时读环境变量 ORV_Z_LOSS，再默认 0")
+    g.add_argument("--aux-alpha", dest="aux_alpha", type=float, default=None, metavar="COEF",
+                   help="MoE 互补序列均衡 aux 系数（参考 moe_aux_alpha=1e-4）。"
+                        "不给时读环境变量 ORV_AUX_BAL，再默认 0")
+    g.add_argument("--moe-bias-lr", dest="moe_bias_lr", type=float, default=None, metavar="GAMMA",
+                   help="sign/aux-free 平衡的偏置更新步长（参考 moe_bias_lr=1e-3；"
+                        "不给则默认 1e-3，不写入 cfg）")
     g.add_argument("--attn-res", dest="attn_res", action="store_true",
                    help="打开 BlockAttnRes 四段式层循环（参考 attn_res_enabled=True，"
                         "默认关；打开后 loss 曲线才与真 V3 同构）")
@@ -1533,6 +1530,15 @@ def _expand_cfg(a):
     cfg["top_k"] = int(getattr(a, "top_k", 2) or 2)
     if getattr(a, "moe_balance", None):
         cfg["moe_balance"] = str(a.moe_balance)
+    for _k, _attr in (("moe_router_z_loss", "z_loss"),
+                      ("moe_aux_alpha", "aux_alpha"),
+                      ("moe_bias_lr", "moe_bias_lr")):
+        _v = getattr(a, _attr, None)
+        if _v is not None:
+            _fv = float(_v)
+            if not np.isfinite(_fv) or _fv < 0:
+                raise SystemExit("%s 必须是非负有限数（实际 %r）" % (_k, _v))
+            cfg[_k] = _fv
     if getattr(a, "pad_id", None) is not None:
         cfg["pad_id"] = int(a.pad_id)
     if getattr(a, "attn_res", False):
@@ -1895,8 +1901,8 @@ def main(argv=None):
     t_run0 = _now()
     step = start_step - 1
     aborted = None
-    # ★ K3 quantile 平衡的状态：bias 跨步保留（随 checkpoint 存盘），scores 每步刷新。
-    _moe_state = {"bias": {}, "scores": {}}
+    # ★ MoE 平衡状态：bias 跨步保留（随 checkpoint 存盘），scores/usage 每步刷新。
+    _moe_state = {"bias": {}, "scores": {}, "usage": {}}
     if saved is not None and saved.get("moe_bias"):
         for _bk, _bv in saved["moe_bias"].items():
             _moe_state["bias"][int(_bk)] = np.asarray(_bv, np.float32)
@@ -1922,8 +1928,8 @@ def main(argv=None):
             else:
                 ids, labels, seg = corpus.take(int(a.batch))
             opt.zero_grad()
-            if _moe_state["scores"]:
-                _moe_state["scores"].clear()      # 只留本步的亲和度给 bias 更新用
+            _moe_state["scores"].clear()          # 只留本步的亲和度给 quantile bias 更新用
+            _moe_state["usage"].clear()           # 只留本步使用率给 sign/aux-free bias 更新用
             _t_fwd = _now()
             loss, fmeta = forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
                                        top_k=int(a.top_k), shared=(not a.no_shared),
@@ -2034,9 +2040,8 @@ def main(argv=None):
             else:
                 opt.step()
             # ★ 参考 Trainer.optim_step()：opt.step() 之后立刻 update_moe_bias()，
-            #   新 b 从下一步生效（因果性）。只有 quantile 平衡需要。
-            if cfg.get("moe_balance") == "quantile":
-                CLI.update_moe_bias(P, cfg, _moe_state)
+            #   新 b 从下一步生效（因果性）。quantile 与 sign/aux-free 都需要。
+            CLI.update_moe_bias(P, cfg, _moe_state)
             # ★ 权重已更新 ⇒ 必须让 fp16 权重影子失效，否则下一步会用上一步的 fp16 权重。
             #   `cuda.py` 写明"缓存失效责任在调用方"；只 amp_on 不失效是静默错误。
             if _AMP["gemm"]:
