@@ -56,10 +56,28 @@ def test_muon_scale_modes():
     assert T._muon_scale(8, 4, "none") == 1.0
 
 
-def test_muon_ns_dtype_fp16_explicit_error():
-    p = T.nn.Parameter(np.zeros((4, 4), np.float32))
+def test_muon_ns_dtype_fp16_accepted_on_cpu_and_invalid_rejected():
+    """PyTorch 语义：ns_dtype='fp16' 只在 CUDA 上走 half 迭代；CPU 仍走 fp32。"""
+    rng = np.random.default_rng(7)
+    w0 = rng.normal(0, 0.1, (8, 12)).astype(np.float32)
+    gs = [rng.normal(0, 0.05, (8, 12)).astype(np.float32) for _ in range(2)]
+    p32 = T.nn.Parameter(w0.copy())
+    p16 = T.nn.Parameter(w0.copy())
+    o32 = T.optim.Muon([p32], lr=0.02, momentum=0.95, nesterov=True,
+                       weight_decay=0.1, ns_dtype="fp32")
+    o16 = T.optim.Muon([p16], lr=0.02, momentum=0.95, nesterov=True,
+                       weight_decay=0.1, ns_dtype="fp16")
+    for g in gs:
+        p32.grad = g.copy()
+        p16.grad = g.copy()
+        o32.step()
+        o16.step()
+    # CPU 上 fp16 与 fp32 的 NS 路径相同（PyTorch `if X.is_cuda` 同口径）
+    assert np.array_equal(np.asarray(p32.to_numpy(), np.float32),
+                          np.asarray(p16.to_numpy(), np.float32))
     with pytest.raises((NotImplementedError, ValueError)):
-        T.optim.Muon([p], lr=0.01, ns_dtype="fp16")
+        T.optim.Muon([T.nn.Parameter(np.zeros((4, 4), np.float32))],
+                     lr=0.01, ns_dtype="bf16")
 
 
 def test_mixed_lr_scaling_and_parser_aliases():
@@ -80,9 +98,21 @@ def test_mixed_lr_scaling_and_parser_aliases():
     assert abs(opt.muon.lr - 0.02) < 1e-15
 
 
-def test_main_rejects_muon_ns_fp16_before_data():
-    with pytest.raises(SystemExit, match="ns-dtype"):
-        VP.main(["--data", "does_not_exist.npz", "--opt", "muon", "--ns-dtype", "fp16"])
+def test_main_accepts_muon_ns_fp16_in_parser():
+    """--ns-dtype fp16 现在是合法选项（不再提前报错）；非法值仍由 argparse 拒绝。"""
+    ap = VP.build_arg_parser()
+    a = ap.parse_args(["--data", "x", "--opt", "muon", "--ns-dtype", "fp16",
+                       "--muon-state-dtype", "fp16"])
+    assert a.ns_dtype == "fp16" and a.muon_state_dtype == "fp16"
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--data", "x", "--opt", "muon", "--ns-dtype", "bf16"])
+    # MixedMuonAdamW 接受 ns_dtype=fp16（构造阶段不报错；CPU 退回 fp32 NS）
+    p = T.nn.Parameter(np.zeros((4, 4), np.float32))
+    opt = OM.MixedMuonAdamW([p], [], lr_muon=0.04, lr_adamw=1e-3,
+                            ns_dtype="fp16", state_dtype="fp16")
+    assert opt.muon.ns_dtype == "fp16" and opt.muon.fp16_mom is True
+    with pytest.raises(ValueError):
+        OM.MixedMuonAdamW([p], [], ns_dtype="bf16")
 
 
 def test_mixed_and_adafactor_state_roundtrip_cpu():

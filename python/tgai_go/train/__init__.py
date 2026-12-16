@@ -5593,6 +5593,63 @@ def _newton_schulz5_gpu(rt, x, steps=5, eps=1e-7, fast=False):
     return x
 
 
+def _f16_mul_scalar(rt, x16, s):
+    """half 标量乘的 PyTorch 语义：round_half(float(x) * float32(s))。
+
+    实测 V100 PyTorch：half tensor * Python 标量先把标量转 float32 在 float 域相乘，
+    再 round-to-nearest-even 回 half（与 `(x.float()*np.float32(s)).half()` 逐位一致）。
+    """
+    return rt.cast_f32_to_f16(rt.scale(rt.cast_f16_to_f32(x16), _f32(s)))
+
+
+def _f16_add(rt, a16, b16):
+    """half 加法：round_half(float(a) + float(b))（PyTorch half+half 同口径）。"""
+    return rt.cast_f32_to_f16(
+        rt.add(rt.cast_f16_to_f32(a16), rt.cast_f16_to_f32(b16)))
+
+
+def _newton_schulz5_gpu_fp16(rt, x, steps=5, eps=1e-7):
+    """Newton-Schulz fp16 迭代，对齐 PyTorch `optim_v3.zeropower_via_newtonschulz5(ns_dtype='fp16')`。
+
+    PyTorch 语义：
+      ① 归一化在 fp32：X = G.fp32; X = X / (X.norm() + eps)；
+      ② CUDA 上 X = X.to(fp16)，随后每轮 A = X@X.T、B = b*A + c*(A@A)、
+         X = a*X + B@X **全部在 fp16**（cuBLAS fp16 输入/fp32 累加→fp16 输出；
+         标量乘/加按 half 逐次舍入）；
+      ③ 迭代结束转回 fp32 再转置回原形状。
+
+    已实测（V100，2026-12-16）：对 (64,128)/(128,64)/(32,32)/(16,31)/(64,64)
+    与 PyTorch fp16 NS **逐位相同**；大形状（如 256×128）残留 ~5/32768 个归一化
+    元素在 fp16 舍入边界翻转，来源是 ORV `sumsq_parallel` 与 `torch.norm` 的
+    fp32 归约顺序差（~3e-8–8e-8 相对）→ NS 后最多 2 个 fp16 ulp（见 docs）。
+    """
+    transposed = False
+    if int(x.shape[0]) > int(x.shape[1]):
+        x = rt.transpose2d(x)
+        transposed = True
+    rows, cols = int(x.shape[0]), int(x.shape[1])
+    # ① 归一化在 fp32（与 fp32 NS 同一条 sumsq_parallel + 显式 f32 运算）
+    sumsq = rt.read_scalar(rt.sumsq_parallel(x))
+    nrm = np.sqrt(np.float32(sumsq))
+    denom = np.float32(nrm + np.float32(eps))
+    xn = rt.div_scalar(x, float(denom))
+    X = rt.cast_f32_to_f16(xn)                      # ② fp16 迭代起点
+    a = _f32(3.4445)
+    b = _f32(-4.7750)
+    c = _f32(2.0315)
+    for _ in range(int(steps)):
+        A = rt.cast_f32_to_f16(rt.gemm_f16_nt_raw(X, X, rows, rows, cols))
+        AA = rt.cast_f32_to_f16(rt.gemm_f16_nt_raw(A, A, rows, rows, rows))
+        B = _f16_add(rt, _f16_mul_scalar(rt, A, b),
+                     _f16_mul_scalar(rt, AA, c))
+        BX = rt.cast_f32_to_f16(rt.gemm_f16_nn_raw(B, X, rows, rows, cols))
+        X = _f16_add(rt, _f16_mul_scalar(rt, X, a), BX)
+    out = rt.cast_f16_to_f32(X)                     # ③ 回 fp32
+    if transposed:
+        out = rt.transpose2d(out)
+    return out
+
+
 def _muon_default_ns_fast():
     """Newton-Schulz 默认走哪条路。
 
@@ -5683,11 +5740,10 @@ class Muon(_Optim):
                 "Muon adjust_mode=%r 非法。修法：选 original / match_rms_adamw / none"
                 % (adjust_mode,))
         self.ns_dtype = str(ns_dtype).lower()
-        if self.ns_dtype != "fp32":
+        if self.ns_dtype not in ("fp32", "fp16"):
             raise NotImplementedError(
-                "ORV Muon 目前只支持 ns_dtype='fp32'（收到 %r）。"
-                "修法：先传 fp32；fp16 Newton-Schulz 训练内核尚未实现，"
-                "不要在训练里静默按 fp32 冒充 fp16。" % (ns_dtype,))
+                "ORV Muon 的 ns_dtype 只支持 'fp32' / 'fp16'（收到 %r）。"
+                "修法：传 fp32 或 fp16；不要用其它字符串静默冒充。" % (ns_dtype,))
         #: Newton-Schulz 走哪条路。**默认 None = 按策略解析**（见 `_muon_default_ns_fast`）：
         #: CUDA 上默认 True（cuBLAS + 并行归约），`TG_MUON_NS_PARITY=1` 才回到逐位对齐 numpy 的慢路径。
         #:
@@ -5828,9 +5884,23 @@ class Muon(_Optim):
             g = np.asarray(g.to_numpy(), np.float32)
         if p.data.ndim == 2:
             if self.wd:
-                p.data = p.data - self.lr * self.wd * p.data
-            self.buf[i] = self.mom * self.buf[i] + g
-            u = g + self.mom * self.buf[i] if self.nesterov else self.buf[i]
+                # PyTorch Muon: p.mul_(1 - lr*wd)（标量先按 float32 取整）
+                p.data = p.data * np.float32(1.0 - float(self.lr) * float(self.wd))
+            if self.fp16_mom:
+                # PyTorch fp16 状态：buf.mul_(mom).add_(g.to(fp16)) 两次 half 舍入；
+                # upd = g + mom*buf.to(fp32)（fp32）。
+                b = np.asarray(self.buf[i], np.float16)
+                t = (b.astype(np.float32) * np.float32(self.mom)).astype(np.float16)
+                g16 = np.asarray(g, np.float32).astype(np.float16)
+                bn = (t.astype(np.float32) + g16.astype(np.float32)).astype(np.float16)
+                self.buf[i] = bn
+                bf = bn.astype(np.float32)
+                u = (np.asarray(g, np.float32) + np.float32(self.mom) * bf
+                     if self.nesterov else bf)
+            else:
+                self.buf[i] = np.float32(self.mom) * self.buf[i] + g
+                u = (g + np.float32(self.mom) * self.buf[i]
+                     if self.nesterov else self.buf[i])
             o = _newton_schulz5(np.asarray(u, np.float32))
             scale = _muon_scale(p.data.shape[0], p.data.shape[1], self.adjust_mode)
             p.data = p.data - self.lr * scale * o
@@ -5860,22 +5930,26 @@ class Muon(_Optim):
         rows = int(p.shape[0])
         cols = int(p.shape[1])
         u = rt.empty(p.shape, dtype=np.float32)
-        # fp16 动量：内核要 fp32 buffer，所以先 cast 出来、用完再写回 fp16。
-        # 瞬时只多一个张量的 fp32（最大约 100 MB），换来 3B 上省 5.5 GiB。
         buf = self.buf[i]
+        # PyTorch Muon: wd 因子 fac = 1 - lr*wd（Python double 算出再按 f32 传内核）；
+        # fp16 动量按 half 域两次舍入（muon_momentum_f16 内核），fp32 动量走
+        # muon_momentum_pyt。两者都不改旧 `muon_momentum`（optim_polaris 仍用旧语义）。
+        wd_factor = _f32(1.0 - float(self.lr) * float(self.wd)) if self.wd else _f32(1.0)
         if self.fp16_mom:
-            buf32 = rt.cast_f16_to_f32(buf)
+            rt.muon_momentum_f16(
+                p._gpu, g._gpu, buf, u,
+                _f32(self.mom), wd_factor, bool(self.wd), bool(self.nesterov),
+            )
         else:
-            buf32 = buf
-        rt.muon_momentum(
-            p._gpu, g._gpu, buf32, u,
-            _f32(self.mom),
-            _f32(self.lr * self.wd) if self.wd else 0.0,
-            bool(self.wd), bool(self.nesterov),
-        )
-        if self.fp16_mom:
-            rt.cast_f32_to_f16_into(buf32, buf)
-        o = _newton_schulz5_gpu(rt, u, steps=self.ns_steps, fast=self.ns_fast)
+            rt.muon_momentum_pyt(
+                p._gpu, g._gpu, buf, u,
+                _f32(self.mom), wd_factor, bool(self.wd), bool(self.nesterov),
+            )
+        if self.ns_dtype == "fp16":
+            # PyTorch 只在 CUDA 上启用 fp16 NS 迭代；CPU 路径（_step_cpu）保持 fp32。
+            o = _newton_schulz5_gpu_fp16(rt, u, steps=self.ns_steps)
+        else:
+            o = _newton_schulz5_gpu(rt, u, steps=self.ns_steps, fast=self.ns_fast)
         scale = _muon_scale(rows, cols, self.adjust_mode)
         rt.sub_scale_(p._gpu, o, _f32(self.lr * scale))
 
@@ -5993,6 +6067,7 @@ class _LRSchedulerModule:
     ConstantLR = _sched_impl.ConstantLR
     LinearLR = _sched_impl.LinearLR
     CosineLR = _sched_impl.CosineLR
+    CosineDecayLR = _sched_impl.CosineDecayLR
     StepLR = _sched_impl.StepLR
     LambdaLR = _sched_impl.LambdaLR
     make_scheduler = staticmethod(_sched_impl.make_scheduler)

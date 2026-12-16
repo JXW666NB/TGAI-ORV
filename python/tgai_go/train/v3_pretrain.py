@@ -1634,7 +1634,8 @@ def check_resume_state(st, cfg, sched_cfg, seed):
                          "（不给 --seed 时会自动沿用 checkpoint 里的值）"
                          % (old_seed, seed))
     old_s = st.get("schedule") or {}
-    diff = [k for k in ("base_lr", "eta_min", "warmup_steps", "t_max")
+    diff = [k for k in ("base_lr", "eta_min", "warmup_steps", "t_max",
+                        "total_steps", "min_lr_ratio")
             if k in old_s and not _close(old_s[k], sched_cfg[k])]
     if diff:
         raise SystemExit(
@@ -1808,7 +1809,8 @@ def build_arg_parser():
                    help="Muon Newton-Schulz 步数（默认 5）")
     g.add_argument("--ns-dtype", dest="ns_dtype", default="fp32",
                    choices=["fp32", "fp16"],
-                   help="Newton-Schulz 迭代精度（PyTorch 生产用 fp16；ORV 目前只实现 fp32，传 fp16 会明确报错）")
+                   help="Newton-Schulz 迭代精度（PyTorch 生产用 fp16；ORV 支持 fp32 / fp16，"
+                        "fp16 仅在 CUDA 上生效，CPU 退回 fp32，与 PyTorch 一致）")
     g.add_argument("--muon-beta1", dest="muon_beta1", type=float, default=0.9,
                    help="--opt muon 的 AdamW 组 beta1（PyTorch 默认 0.9）")
     g.add_argument("--muon-beta2", dest="muon_beta2", type=float, default=0.95,
@@ -1898,12 +1900,21 @@ def build_arg_parser():
 
 
 def _sched_cfg(a, steps):
+    """LR 计划配置（PyTorch `optim_v3.cosine_schedule` 口径）。
+
+    `total_steps` 是整个训练 horizon；`warmup_steps` 不截断（warmup ≥ total 时
+    全程线性 warmup，与 PyTorch 的 `if step < warmup_steps` 分支一致）。
+    `t_max`/`horizon` 仅保留给旧 checkpoint 校验/日志兼容；新训练用
+    `CosineDecayLR(total_steps, warmup_steps, min_lr_ratio)`，不再是 torch
+    CosineAnnealingLR 语义（后者第 0 步 lr=0 且 T_max 后会回升）。
+    """
     steps = int(steps)
     warmup = int(a.warmup_steps) if int(a.warmup_steps) > 0 else \
         int(round(float(a.warmup_ratio) * steps))
-    warmup = max(0, min(warmup, steps - 1)) if steps > 1 else 0
+    warmup = max(0, int(warmup))
     return {"base_lr": float(a.lr), "eta_min": float(a.lr) * float(a.min_lr_ratio),
-            "warmup_steps": int(warmup),
+            "warmup_steps": int(warmup), "total_steps": steps,
+            "min_lr_ratio": float(a.min_lr_ratio),
             "t_max": int(max(1, steps - warmup)), "horizon": steps}
 
 
@@ -2089,18 +2100,13 @@ def main(argv=None):
         raise SystemExit("--spike-sigma 必须 >= 0（实际 %r）" % (a.spike_sigma,))
     _opt_meta = {}
     if a.opt == "muon":
-        if str(a.ns_dtype).lower() != "fp32":
-            raise SystemExit(
-                "--ns-dtype=%s 尚未支持：ORV Muon 只实现了 fp32 Newton-Schulz。"
-                "修法：先显式用 --ns-dtype fp32 做数值对拍/续训；"
-                "fp16 NS 训练内核待实现，不能用 fp32 静默冒充。" % (a.ns_dtype,))
         _msd = getattr(a, "muon_state_dtype", None)
         if _msd is None:
             _msd = "fp16" if bool(a.muon_fp16_mom) else "fp32"
         a._muon_state_resolved = str(_msd).lower()
         _opt_meta = {"muon_adjust": str(a.muon_adjust),
                      "muon_ns_steps": int(a.ns_steps),
-                     "muon_ns_dtype": "fp32",
+                     "muon_ns_dtype": str(a.ns_dtype).lower(),
                      "muon_state_dtype": str(a._muon_state_resolved),
                      "muon_betas": [float(a.muon_beta1), float(a.muon_beta2)]}
     if int(a.seq) < 2:
@@ -2225,12 +2231,14 @@ def main(argv=None):
             weight_decay=float(a.wd),
             betas=(float(a.muon_beta1), float(a.muon_beta2)),
             eps=float(a.eps), momentum=float(a.muon_momentum),
-            ns_steps=int(a.ns_steps), adjust_mode=str(a.muon_adjust),
-            ns_dtype="fp32", state_dtype=str(a._muon_state_resolved))
-        print("[muon] Muon %d tensors / %.2fM params (lr=%g adjust=%s ns=%d state=%s) | "
+             ns_steps=int(a.ns_steps), adjust_mode=str(a.muon_adjust),
+             ns_dtype=str(a.ns_dtype).lower(),
+             state_dtype=str(a._muon_state_resolved))
+        print("[muon] Muon %d tensors / %.2fM params (lr=%g adjust=%s ns=%d ns_dtype=%s state=%s) | "
               "AdamW %d tensors / %.2fM params (lr=%g betas=(%g,%g))"
               % (len(_muon_p), _ostat["muon_numel"] / 1e6, float(a.muon_lr),
-                 str(a.muon_adjust), int(a.ns_steps), str(a._muon_state_resolved),
+                 str(a.muon_adjust), int(a.ns_steps), str(a.ns_dtype).lower(),
+                 str(a._muon_state_resolved),
                  len(_adamw_p), _ostat["adamw_numel"] / 1e6, float(a.lr),
                  float(a.muon_beta1), float(a.muon_beta2)), flush=True)
     elif a.opt == "int8gpu":
@@ -2374,13 +2382,17 @@ def main(argv=None):
         print("[amp] mode=%s state=%r" % (a.amp, T.amp_state()), flush=True)
 
     sc = _sched_cfg(a, int(a.steps))
-    sched = T.optim.lr_scheduler.CosineLR(
-        opt, T_max=sc["t_max"], eta_min=sc["eta_min"],
-        warmup_steps=sc["warmup_steps"], warmup_start=0.0)
+    # PyTorch 生产配方语义：warmup 第 0 步=base/warmup（不是 0），
+    # 余弦阶段从 warmup 结束算，步数 >= total_steps 后钳制在 min_lr_ratio。
+    sched = T.optim.lr_scheduler.CosineDecayLR(
+        opt, total_steps=sc["total_steps"], warmup_steps=sc["warmup_steps"],
+        min_lr_ratio=sc["min_lr_ratio"])
     print("[optim] AdamW lr=%.3e wd=%.3g betas=(%.3g,%.3g) eps=%.1e clip=%.3g"
           % (a.lr, a.wd, a.beta1, a.beta2, a.eps, a.grad_clip), flush=True)
-    print("[sched] CosineLR warmup=%d t_max=%d eta_min=%.3e horizon=%d"
-          % (sc["warmup_steps"], sc["t_max"], sc["eta_min"], sc["horizon"]), flush=True)
+    print("[sched] CosineDecayLR(PyT cosine_schedule) warmup=%d total=%d "
+          "min_lr_ratio=%g eta_min=%.3e horizon=%d"
+          % (sc["warmup_steps"], sc["total_steps"], sc["min_lr_ratio"],
+             sc["eta_min"], sc["horizon"]), flush=True)
 
     # ---- 续训：恢复参数 / 优化器 / 调度器 / 数据位置 ----
     start_step = 0
@@ -2403,7 +2415,10 @@ def main(argv=None):
         if not a.reschedule:
             check_resume_state(saved, cfg,
                                {"base_lr": sc["base_lr"], "eta_min": sc["eta_min"],
-                                "warmup_steps": sc["warmup_steps"], "t_max": sc["t_max"]},
+                                "warmup_steps": sc["warmup_steps"],
+                                "total_steps": sc["total_steps"],
+                                "min_lr_ratio": sc["min_lr_ratio"],
+                                "t_max": sc["t_max"]},
                                seed)
         else:
             print("[resume] --reschedule: LR plan may jump (intended)", flush=True)

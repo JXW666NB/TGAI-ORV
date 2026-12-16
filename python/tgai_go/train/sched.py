@@ -14,7 +14,8 @@
 """
 import math
 
-__all__ = ["ConstantLR", "LinearLR", "CosineLR", "StepLR", "LambdaLR", "make_scheduler"]
+__all__ = ["ConstantLR", "LinearLR", "CosineLR", "CosineDecayLR", "StepLR",
+           "LambdaLR", "make_scheduler"]
 
 
 class _Sched(object):
@@ -125,6 +126,43 @@ class CosineLR(_Sched):
         return self.eta_min + (self.base_lr - self.eta_min) * (1.0 + math.cos(math.pi * k / self.T_max)) / 2.0
 
 
+class CosineDecayLR(_Sched):
+    """PyTorch `optim_v3.cosine_schedule` 语义：线性 warmup + 余弦退火 + 末端钳制。
+
+    与 `CosineLR`（torch CosineAnnealingLR 语义）的区别：
+      * warmup 第 n 步（0-based）为 `base_lr * (n + 1) / max(1, warmup_steps)`
+        （`CosineLR` 是 `n / warmup_steps`，第 0 步为 0）；
+      * 余弦阶段进度为 `(n - warmup) / max(1, total_steps - warmup)`，
+        `lr = base_lr * (min_lr_ratio + (1 - min_lr_ratio) * cos)`；
+      * `n >= total_steps` 时**钳制**在 `base_lr * min_lr_ratio`（不回升）。
+
+    与 PyTorch `train_v3.Trainer.set_lr` → `optim_v3.cosine_schedule(step,
+    total_steps, warmup_steps, base_lr, min_lr_ratio)` 逐表达式一致；`step` 是
+    0-based 的优化器步号（即第 1 个训练步对应 step=0）。
+    """
+
+    def __init__(self, optimizer, total_steps, warmup_steps=0, min_lr_ratio=0.1,
+                 base_lr=None):
+        super().__init__(optimizer, base_lr)
+        if int(total_steps) < 1:
+            raise ValueError("CosineDecayLR 的 total_steps 必须 ≥1。修法：传总步数")
+        self.total_steps = int(total_steps)
+        self.warmup_steps = max(0, int(warmup_steps))
+        self.min_lr_ratio = float(min_lr_ratio)
+        if self.min_lr_ratio < 0.0:
+            raise ValueError("CosineDecayLR 的 min_lr_ratio 必须 ≥0")
+
+    def lr_at(self, n):
+        n = int(n)
+        if n < self.warmup_steps:
+            return self.base_lr * (n + 1) / max(1, self.warmup_steps)
+        if n >= self.total_steps:
+            return self.base_lr * self.min_lr_ratio
+        prog = (n - self.warmup_steps) / max(1, self.total_steps - self.warmup_steps)
+        cos = 0.5 * (1.0 + math.cos(math.pi * prog))
+        return self.base_lr * (self.min_lr_ratio + (1 - self.min_lr_ratio) * cos)
+
+
 class LambdaLR(_Sched):
     """等价 torch.optim.lr_scheduler.LambdaLR（fn 收到步号，返回倍率）。"""
 
@@ -141,7 +179,7 @@ class LambdaLR(_Sched):
 def make_scheduler(name, optimizer, **kw):
     """按名字构造。name ∈ {constant, linear, cosine, step, lambda}，大小写不敏感。"""
     table = {"constant": ConstantLR, "linear": LinearLR, "cosine": CosineLR,
-             "step": StepLR, "lambda": LambdaLR}
+             "cosine_decay": CosineDecayLR, "step": StepLR, "lambda": LambdaLR}
     key = str(name).strip().lower()
     if key not in table:
         raise ValueError("未知调度器 %r。修法：选 %s 之一" % (name, sorted(table)))

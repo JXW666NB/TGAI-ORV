@@ -94,6 +94,9 @@ class MixedMuonAdamW(object):
         self.muon_ns_steps = int(ns_steps)
         self.muon_ns_dtype = str(ns_dtype).lower()
         self.muon_state_dtype = str(state_dtype).lower()
+        if self.muon_ns_dtype not in ("fp32", "fp16"):
+            raise ValueError("muon ns_dtype 只支持 fp32 / fp16，收到 %r"
+                             % (ns_dtype,))
         if self.muon_state_dtype not in ("fp32", "fp16"):
             raise ValueError("muon state_dtype 只支持 fp32 / fp16，收到 %r"
                              % (state_dtype,))

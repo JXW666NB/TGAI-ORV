@@ -3211,6 +3211,47 @@ extern "C" __global__ void adamw_update_multi_bf16(
     float step = __fdiv_rn(__fmul_rn(lr, mh), denom);
     p[j] = __fsub_rn(pi, step);
 }
+
+/* ---- PyTorch Muon 口径的动量/权重衰减/Newton-Schulz fp16 支撑内核 ----
+ * 不碰旧 `muon_momentum`（optim_polaris 仍用旧语义：p -= wd_lr*p、fp32 状态）。
+ * PyTorch `optim_v3.Muon.step`：
+ *   ① wd: p.mul_(1 - lr*wd)；
+ *   ② fp32 动量: buf = mom*buf + g; upd = g + mom*buf (nesterov)；
+ *   ③ fp16 动量: buf 存 fp16，buf.mul_(mom).add_(g.to(fp16))（两次 half 舍入），
+ *      upd = g + mom * buf.to(fp32)（fp32）。
+ * 下面的内核把 wd 因子 fac=1-lr*wd 由 Python 侧按 float32 传入，逐步
+ * __fmul_rn/__fadd_rn 显式取整，保证与 PyTorch 逐位可比（half 舍入用
+ * `tg_f32_to_f16_bits` / `tg_f16_bits_to_f32`，RTNE）。
+ */
+extern "C" __global__ void muon_momentum_pyt(
+    float* p, const float* g, float* buf, float* u, int n,
+    float mom, float wd_factor, int do_wd, int nesterov) {
+    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    if (do_wd) p[i] = __fmul_rn(p[i], wd_factor);
+    float b = __fadd_rn(__fmul_rn(mom, buf[i]), g[i]);
+    buf[i] = b;
+    if (nesterov) u[i] = __fadd_rn(g[i], __fmul_rn(mom, b));
+    else u[i] = b;
+}
+
+extern "C" __global__ void muon_momentum_f16(
+    float* p, const float* g, unsigned short* buf, float* u, int n,
+    float mom, float wd_factor, int do_wd, int nesterov) {
+    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    if (do_wd) p[i] = __fmul_rn(p[i], wd_factor);
+    /* buf.mul_(mom) 在 half 域取整，再 .add_(g.to(fp16)) 在 half 域取整 */
+    float b_old = tg_f16_bits_to_f32((unsigned int)buf[i]);
+    unsigned int t_bits = tg_f32_to_f16_bits(__fmul_rn(mom, b_old));
+    float t = tg_f16_bits_to_f32(t_bits);
+    float g16 = tg_f16_bits_to_f32(tg_f32_to_f16_bits(g[i]));
+    unsigned int b_bits = tg_f32_to_f16_bits(__fadd_rn(t, g16));
+    buf[i] = (unsigned short)b_bits;
+    float bf = tg_f16_bits_to_f32(b_bits);
+    if (nesterov) u[i] = __fadd_rn(g[i], __fmul_rn(mom, bf));
+    else u[i] = bf;
+}
 """
 
 
@@ -10696,6 +10737,48 @@ class CudaRuntime:
             self._ptr(p), self._ptr(g), self._ptr(buf), self._ptr(u),
             (n, ctypes.c_int),
             (float(mom), ctypes.c_float), (float(wd_lr), ctypes.c_float),
+            (1 if do_wd else 0, ctypes.c_int),
+            (1 if nesterov else 0, ctypes.c_int),
+        ])
+
+    def muon_momentum_pyt(self, p, g, buf, u, mom, wd_factor, do_wd, nesterov):
+        """PyTorch Muon 口径：wd 因子 fac=1-lr*wd，fp32 动量。原地写 p/buf，输出 u。"""
+        for b in (p, buf, u):
+            self._split_forget_ptr(b)
+        n = int(p.n)
+        if int(g.n) != n or int(buf.n) != n or int(u.n) != n:
+            raise CudaError(
+                "muon_momentum_pyt 长度不一致: p=%d g=%d buf=%d u=%d" % (n, g.n, buf.n, u.n) + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+        if n <= 0:
+            return
+        if n > 2147483647:
+            raise CudaError("muon_momentum_pyt 元素个数超过 int32" + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+        grid, block = self._ewise_grid(n)
+        self.launch("muon_momentum_pyt", grid, block, [
+            self._ptr(p), self._ptr(g), self._ptr(buf), self._ptr(u),
+            (n, ctypes.c_int),
+            (float(mom), ctypes.c_float), (float(wd_factor), ctypes.c_float),
+            (1 if do_wd else 0, ctypes.c_int),
+            (1 if nesterov else 0, ctypes.c_int),
+        ])
+
+    def muon_momentum_f16(self, p, g, buf16, u, mom, wd_factor, do_wd, nesterov):
+        """PyTorch Muon fp16 动量语义（buf16 为 fp16 位模式缓冲，uint16/float16 均可）。"""
+        for b in (p, buf16, u):
+            self._split_forget_ptr(b)
+        n = int(p.n)
+        if int(g.n) != n or int(buf16.n) != n or int(u.n) != n:
+            raise CudaError(
+                "muon_momentum_f16 长度不一致: p=%d g=%d buf=%d u=%d" % (n, g.n, buf16.n, u.n) + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+        if n <= 0:
+            return
+        if n > 2147483647:
+            raise CudaError("muon_momentum_f16 元素个数超过 int32" + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+        grid, block = self._ewise_grid(n)
+        self.launch("muon_momentum_f16", grid, block, [
+            self._ptr(p), self._ptr(g), self._ptr(buf16), self._ptr(u),
+            (n, ctypes.c_int),
+            (float(mom), ctypes.c_float), (float(wd_factor), ctypes.c_float),
             (1 if do_wd else 0, ctypes.c_int),
             (1 if nesterov else 0, ctypes.c_int),
         ])

@@ -1,5 +1,10 @@
 # Muon + AdamW 混合优化器、参数路由与非 AdamW 状态存档/续训（2026-12-16，V100）
 
+> **更新（2026-12-16 第 13 轮）**：本文件写于 fp16 Newton-Schulz / fp16 动量语义/
+> LR warmup 对齐之前（其中“ns_dtype 只实现 fp32、fp16 明确报错”已过时）。最新实现与
+> 对拍见 `docs/measurements/MUON_FP16_LR_20261216.md`：支持 `--ns-dtype fp16`、
+> fp16 动量 half 域逐位对齐、`CosineDecayLR` 对齐 PyTorch `cosine_schedule`。
+
 ## 实现
 
 ### 1) 通用 ORV 能力
