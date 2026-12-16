@@ -1,4 +1,4 @@
-## [1.0.36] - 2026-12-05
+## [1.0.36] - 2026-12-16
 
 **内置 POLARIS 优化器**（社区插件 `tgai-polaris` 1.0.0 整体收入仓库，作者 BLLM）。
 
@@ -10,6 +10,32 @@
   CUDA 路径沿用作者真机验证（本机无 GPU 复验）。
 - 数值口径冲突如实记录：本仓库历史基准（旧版）同 lr 明显差于 AdamW；作者 v1.0.0 自建玩具任务优于 AdamW；
   未在同一基准对齐，故不进默认路径。
+
+### V3 1.5B 训练配方支持与 ORV↔PyTorch 算子级对拍（2026-12-16）
+
+补齐 TGAI V3 1.5B（`save_v3_1_5b`）训练差距并逐项留下实测证据（`docs/measurements/`）：
+
+- **训练能力**：QK-Clip / QKmax 遥测（`QKCLIP_PARITY_20261216.md`）；MoE aux 与
+  router z-loss（`QKCLIP`/`OBSERVABILITY` 文档）；hetero RoPE/partial rotary、MQA、
+  SWA128 接入训练器与 `--preset save_v3_1_5b`（`HETERO_MQA_PRESET_20261216.md`）；
+  `--accum` 真梯度累积（`ACCUM_PARITY_20261216.md`）；val/BPB、QKmax 日志、6σ 尖峰
+  告警（`OBSERVABILITY_20261216.md`）；Muon 等非 AdamW 状态存档/续训
+  （`MUON_STATE_PARITY_20261216.md`，`muon_fp16` 续训 0 差）。
+- **算子级逐位对齐**：PyTorch 2.6 `torch.norm` 归约（76/76 形状/seed 逐位）、half GEMM
+  C=fp16、非连续转置 NS 布局、动量 Nesterov 与参数更新 FMA、fp32 GEMM、
+  RMSNorm 前向、SiTU-GLU 前向均逐位一致；Muon 四种 NS/state 精度组合×2 步参数与
+  动量缓冲 maxdiff=0.0；见 `MUON_EXACT_20261216.md`、`RMSNORM_ALIGN_20261216.md`、
+  `SITU_ALIGN_20261216.md`。
+- **1.5B 生产配置实测**：V100 32GB 单步/低负载实测与 ORV amp-off 峰值 31.77 GiB
+  （`BENCH_V3_1_5B_V100_20261216.md`）；满配置 B4×48 期间主机两次 WHEA MCE 重启，
+  满配置多步/benchmark 未完成（硬件风险如实记录）。1.5B 低负载前向对拍：ORV fp32 vs
+  PyTorch fp32 `loss_rel≈1.6e-6`、aux 逐位相同（`PARITY_15B_FWD_20261216.md`）。
+- **生产配方差距审计**：生产日志为 `amp=fp16（autocast+GradScaler）`、`moe_impl=sorted`、
+  `ce_chunk=512`、`grad_ckpt=1`；ORV 当前 `--amp` 是保守 GEMM fp16、无 sorted 开关，
+  已量化差异（`PROD_RECIPE_GAP_20261216.md`）。另发现 PyTorch `amp=fp16` 前向本身
+  非确定（同模型同数据 3 次 loss_ce 极差 1.29e-2），逐位验收需用 fp32 路径。
+- **导出链路**：ORV V3 checkpoint → PyTorch `inference_v3` `.pt` 导出与生产推理链
+  验证（`EXPORT_V3_20261216.md`）；GO 引擎 V3 算子仍待 GO 侧实现。
 
 ## [1.0.35] - 2026-12-04
 

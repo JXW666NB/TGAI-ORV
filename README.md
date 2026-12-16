@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/JXW666NB/TGAI-ORV.svg)](https://github.com/JXW666NB/TGAI-ORV/stargazers)
 
-**当前版本：1.0.32**（2026-11-25 发布 · [PyPI](https://pypi.org/project/tgai-orv/) · [Release 说明](https://github.com/JXW666NB/TGAI-ORV/releases/tag/v1.0.32)）
+**当前版本：1.0.36**（2026-12-16 发布 · [PyPI](https://pypi.org/project/tgai-orv/) · [Release 说明](https://github.com/JXW666NB/TGAI-ORV/releases/tag/v1.0.36)）
 
 **用纯 Python 跑深度学习训练，不需要 PyTorch。** 自动微分、张量算子、优化器、训练循环都是自带的；
 CUDA 后端直接调**驱动 + cuBLAS + NVRTC**，所以 `pip install` 之后就能用，**不用装 CUDA Toolkit、
@@ -166,6 +166,7 @@ int8 优化器内核二分定位）就在这条线上：3B 从「53L OOM、步�
 保持 `--allow-lossy-int8` 显式开启；单卡 48GB 的 5B/7B 需要 bf16 权重/梯度或 ZeRO/EP。
 
 
+**1.0.36 更新**：内置 POLARIS 优化器（experimental）；TGAI V3 1.5B（`save_v3_1_5b`）训练能力补齐（QK-Clip/QKmax、MoE aux/z-loss、hetero RoPE/partial、MQA、SWA128、`--accum`、Muon 状态续训、val/BPB/6σ 可观测性）；ORV↔PyTorch 算子级逐位对齐（`torch.norm`/fp32 GEMM/RMSNorm/SiTU-GLU 前向、half GEMM、fp16 NS 与 Muon 四组合），1.5B 低负载前向对拍 aux 逐位相同、loss_rel≈1.6e-6；实测与生产配方差距见 `docs/measurements/`（含 `PROD_RECIPE_GAP_20261216.md`、`PARITY_15B_FWD_20261216.md`、`MUON_EXACT_20261216.md`）。
 **1.0.35 更新**：`--opt int8sqrt`（2.125 B/参数，sqrt 域量化，3.32B 峰值再降 2.98 GiB，对 fp32 真值偏差不高于 m8v16）；AttnRes 打分对 batch>1 向量化（b2 吞吐 +24%~45%，每步发射减半）；`grad_bf16` 内核支持（P1，默认关）。实测见 `docs/measurements/` 与 `docs/design/`。
 **5B 单卡训练（1.0.34）**：`--amp tf32 --opt int8offload` 把优化器状态放 pinned 主机内存，
 单卡 4090 48GB 可训 **5.07B / seq512 / batch1**：**1.89 s/步、38.6 GiB 峰值**（270 tok/s）。
