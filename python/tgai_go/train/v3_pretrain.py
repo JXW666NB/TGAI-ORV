@@ -1506,7 +1506,12 @@ def build_arg_parser():
                    help="训练到第几步（同时也是 LR 余弦的 horizon）")
     g.add_argument("--stop-at", type=int, default=0,
                    help="跑到第几步就停（0 = 用 --steps）。制造中断用：--steps 60 --stop-at 30")
-    g.add_argument("--batch", type=int, default=1, help="每步几条序列（真 V3 用梯度累积）")
+    g.add_argument("--batch", type=int, default=1,
+                   help="每微步（micro-batch）几条序列（真 V3 用 --accum 累积）")
+    g.add_argument("--accum", type=int, default=1, metavar="N",
+                   help="梯度累积 micro-batches 数：每优化器步做 N 次 forward+backward"
+                        "（每次 loss 乘 1/N），然后统一 clip/step/update_moe_bias/QK-Clip；"
+                        "参考 PyTorch --accum（V3 生产=48）；默认 1")
     g.add_argument("--lr", type=float, default=3e-4)
     g.add_argument("--min-lr-ratio", type=float, default=0.1,
                    help="eta_min = lr * ratio（参考实现默认 0.1）")
@@ -1780,6 +1785,9 @@ def main(argv=None):
         apply_preset(a, a.preset)
     if int(a.steps) < 1:
         raise SystemExit("--steps 必须 >= 1")
+    accum = int(a.accum)
+    if accum < 1:
+        raise SystemExit("--accum 必须 >= 1（实际 %d）" % accum)
     if int(a.seq) < 2:
         raise SystemExit("--seq 必须 >= 2（shift 后至少要剩 1 个目标 token）")
     stop_step = int(a.stop_at) if int(a.stop_at) > 0 else int(a.steps)
@@ -1814,8 +1822,11 @@ def main(argv=None):
           % (corpus.n_shards, fmts, corpus.seq, corpus.total_windows,
              corpus.total_tokens, corpus.scan_sec), flush=True)
     print("[data] 1 epoch = %d windows = %d tokens; steps/epoch @B=%d = %d"
-          % (corpus.total_windows, corpus.total_windows * corpus.seq, int(a.batch),
-             corpus.total_windows // max(1, int(a.batch))), flush=True)
+    % (corpus.total_windows, corpus.total_windows * corpus.seq, int(a.batch),
+             corpus.total_windows // max(1, int(a.batch) * accum)), flush=True)
+    print("[accum] micro_batch=%d × accum=%d = %d seq/opt-step (%d token/opt-step)"
+          % (int(a.batch), accum, int(a.batch) * accum,
+             int(a.batch) * accum * int(corpus.seq)), flush=True)
     if corpus.n_no_labels:
         print("[data] WARN %d shards have no 'labels' array -> labels=ids"
               " (doc-start tokens stay supervised)" % (corpus.n_no_labels,), flush=True)
@@ -2023,6 +2034,10 @@ def main(argv=None):
     # ---- 续训：恢复参数 / 优化器 / 调度器 / 数据位置 ----
     start_step = 0
     if saved is not None:
+        if saved.get("accum") is not None and int(saved["accum"]) != int(accum):
+            raise SystemExit("checkpoint 的 accum=%s 与本次 --accum=%d 不一致。"
+                             "修法：续训用同一个 --accum（有效 batch 与数据位置口径）"
+                             % (saved.get("accum"), accum))
         if not a.reschedule:
             check_resume_state(saved, cfg,
                                {"base_lr": sc["base_lr"], "eta_min": sc["eta_min"],
@@ -2135,108 +2150,127 @@ def main(argv=None):
         _qk_entries = None
         _qk_clip_stats = None
         _qk_seen_max = 0.0
+        _accum = int(accum)
+        _accum_scale = 1.0 / float(_accum)
         for step in range(start_step, stop_step):
             lr = sched.step()
             t0 = _now()
-            if _dp is not None:
-                # 每个 rank 取不同的样本：先跳掉 rank 份，取自己那份，再跳掉后面剩下的。
-                for _ in range(_dp.rank):
-                    corpus.take(int(a.batch))
-                ids, labels, seg = corpus.take(int(a.batch))
-                for _ in range(_dp.world - 1 - _dp.rank):
-                    corpus.take(int(a.batch))
-            else:
-                ids, labels, seg = corpus.take(int(a.batch))
             opt.zero_grad()
             _moe_state["scores"].clear()          # 只留本步的亲和度给 quantile bias 更新用
             _moe_state["usage"].clear()           # 只留本步使用率给 sign/aux-free bias 更新用
-            _t_fwd = _now()
             _qk_collect = bool(_qk_tau > 0 and (step % _qk_every == 0))
-            loss, fmeta = forward_loss(P, cfg, kinds, _rope_tables, sin, ids, labels, seg,
-                                       top_k=int(a.top_k), shared=(not a.no_shared),
-                                       use_seg=(not a.no_seg),
-                                       ce_chunk=_ce_chunk_rows(
-                                           getattr(a, "ce_chunk", 0)),
-                                       moe_state=_moe_state,
-                                       return_qk_max=_qk_collect)
-            if _qk_collect and "qk_max" in fmeta:
-                _qk_max = fmeta["qk_max"]
-            _fwd_s = _now() - _t_fwd
-            lv = _scalar(loss)
-            if not _is_finite(lv):
-                aborted = ("loss", lv, step, ids, labels, seg)
-                break
-            # ★ 数据并行「反向即归约」：必须在 backward **之前**装钩子（钩子挂在
-            #   `Tensor.backward` 的叶子 .grad 写入点，见 dp_overlap 模块文档）。
-            #   world<=1 / TG_DP_OVERLAP=0 / 图里有梯度检查点 / 已经有 .grad …… 时
-            #   返回 None，走原来的「反向结束后一次性 all_reduce」路径（零行为变化）。
-            _ov = None
-            if _dp is not None and _overlap_enabled():
-                try:
-                    _ov = _dp.begin_overlap(params, order=_overlap_order(P, params))
-                except Exception as _ovexc:              # noqa: BLE001
-                    # 重叠归约是**可选优化**：初始化失败只该退回老路径，不该把训练搞崩。
-                    # 但必须**响亮**（打印 + 写进 stats），不允许静默降级。
-                    print("%s[dp] WARN 重叠归约初始化失败（%r）⇒ 本步退回不重叠路径"
-                          % (_prefix, _ovexc), flush=True)
-                    _dp.abort_overlap()
-                    _ov = None
-            _t_bwd = _now()
-            try:
-                loss.backward()
-            except BaseException:
-                # 反向中途异常：会话可能已经把部分桶发了出去，必须拆掉传输/钩子，
-                # 否则下一步 begin_overlap 会报「上一个会话没结束」。
-                if _ov is not None:
-                    _dp.abort_overlap()
-                _ov = None
-                raise
-            _bwd_s = _now() - _t_bwd
-            del loss
-            # ★ 必须在裁剪**之前**归约：否则 gnorm 只是本 rank 的范数，
-            #   裁剪阈值在各 rank 上会不一致，梯度就不同步了。
-            _comm_s = None
-            if _dp is not None:
-                _t_r = _now()
-                _st = None
-                if _ov is not None:
-                    # 反向结束时把剩下的桶补发、等齐、写回；返回 None 表示会话在
-                    # 反向开始时已安全退回（原因在 dp.overlap_stats["reason"]）。
-                    _st = _dp.finish_overlap()
-                    _check_overlap_stats(_st, _dp.world)
-                if _st is None:
-                    _dp.all_reduce_grads(params)
+            _micro_losses = []
+            _fwd_s = 0.0
+            _bwd_s = 0.0
+            _comm_sum = 0.0
+            _comm_any = False
+            fmeta = None
+            ids = labels = seg = None
+            # ★ 真梯度累积（对齐 PyTorch Trainer：micro_step × accum → optim_step 一次）
+            #   每个 micro-step：forward_loss（已含 aux/z-loss）→ loss*(1/accum) → backward；
+            #   梯度在 backward 中自动累加（opt.zero_grad 只在 optimizer step 前做一次）。
+            #   QKmax 遥测：每个 micro 都算（采样步），model._qk_max 语义=最后一次 micro 的值；
+            #   MoE quantile/sign 的 scores/usage 也由最后一次 micro 覆盖（与 PyT 一致）。
+            for _mi in range(_accum):
+                if _dp is not None:
+                    # 每个 rank 取不同的样本：先跳掉 rank 份，取自己那份，再跳掉后面剩下的。
+                    for _ in range(_dp.rank):
+                        corpus.take(int(a.batch))
+                    ids, labels, seg = corpus.take(int(a.batch))
+                    for _ in range(_dp.world - 1 - _dp.rank):
+                        corpus.take(int(a.batch))
                 else:
-                    # 任务要求的 stats：暴露时间 / 重叠时间 / 桶数 / pending 是否归零
-                    if (os.environ.get("TG_DP_TIMING")
-                            or (int(a.log_every) > 0
-                                and (step - start_step) % int(a.log_every) == 0)):
-                        print("%s[dp-ov] exposed=%.2fms comm=%.2fms overlapped=%.2fms "
-                              "buckets=%d pending_zeroed=%s zero_filled=%d late=%d "
-                              "bwd=%.4fs open=%.2fms mode=%s params=%d deduped=%d"
-                              % (_prefix, _st.get("exposed_ms", -1.0),
-                                 _st.get("comm_ms", -1.0), _st.get("overlapped_ms", -1.0),
-                                 int(_st.get("buckets", 0)),
-                                 str(_st.get("pending_zeroed")),
-                                 int(_st.get("zero_filled", 0)),
-                                 int(_st.get("late_buckets", 0)), _bwd_s,
-                                 float(_st.get("open_ms", -1.0)),
-                                 str(_st.get("mode")), int(_st.get("params", 0)),
-                                 int(_st.get("deduped", 0))), flush=True)
-                        if os.environ.get("TG_DP_OV_DEBUG") and _st.get("bucket_comm_ms"):
-                            print("%s[dp-ov-dbg] per_bucket_ms=%s"
-                                  % (_prefix, _st.get("bucket_comm_ms")), flush=True)
-                _comm_s = _now() - _t_r
-                if os.environ.get("TG_DP_TIMING") and _st is None:
-                    # 老路径才打打包/带宽统计（重叠路径的 exposed/comm 已在上面打印）
-                    _nred = sum(1 for q in params if getattr(q, "grad", None) is not None)
-                    _bytes = sum(int(q.grad._gpu.n) * 4 for q in params
-                                 if getattr(q, "grad", None) is not None)
-                    print("[dp] reduce %.4f s  grads=%d  bytes=%.2f GiB  => %.1f GB/s"
-                          "[%s]"
-                          % (_comm_s, _nred, _bytes / float(1 << 30),
-                             (_bytes / _comm_s) / 1e9 if _comm_s > 0 else 0.0,
-                             _dp.backend), flush=True)
+                    ids, labels, seg = corpus.take(int(a.batch))
+                _t_fwd = _now()
+                loss, fmeta = forward_loss(P, cfg, kinds, _rope_tables, sin, ids, labels, seg,
+                                           top_k=int(a.top_k), shared=(not a.no_shared),
+                                           use_seg=(not a.no_seg),
+                                           ce_chunk=_ce_chunk_rows(
+                                               getattr(a, "ce_chunk", 0)),
+                                           moe_state=_moe_state,
+                                           return_qk_max=_qk_collect)
+                if _qk_collect and "qk_max" in fmeta:
+                    _qk_max = fmeta["qk_max"]
+                _fwd_s += _now() - _t_fwd
+                lv_micro = _scalar(loss)
+                if not _is_finite(lv_micro):
+                    aborted = ("loss", lv_micro, step, ids, labels, seg)
+                    break
+                _micro_losses.append(lv_micro)
+                # ★ 数据并行「反向即归约」：必须在 backward **之前**装钩子
+                #   （accum==1 才用重叠；accum>1 时每个 micro 结束后 all_reduce，
+                #    数学等价，只是不做反向重叠）。
+                _ov = None
+                if _dp is not None and _accum == 1 and _overlap_enabled():
+                    try:
+                        _ov = _dp.begin_overlap(params, order=_overlap_order(P, params))
+                    except Exception as _ovexc:              # noqa: BLE001
+                        # 重叠归约是可选优化：初始化失败只该退回老路径，不该把训练搞崩。
+                        print("%s[dp] WARN 重叠归约初始化失败（%r）⇒ 本步退回不重叠路径"
+                              % (_prefix, _ovexc), flush=True)
+                        _dp.abort_overlap()
+                        _ov = None
+                _t_bwd = _now()
+                try:
+                    if _accum == 1:
+                        loss.backward()
+                    else:
+                        (loss * _accum_scale).backward()
+                except BaseException:
+                    # 反向中途异常：会话可能已经把部分桶发了出去，必须拆掉传输/钩子。
+                    if _ov is not None:
+                        _dp.abort_overlap()
+                    _ov = None
+                    raise
+                _bwd_s += _now() - _t_bwd
+                del loss
+                if _dp is not None:
+                    _t_r = _now()
+                    _st = None
+                    if _ov is not None:
+                        _st = _dp.finish_overlap()
+                        _check_overlap_stats(_st, _dp.world)
+                    if _st is None:
+                        _dp.all_reduce_grads(params)
+                    else:
+                        if (os.environ.get("TG_DP_TIMING")
+                                or (int(a.log_every) > 0
+                                    and (step - start_step) % int(a.log_every) == 0)):
+                            print("%s[dp-ov] exposed=%.2fms comm=%.2fms overlapped=%.2fms "
+                                  "buckets=%d pending_zeroed=%s zero_filled=%d late=%d "
+                                  "bwd=%.4fs open=%.2fms mode=%s params=%d deduped=%d"
+                                  % (_prefix, _st.get("exposed_ms", -1.0),
+                                     _st.get("comm_ms", -1.0),
+                                     _st.get("overlapped_ms", -1.0),
+                                     int(_st.get("buckets", 0)),
+                                     str(_st.get("pending_zeroed")),
+                                     int(_st.get("zero_filled", 0)),
+                                     int(_st.get("late_buckets", 0)), _bwd_s,
+                                     float(_st.get("open_ms", -1.0)),
+                                     str(_st.get("mode")), int(_st.get("params", 0)),
+                                     int(_st.get("deduped", 0))), flush=True)
+                            if os.environ.get("TG_DP_OV_DEBUG") and _st.get("bucket_comm_ms"):
+                                print("%s[dp-ov-dbg] per_bucket_ms=%s"
+                                      % (_prefix, _st.get("bucket_comm_ms")), flush=True)
+                    _cm = _now() - _t_r
+                    _comm_sum += _cm
+                    _comm_any = True
+                    if os.environ.get("TG_DP_TIMING") and _st is None:
+                        _nred = sum(1 for q in params if getattr(q, "grad", None) is not None)
+                        _bytes = sum(int(q.grad._gpu.n) * 4 for q in params
+                                     if getattr(q, "grad", None) is not None)
+                        print("[dp] reduce %.4f s  grads=%d  bytes=%.2f GiB  => %.1f GB/s"
+                              "[%s]"
+                              % (_cm, _nred, _bytes / float(1 << 30),
+                                 (_bytes / _cm) / 1e9 if _cm > 0 else 0.0,
+                                 _dp.backend), flush=True)
+            if aborted is not None:
+                break
+            if not _micro_losses:
+                continue
+            _n_used = len(_micro_losses)
+            lv = sum(_micro_losses) / float(_n_used)
+            _comm_s = _comm_sum if _comm_any else None
             _t_opt = _now()
             # ★ 诊断钩子：把**每个参数**的梯度范数落盘（`TG_DP_DUMP_GRADS=<前缀>`）。
             #   放在裁剪之前、归约之后 —— 这时梯度已经是最终值。
@@ -2310,8 +2344,9 @@ def main(argv=None):
             hist_tail.append([int(step), round(lv, 8)])
             if len(hist_tail) > 64:
                 del hist_tail[:-64]
-            tok = int(a.batch) * int(cfg["seq"])
+            tok = int(a.batch) * int(_n_used) * int(cfg["seq"])
             rec = {"step": int(step), "loss": lv, "lr": float(lr), "gnorm": gnorm,
+                   "accum": int(_accum), "micro": int(_n_used),
                    "sec": dt, "tok": tok, "tok_s": tok / dt if dt > 0 else 0.0,
                    "comm_s": _comm_s,
                    "consumed": int(corpus.consumed),
@@ -2340,8 +2375,9 @@ def main(argv=None):
                     and (step + 1) % int(a.ckpt_every) == 0):
                 d = save_run(a.out, step + 1, corpus, P, opt, sched,
                              state_extra={"seed": seed, "model": _jsonable(cfg),
-                                          "schedule": dict(sc), "batch": int(a.batch), "moe_bias": _moe_bias_json(),
-                                          "history_tail": hist_tail},
+                                           "schedule": dict(sc), "batch": int(a.batch),
+                                           "accum": int(accum), "moe_bias": _moe_bias_json(),
+                                           "history_tail": hist_tail},
                              extra_meta={"loss": lv, "lr": float(lr)})
                 rm = ckpt.rotate(a.out, int(a.keep))
                 print("[ckpt] %s rotated_out=%d" % (d, len(rm)), flush=True)
@@ -2390,7 +2426,8 @@ def main(argv=None):
     if a.out and not a.no_final_save and _is_main:
         final_dir = save_run(a.out, step + 1, corpus, P, opt, sched,
                              state_extra={"seed": seed, "model": _jsonable(cfg),
-                                          "schedule": dict(sc), "batch": int(a.batch), "moe_bias": _moe_bias_json(),
+                                          "schedule": dict(sc), "batch": int(a.batch),
+                                          "accum": int(accum), "moe_bias": _moe_bias_json(),
                                           "history_tail": hist_tail},
                              extra_meta={"loss": losses[-1] if losses else None,
                                          "final": True})
@@ -2417,11 +2454,12 @@ def main(argv=None):
         "loss_last": losses[-1] if losses else None,
         "step_s_mean": float(np.mean(secs)) if secs else None,
         "step_s_steady": float(np.mean(steady)) if steady else None,
-        "tok_s_steady": (int(a.batch) * int(cfg["seq"]) / float(np.mean(steady))
+        "tok_s_steady": (int(a.batch) * accum * int(cfg["seq"]) / float(np.mean(steady))
                          if steady else None),
         "batch": int(a.batch),
+        "accum": int(accum),
         "world": _world,
-        "global_batch": int(a.batch) * _world,
+        "global_batch": int(a.batch) * accum * _world,
         "dp": (_dp.stats() if _dp is not None else None),
         "comm_s_median": float(np.median(_comm_vals)) if _comm_vals else None,
         "comm_s_min": float(np.min(_comm_vals)) if _comm_vals else None,
