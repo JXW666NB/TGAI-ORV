@@ -5638,6 +5638,22 @@ def _muon_ns_gemm_mode():
     return "fp32"
 
 
+def _muon_scale(rows, cols, mode):
+    """Muon 的形状相关缩放（与 PyTorch `optim_v3.Muon.adjust_mode` 同口径）。
+
+    * ``match_rms_adamw``（Moonlight / Kimi K2 / PyT 默认）：``0.2*sqrt(max(n,m))``
+    * ``original``（Keller Jordan 原始口径）：``sqrt(max(1, n/m))``
+    * ``none``：1.0
+    """
+    rows = int(rows)
+    cols = int(cols)
+    if mode == "match_rms_adamw":
+        return 0.2 * float(np.sqrt(float(_builtin_max(rows, cols))))
+    if mode == "none":
+        return 1.0
+    return float(np.sqrt(_builtin_max(1.0, rows / float(cols))))
+
+
 class Muon(_Optim):
     """Muon：动量 + Newton-Schulz 正交化；2D 走 Muon，其余回退 AdamW 式更新。
 
@@ -5658,8 +5674,20 @@ class Muon(_Optim):
     """
 
     def __init__(self, params, lr=0.02, momentum=0.95, nesterov=True, weight_decay=0.0,
-                 fp16_mom=False, ns_fast=None, ns_steps=5):
+                 fp16_mom=False, ns_fast=None, ns_steps=5,
+                 adjust_mode="original", ns_dtype="fp32"):
         _Optim.__init__(self, params, lr)
+        self.adjust_mode = str(adjust_mode)
+        if self.adjust_mode not in ("original", "match_rms_adamw", "none"):
+            raise ValueError(
+                "Muon adjust_mode=%r 非法。修法：选 original / match_rms_adamw / none"
+                % (adjust_mode,))
+        self.ns_dtype = str(ns_dtype).lower()
+        if self.ns_dtype != "fp32":
+            raise NotImplementedError(
+                "ORV Muon 目前只支持 ns_dtype='fp32'（收到 %r）。"
+                "修法：先传 fp32；fp16 Newton-Schulz 训练内核尚未实现，"
+                "不要在训练里静默按 fp32 冒充 fp16。" % (ns_dtype,))
         #: Newton-Schulz 走哪条路。**默认 None = 按策略解析**（见 `_muon_default_ns_fast`）：
         #: CUDA 上默认 True（cuBLAS + 并行归约），`TG_MUON_NS_PARITY=1` 才回到逐位对齐 numpy 的慢路径。
         #:
@@ -5804,7 +5832,7 @@ class Muon(_Optim):
             self.buf[i] = self.mom * self.buf[i] + g
             u = g + self.mom * self.buf[i] if self.nesterov else self.buf[i]
             o = _newton_schulz5(np.asarray(u, np.float32))
-            scale = np.sqrt(_builtin_max(1.0, p.data.shape[0] / p.data.shape[1]))
+            scale = _muon_scale(p.data.shape[0], p.data.shape[1], self.adjust_mode)
             p.data = p.data - self.lr * scale * o
         else:
             b1, b2 = 0.9, 0.999
@@ -5848,7 +5876,7 @@ class Muon(_Optim):
         if self.fp16_mom:
             rt.cast_f32_to_f16_into(buf32, buf)
         o = _newton_schulz5_gpu(rt, u, steps=self.ns_steps, fast=self.ns_fast)
-        scale = float(np.sqrt(_builtin_max(1.0, rows / cols)))
+        scale = _muon_scale(rows, cols, self.adjust_mode)
         rt.sub_scale_(p._gpu, o, _f32(self.lr * scale))
 
     @_invalidate_fp16_after_step
@@ -6213,4 +6241,3 @@ def __getattr__(name):
         return getattr(_duo, name)
     raise AttributeError("module %r has no attribute %r。修法：用 T.help() 查可用名字"
                          % (__name__, name))
-

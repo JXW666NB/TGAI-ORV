@@ -107,6 +107,7 @@ from tgai_go.train import v3_moe as MOE
 from tgai_go.train import v3_ops as V
 from tgai_go.train import v3_masks as MK
 from tgai_go.train import v3_train_cli as CLI
+from tgai_go.train import optim_muon as OM
 
 __all__ = ["PackedCorpus", "build_arg_parser", "main",
            "param_slots", "save_params", "load_params",
@@ -143,6 +144,75 @@ def _qk_clip_entries(P, cfg):
         nk = (int(k.shape[0]) // d_k) if k is not None else 0
         entries.append({"q": q, "k": k, "n_q": nq, "n_kv": nk, "d_k": d_k})
     return entries
+
+
+def _named_params_pyt(P):
+    """ORV 参数树 → PyTorch 风格命名 [(name, tensor)]（按 id 去重，tie 只保留 embed.weight）。
+
+    命名用于 `optim_muon.split_params_for_muon` 的名称规则路由；所有 ORV 参数都必须
+    被覆盖（调用方会核对 id 集合 == `CLI.params_of(P)`）。
+    """
+    out = []
+    seen = set()
+
+    def add(name, t):
+        if t is None:
+            return
+        k = id(t)
+        if k in seen:
+            return
+        seen.add(k)
+        out.append((name, t))
+
+    add("embed.weight", P.get("emb"))
+    add("norm.weight", P.get("ln_f"))
+    add("lm_head.weight", P.get("head"))
+    for i, L in enumerate(P.get("layers", []) or []):
+        pre = "layers.%d." % i
+        add(pre + "ln1.weight", L.get("ln1"))
+        add(pre + "ln2.weight", L.get("ln2"))
+        add(pre + "ffn.router.weight", L.get("router"))
+        if "csa" in L:
+            c = L["csa"]
+            for k, nm in (("wq", "attn.q_proj.weight"),
+                          ("wkv", "attn.kv_down.weight"),
+                          ("wk", "attn.k_down.weight"),
+                          ("wv", "attn.v_down.weight"),
+                          ("wo", "attn.o_proj.weight"),
+                          ("conv", "attn.csa_conv.weight"),
+                          ("ln", "attn.csa_norm.weight"),
+                          ("gate", "attn.csa_gate"),
+                          ("qn", "attn.q_norm.weight"),
+                          ("kn", "attn.k_norm.weight")):
+                add(pre + nm, c.get(k))
+        else:
+            for k, nm in (("wq", "attn.q_proj.weight"),
+                          ("wk", "attn.k_proj.weight"),
+                          ("wv", "attn.v_proj.weight"),
+                          ("wo", "attn.o_proj.weight"),
+                          ("qn", "attn.q_norm.weight"),
+                          ("kn", "attn.k_norm.weight")):
+                add(pre + nm, L.get(k))
+        for arr, pat in (("W1", "ffn.experts.%d.w1.weight"),
+                         ("W2", "ffn.experts.%d.w2.weight"),
+                         ("W3", "ffn.experts.%d.w3.weight")):
+            for e, t in enumerate(L.get(arr, []) or []):
+                add(pre + (pat % e), t)
+        for k, nm in (("S1", "ffn.shared_experts.w1.weight"),
+                      ("S2", "ffn.shared_experts.w2.weight"),
+                      ("S3", "ffn.shared_experts.w3.weight")):
+            add(pre + nm, L.get(k))
+        add(pre + "ffn.post_norm.weight", L.get("post_norm"))
+        for k, nm in (("res_w_attn", "attn_res.w_attn"),
+                      ("res_gn_attn", "attn_res.gn_attn"),
+                      ("res_w_mlp", "attn_res.w_mlp"),
+                      ("res_gn_mlp", "attn_res.gn_mlp")):
+            add(pre + nm, L.get(k))
+    # 兜底：未来新增字段也必须进优化器（用 misc.* → AdamW），绝不静默漏参数
+    for name, t in OM.named_params_from_tree(P):
+        if id(t) not in seen:
+            add("misc." + name, t)
+    return out
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -921,6 +991,113 @@ def _load_optimizer_m16(dirpath, opt):
     return n
 
 
+def _save_muon_optimizer(dirpath, opt):
+    """ORV `Muon` 状态落盘：2D 参数的动量 buf（保留 fp16/fp32 原 dtype）、
+    非 2D 的 Adam m/v、t、is2d/flags。CUDA 缓冲按原 dtype 原样 d2h。"""
+    os.makedirs(dirpath, exist_ok=True)
+    n = len(opt.params)
+    if len(opt.buf) != n:
+        raise SystemExit("Muon 动量长度与参数数不符（%d vs %d）。修法：优化器被换过？"
+                         % (len(opt.buf), n))
+    is2d = [bool(x) for x in getattr(opt, "_is2d", [True] * n)]
+    for i in range(n):
+        if is2d[i]:
+            np.save(os.path.join(dirpath, "%06d_buf" % i),
+                    _buffer_to_np_raw(opt.buf[i]))
+        else:
+            np.save(os.path.join(dirpath, "%06d_m" % i),
+                    _buffer_to_np_raw(opt._adam_m[i]))
+            np.save(os.path.join(dirpath, "%06d_v" % i),
+                    _buffer_to_np_raw(opt._adam_v[i]))
+    meta = {"kind": "muon", "n": n, "t": int(getattr(opt, "t", 0)),
+            "is2d": is2d,
+            "fp16_mom": bool(getattr(opt, "fp16_mom", False)),
+            "adjust_mode": str(getattr(opt, "adjust_mode", "original")),
+            "ns_steps": int(getattr(opt, "ns_steps", 5))}
+    with open(os.path.join(dirpath, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    return n
+
+
+def _load_muon_optimizer(dirpath, opt):
+    n = len(opt.params)
+    mp = os.path.join(dirpath, "meta.json")
+    meta = json.load(open(mp, encoding="utf-8")) if os.path.exists(mp) else {}
+    if meta and int(meta.get("n", n)) != n:
+        raise SystemExit("Muon 状态参数个数不一致：checkpoint %s，当前 %d。"
+                         "修法：同一模型才能续训" % (meta.get("n"), n))
+    is2d = [bool(x) for x in getattr(opt, "_is2d", [True] * n)]
+    if meta.get("is2d") is not None and list(meta["is2d"]) != is2d:
+        raise SystemExit("Muon 状态 2D/非2D 分布与当前优化器不一致（模型/优化器被换过？）")
+    for i in range(n):
+        if is2d[i]:
+            p = os.path.join(dirpath, "%06d_buf.npy" % i)
+            if not os.path.exists(p):
+                raise SystemExit("Muon checkpoint 缺少动量文件 %s" % p)
+            _load_into_buffer_raw(opt.buf[i], np.load(p))
+        else:
+            for tag, lst in (("m", opt._adam_m), ("v", opt._adam_v)):
+                p = os.path.join(dirpath, "%06d_%s.npy" % (i, tag))
+                if not os.path.exists(p):
+                    raise SystemExit("Muon checkpoint 缺少 Adam 状态文件 %s" % p)
+                _load_into_buffer_raw(lst[i], np.load(p))
+    opt.t = int(meta.get("t", 0))
+    return n
+
+
+def _save_adafactor_optimizer(dirpath, opt):
+    """ORV Adafactor 状态落盘：row/col/sq/mom 缓冲（保留原 dtype）+ 每参数 t。"""
+    os.makedirs(dirpath, exist_ok=True)
+    n = len(opt.params)
+    tlist = list(getattr(opt, "_t", [0] * n))
+    if len(tlist) != n:
+        raise SystemExit("Adafactor _t 长度与参数数不符（%d vs %d）" % (len(tlist), n))
+    for i in range(n):
+        for tag in ("row", "col", "sq", "mom"):
+            lst = getattr(opt, tag, None)
+            if lst is None or lst[i] is None:
+                continue
+            np.save(os.path.join(dirpath, "%06d_%s" % (i, tag)),
+                    _buffer_to_np_raw(lst[i]))
+    meta = {"kind": "adafactor", "n": n, "t": tlist,
+            "beta1": getattr(opt, "beta1", None),
+            "eps1": float(getattr(opt, "eps1", 1e-30)),
+            "eps2": float(getattr(opt, "eps2", 1e-3)),
+            "clip": float(getattr(opt, "clip", 0.0)),
+            "decay_rate": float(getattr(opt, "decay_rate", -0.8)),
+            "wd": float(getattr(opt, "wd", 0.0)),
+            "scale_parameter": bool(getattr(opt, "scale_parameter", False))}
+    with open(os.path.join(dirpath, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    return n
+
+
+def _load_adafactor_optimizer(dirpath, opt):
+    n = len(opt.params)
+    mp = os.path.join(dirpath, "meta.json")
+    meta = json.load(open(mp, encoding="utf-8")) if os.path.exists(mp) else {}
+    if meta and int(meta.get("n", n)) != n:
+        raise SystemExit("Adafactor 状态参数个数不一致：checkpoint %s，当前 %d。"
+                         "修法：同一模型才能续训" % (meta.get("n"), n))
+    for i in range(n):
+        for tag in ("row", "col", "sq", "mom"):
+            lst = getattr(opt, tag, None)
+            buf = None if lst is None else lst[i]
+            p = os.path.join(dirpath, "%06d_%s.npy" % (i, tag))
+            if buf is None:
+                if os.path.exists(p):
+                    raise SystemExit("Adafactor checkpoint 有 %s 而当前优化器对应状态为空" % p)
+                continue
+            if not os.path.exists(p):
+                raise SystemExit("Adafactor checkpoint 缺少状态文件 %s" % p)
+            _load_into_buffer_raw(buf, np.load(p))
+    if meta.get("t") is not None:
+        if len(meta["t"]) != n:
+            raise SystemExit("Adafactor checkpoint t 列表长度不一致")
+        opt._t = [int(x) for x in meta["t"]]
+    return n
+
+
 def save_optimizer(dirpath, opt, half=True):
     """AdamW 的 `(t, m/v 逐张量)` 落盘（目录名与 `ckpt` 的 `opt/` 约定一致）。
 
@@ -930,6 +1107,21 @@ def save_optimizer(dirpath, opt, half=True):
       Adam 的一阶/二阶矩降到 fp16 是业界常规做法（相对误差 ~5e-4，远小于 lr 本身），
       换来 checkpoint 从 18 GB 降到 **12 GB**。需要逐位复现时用 `half=False`。
     """
+    if isinstance(opt, OM.MixedMuonAdamW):
+        os.makedirs(dirpath, exist_ok=True)
+        n_m = _save_muon_optimizer(os.path.join(dirpath, "muon"), opt.muon)
+        # AdamW 组只有 embed/head/norm/conv 等小参数；用 fp32 m/v 保证续训逐位一致
+        # （Muon 组占大头，其动量按原 dtype 保存，不额外降精度）。
+        n_a = save_optimizer(os.path.join(dirpath, "adamw"), opt.adamw, half=False)
+        with open(os.path.join(dirpath, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"kind": "muon_adamw", "n_muon": n_m, "n_adamw": n_a,
+                       "t": int(getattr(opt, "t", 0))}, f,
+                      ensure_ascii=False, indent=1)
+        return n_m + n_a
+    if isinstance(opt, T.optim.Muon):
+        return _save_muon_optimizer(dirpath, opt)
+    if isinstance(opt, T.optim.Adafactor):
+        return _save_adafactor_optimizer(dirpath, opt)
     if hasattr(opt, "m16") and hasattr(opt, "v16"):
         # Fp16MomAdamW：状态在 m16/v16（fp16 或 uint16-bf16），走保留 dtype 的实现
         return _save_optimizer_m16(dirpath, opt)
@@ -954,6 +1146,15 @@ def save_optimizer(dirpath, opt, half=True):
 
 
 def load_optimizer(dirpath, opt):
+    if isinstance(opt, OM.MixedMuonAdamW):
+        n_m = _load_muon_optimizer(os.path.join(dirpath, "muon"), opt.muon)
+        n_a = load_optimizer(os.path.join(dirpath, "adamw"), opt.adamw)
+        opt.t = int(max(getattr(opt.muon, "t", 0), getattr(opt.adamw, "t", 0)))
+        return n_m + n_a
+    if isinstance(opt, T.optim.Muon):
+        return _load_muon_optimizer(dirpath, opt)
+    if isinstance(opt, T.optim.Adafactor):
+        return _load_adafactor_optimizer(dirpath, opt)
     if hasattr(opt, "m16") and hasattr(opt, "v16"):
         return _load_optimizer_m16(dirpath, opt)
     n = len(opt.params)
@@ -1525,7 +1726,9 @@ def build_arg_parser():
                    help="优化器。状态显存（每参数）：adamw 8B / muon(fp16 动量) 2B / fp16mom 4B "
                         "/ adafactor 因子化 O(n+m) / int8 约 1-2B / int8gpu 2.1-3.1B（GPU 侧）"
                         "/ int8offload 2.125B（状态放主机内存，单卡大模型用）。"
-                        "★ 注意：非 adamw 时 checkpoint 的优化器状态暂不支持续训（会明确拒绝）")
+                        "muon = PyTorch optim_v3 语义的 Muon+AdamW 混合（2D 隐藏权重走 Muon，"
+                        "embed/head/norm/conv 等走 AdamW）。状态存档/续训支持 "
+                        "adamw/fp16mom/muon/adafactor；int8* 量化路径仍明确拒绝续训")
     g.add_argument("--opt-chunk-mb", dest="opt_chunk_mb", type=int, default=256,
                    help="--opt int8offload 每步流式搬运的 chunk 大小（MiB，默认 256）。"
                         "越大 PCIe 往返次数越少，但 GPU 侧临时状态缓冲区越大")
@@ -1547,13 +1750,29 @@ def build_arg_parser():
     g.add_argument("--amp-no-cache", dest="amp_no_cache", action="store_true",
                    help="AMP 时不启用 fp16 权重影子缓存。1.5B 模型影子要 3 GB，"
                         "开 --amp gemm 可能 OOM；关掉则每次重新 cast（慢一点但省 3 GB）。")
-    g.add_argument("--muon-lr", type=float, default=0.02,
-                   help="Muon 自己的学习率（默认 0.02，与 AdamW 的 1e-3 不同量级；用 --opt muon 时生效）")
-    g.add_argument("--muon-momentum", type=float, default=0.95)
+    g.add_argument("--muon-lr", "--lr-muon", dest="muon_lr", type=float, default=0.02,
+                   help="Muon 组学习率（默认 0.02；--lr-muon 为 PyTorch 同名别名；用 --opt muon 时生效）")
+    g.add_argument("--muon-momentum", "--momentum", dest="muon_momentum", type=float,
+                   default=0.95, help="Muon 动量（PyTorch 生产参数名 --momentum）")
     g.add_argument("--muon-fp16-mom", action="store_true", default=True,
                    help="Muon 动量存 fp16（默认开，每参数 2B；关掉则 fp32 动量）")
     g.add_argument("--muon-fp32-mom", dest="muon_fp16_mom", action="store_false",
                    help="Muon 动量存 fp32（更准，但每参数 4B）")
+    g.add_argument("--muon-state-dtype", dest="muon_state_dtype", default=None,
+                   choices=["fp32", "fp16"],
+                   help="Muon 动量存储精度（PyTorch --muon-state-dtype；覆盖 --muon-fp16/--muon-fp32-mom）")
+    g.add_argument("--muon-adjust", dest="muon_adjust", default="match_rms_adamw",
+                   choices=["match_rms_adamw", "original", "none"],
+                   help="Muon 形状缩放（PyTorch adjust_mode；默认 match_rms_adamw=0.2*sqrt(max(n,m))）")
+    g.add_argument("--ns-steps", dest="ns_steps", type=int, default=5,
+                   help="Muon Newton-Schulz 步数（默认 5）")
+    g.add_argument("--ns-dtype", dest="ns_dtype", default="fp32",
+                   choices=["fp32", "fp16"],
+                   help="Newton-Schulz 迭代精度（PyTorch 生产用 fp16；ORV 目前只实现 fp32，传 fp16 会明确报错）")
+    g.add_argument("--muon-beta1", dest="muon_beta1", type=float, default=0.9,
+                   help="--opt muon 的 AdamW 组 beta1（PyTorch 默认 0.9）")
+    g.add_argument("--muon-beta2", dest="muon_beta2", type=float, default=0.95,
+                   help="--opt muon 的 AdamW 组 beta2（PyTorch build_optimizers 默认 0.95）")
     g.add_argument("--beta1", type=float, default=0.9)
     g.add_argument("--beta2", type=float, default=0.999)
     g.add_argument("--eps", type=float, default=1e-8)
@@ -1788,6 +2007,22 @@ def main(argv=None):
     accum = int(a.accum)
     if accum < 1:
         raise SystemExit("--accum 必须 >= 1（实际 %d）" % accum)
+    _opt_meta = {}
+    if a.opt == "muon":
+        if str(a.ns_dtype).lower() != "fp32":
+            raise SystemExit(
+                "--ns-dtype=%s 尚未支持：ORV Muon 只实现了 fp32 Newton-Schulz。"
+                "修法：先显式用 --ns-dtype fp32 做数值对拍/续训；"
+                "fp16 NS 训练内核待实现，不能用 fp32 静默冒充。" % (a.ns_dtype,))
+        _msd = getattr(a, "muon_state_dtype", None)
+        if _msd is None:
+            _msd = "fp16" if bool(a.muon_fp16_mom) else "fp32"
+        a._muon_state_resolved = str(_msd).lower()
+        _opt_meta = {"muon_adjust": str(a.muon_adjust),
+                     "muon_ns_steps": int(a.ns_steps),
+                     "muon_ns_dtype": "fp32",
+                     "muon_state_dtype": str(a._muon_state_resolved),
+                     "muon_betas": [float(a.muon_beta1), float(a.muon_beta2)]}
     if int(a.seq) < 2:
         raise SystemExit("--seq 必须 >= 2（shift 后至少要剩 1 个目标 token）")
     stop_step = int(a.stop_at) if int(a.stop_at) > 0 else int(a.steps)
@@ -1877,10 +2112,32 @@ def main(argv=None):
         opt = T.optim.AdamW(params, lr=float(a.lr), betas=(float(a.beta1), float(a.beta2)),
                             eps=float(a.eps), weight_decay=float(a.wd))
     elif a.opt == "muon":
-        # Muon：Newton-Schulz 正交化动量。lr 是它自己的量级（0.02，不是 AdamW 的 1e-3），
-        # 所以走 --muon-lr；--lr 对它不生效（避免误用 AdamW 的量级把权重打飞）。
-        opt = T.optim.Muon(params, lr=float(a.muon_lr), momentum=float(a.muon_momentum),
-                           weight_decay=float(a.wd), fp16_mom=bool(a.muon_fp16_mom))
+        # ★ 对齐 PyTorch `optim_v3.build_optimizers`：混合 Muon + AdamW。
+        #   Muon 组=2D 隐藏层权重矩阵；AdamW 组=embed/head/norm/conv/门控/AttnRes 等。
+        #   两个组各自 base lr（--muon-lr / --lr），调度器写 opt.lr 时按比例同时更新。
+        _named = _named_params_pyt(P)
+        _muon_p, _adamw_p, _ostat = OM.split_params_for_muon(_named)
+        _ids_all = set(id(p) for p in params)
+        _ids_split = set(id(p) for p in _muon_p) | set(id(p) for p in _adamw_p)
+        if _ids_all != _ids_split:
+            raise SystemExit("Muon 参数路由未覆盖/多出参数（all=%d split=%d）。修法：检查 "
+                             "_named_params_pyt 映射" % (len(_ids_all), len(_ids_split)))
+        if len(_muon_p) + len(_adamw_p) != len(_ids_split):
+            raise SystemExit("Muon 参数路由出现重复参数（同一张量进了多个组）")
+        opt = OM.MixedMuonAdamW(
+            _muon_p, _adamw_p,
+            lr_muon=float(a.muon_lr), lr_adamw=float(a.lr),
+            weight_decay=float(a.wd),
+            betas=(float(a.muon_beta1), float(a.muon_beta2)),
+            eps=float(a.eps), momentum=float(a.muon_momentum),
+            ns_steps=int(a.ns_steps), adjust_mode=str(a.muon_adjust),
+            ns_dtype="fp32", state_dtype=str(a._muon_state_resolved))
+        print("[muon] Muon %d tensors / %.2fM params (lr=%g adjust=%s ns=%d state=%s) | "
+              "AdamW %d tensors / %.2fM params (lr=%g betas=(%g,%g))"
+              % (len(_muon_p), _ostat["muon_numel"] / 1e6, float(a.muon_lr),
+                 str(a.muon_adjust), int(a.ns_steps), str(a._muon_state_resolved),
+                 len(_adamw_p), _ostat["adamw_numel"] / 1e6, float(a.lr),
+                 float(a.muon_beta1), float(a.muon_beta2)), flush=True)
     elif a.opt == "int8gpu":
         # GPU 融合的量化 AdamW：量化/更新/反量化全在显存里，一次发射。
         # 默认 state="m8v16"：m 用 int8、v 用 bf16（≈3.06 字节/参数，安全）。
@@ -1955,13 +2212,12 @@ def main(argv=None):
     _defer_clip = (a.opt in ("int8gpu", "int8offload", "int8sqrt"))
     # checkpoint 的优化器状态目前只实现了 AdamW 的 (t, m/v) 落盘。
     # 别的优化器不是"存不下"，而是存了也不能正确续训 —— 必须明确拒绝，不能静默错。
-    if a.opt not in ("adamw", "fp16mom") and (a.ckpt_every > 0 or a.resume):
-        # ★ 2026-11-17：`fp16mom` 已支持（按原 dtype 存 m16/v16，见 _save_optimizer_m16）。
-        #   其余优化器（muon/adafactor/int8）仍然拒绝 —— 存了也不能正确续训，
-        #   必须明确拒绝，不能静默错。
+    if a.opt not in ("adamw", "fp16mom", "muon", "adafactor") and (
+            a.ckpt_every > 0 or a.resume):
+        # int8* 等量化/实验优化器仍明确拒绝（状态是量化/有损格式，未实现精确续训）。
         raise SystemExit(
-            "--opt=%s 目前不支持 checkpoint 续训：优化器状态落盘只实现了 AdamW 的 (t, m/v)。"
-            "修法：要么用 --opt adamw 跑长训练；要么去掉 --ckpt-every/--resume "
+            "--opt=%s 目前不支持 checkpoint 续训：已实现 adamw/fp16mom/muon/adafactor 的状态落盘，"
+            "int8* 量化路径未实现。修法：用上述四种优化器，或去掉 --ckpt-every/--resume"
             "只做显存与吞吐验证。" % (a.opt,))
     # ---- 混合精度（AMP）----
     # gemm: 只把 GEMM 输入 cast 成 fp16（参数/激活/梯度仍 fp32，不需要 GradScaler）
@@ -2038,6 +2294,17 @@ def main(argv=None):
             raise SystemExit("checkpoint 的 accum=%s 与本次 --accum=%d 不一致。"
                              "修法：续训用同一个 --accum（有效 batch 与数据位置口径）"
                              % (saved.get("accum"), accum))
+        if saved.get("opt") is not None and str(saved["opt"]) != str(a.opt):
+            raise SystemExit("checkpoint 的优化器=%s 与本次 --opt=%s 不一致。"
+                             "修法：续训用同一个优化器（状态格式不同）"
+                             % (saved.get("opt"), a.opt))
+        if saved.get("opt_meta"):
+            for _mk, _mv in saved["opt_meta"].items():
+                if _mk in _opt_meta and _opt_meta[_mk] != _mv:
+                    raise SystemExit("checkpoint 的优化器配置 %s=%r 与本次 %r 不一致。"
+                                     "修法：续训用同一套 --muon-adjust/--ns-steps/"
+                                     "--muon-state-dtype/--muon-beta*"
+                                     % (_mk, _mv, _opt_meta[_mk]))
         if not a.reschedule:
             check_resume_state(saved, cfg,
                                {"base_lr": sc["base_lr"], "eta_min": sc["eta_min"],
@@ -2376,7 +2643,9 @@ def main(argv=None):
                 d = save_run(a.out, step + 1, corpus, P, opt, sched,
                              state_extra={"seed": seed, "model": _jsonable(cfg),
                                            "schedule": dict(sc), "batch": int(a.batch),
-                                           "accum": int(accum), "moe_bias": _moe_bias_json(),
+                                           "accum": int(accum), "opt": str(a.opt),
+                                           "opt_meta": _opt_meta,
+                                           "moe_bias": _moe_bias_json(),
                                            "history_tail": hist_tail},
                              extra_meta={"loss": lv, "lr": float(lr)})
                 rm = ckpt.rotate(a.out, int(a.keep))
@@ -2427,7 +2696,9 @@ def main(argv=None):
         final_dir = save_run(a.out, step + 1, corpus, P, opt, sched,
                              state_extra={"seed": seed, "model": _jsonable(cfg),
                                           "schedule": dict(sc), "batch": int(a.batch),
-                                          "accum": int(accum), "moe_bias": _moe_bias_json(),
+                                          "accum": int(accum), "opt": str(a.opt),
+                                          "opt_meta": _opt_meta,
+                                          "moe_bias": _moe_bias_json(),
                                           "history_tail": hist_tail},
                              extra_meta={"loss": losses[-1] if losses else None,
                                          "final": True})
@@ -2443,6 +2714,8 @@ def main(argv=None):
         "schema": SCHEMA,
         "seed": seed,
         "cfg": _jsonable(cfg),
+        "opt": str(a.opt),
+        "opt_meta": _opt_meta,
         "qk_clip": ({"tau": _qk_tau, "alpha": _qk_alpha,
                      "telemetry_every": _qk_every, "max_seen": _qk_seen_max,
                      "qk_max_last": (None if _qk_max is None else _qk_max.tolist())}
