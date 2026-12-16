@@ -69,3 +69,15 @@ block/warp 归约顺序的 fp32 求和。**ORV 不应单方面换成 `__frsqrt_r
   - 多步轨迹：必须同时报告 loss/gnorm/weight 偏差，并标注是否发生离散 tie/路由翻转
     （发生翻转时单列原因，不按“曲线通过”处理）。
 
+## 2026-12-16 后续更新：多步漂移主因（parity harness tie bug）已修
+
+`lab/rent/parity_remote/faithful_parity.py::set_orv` 旧实现把每个叶子各建一个新 ORV Tensor，
+导致 tied 模型的 `P["head"]` 与 `P["emb"]` 被拆成两个独立参数（step0 数值相同 ⇒ logits
+逐位一致；但 step1 起 ORV 优化器对两个参数各拿一半梯度/各一份 AdamW 状态，而 PyTorch
+tied 参数拿两条路径梯度之和 + 一份状态）。已用 `id(node)` memo 修复，保持 tied 同一张量。
+
+修复后重跑 csa=4 faithful 10 步（d512/L4/E4/nq8/d_ff2048/vocab96000/seq256）：
+loss rel diff **max 1.65e-6 / median 1.35e-6 / final 1.57e-6**（修复前早期 s10b 为
+max 5.18e-3 / final 2.32e-4）。即此前多步 loss/gnorm 漂移主要是对拍 harness 的 tie 拆解
+缺陷，不是 ORV 数学/优化器差异。`csa=1` 异常的 step0 路由近 tie 分析不受影响（step0 两侧
+权重数值相同）。详见 `docs/measurements/HETERO_MQA_PRESET_20261216.md`。

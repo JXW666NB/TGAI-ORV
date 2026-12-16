@@ -130,6 +130,46 @@ def v3_rope_numpy(x, cos, sin):
     return x * cos + rh * sin
 
 
+def rope_rot_dim(d_k, partial):
+    """PyT `RotaryPositionEmbedding` 的 rot_dim 规则：round(dim*partial) 取偶、裁剪 [2,dim]。"""
+    d_k = int(d_k)
+    rd = int(round(d_k * float(partial)))
+    rd = rd if rd % 2 == 0 else rd - 1
+    return max(2, min(rd, d_k))
+
+
+def rope_rot_dim_cfg(cfg, d_k, is_global=False):
+    """按 V3 配置（hetero_rope / partial_*）给出该层类型的 rot_dim。"""
+    if cfg.get("hetero_rope"):
+        pr = (cfg.get("partial_rotary_global", 1.0) if is_global
+              else cfg.get("partial_rotary_local", 1.0))
+    else:
+        pr = cfg.get("rope_partial", 1.0)
+    return rope_rot_dim(d_k, pr)
+
+
+_ROPE_PARTIAL_PERM = {}
+
+
+def v3_rope_partial(x, cos, sin, rot_dim):
+    """partial rotary：只旋转最后维的前 rot_dim 维，其余原样通过（对齐 PyT `RotaryPositionEmbedding`）。"""
+    rd = int(rot_dim)
+    d = int(x.shape[-1])
+    if rd >= d:
+        return v3_rope(x, cos, sin)
+    key = (rd, str(getattr(x, "device", "cpu")))
+    P = _ROPE_PARTIAL_PERM.get(key)
+    if P is None:
+        P = T.tensor(np.ascontiguousarray(rotate_half_perm(rd), np.float32),
+                     device=key[1])
+        if len(_ROPE_PARTIAL_PERM) > 16:
+            _ROPE_PARTIAL_PERM.clear()
+        _ROPE_PARTIAL_PERM[key] = P
+    xr = x[..., :rd]
+    xp = x[..., rd:]
+    return T.cat([xr * cos + (xr @ P) * sin, xp], dim=-1)
+
+
 # ═══════════════════════════════════════════════════════════
 # GlobalAttention（numpy 精确参考）
 # ═══════════════════════════════════════════════════════════
@@ -363,21 +403,24 @@ def _rope_table(cos, sin, B, nh, Tlen, rot, kind):
 _CAUSAL_MASK_CACHE = {}
 
 
-def _causal_mask_np(lq, lk):
+def _causal_mask_np(lq, lk, window=0):
     """PyTorch `_sdpa_with_max` 口径的加性因果掩码（严格上三角 -inf；用 -1e30 代替 -inf，
     避免 ORV 核里 inf 参与加法；只要存在有效位置，max 结果与 -inf 等价）。"""
-    key = (int(lq), int(lk))
+    key = (int(lq), int(lk), int(window or 0))
     m = _CAUSAL_MASK_CACHE.get(key)
     if m is None:
         i = np.arange(int(lq))[:, None]
         j = np.arange(int(lk))[None, :]
-        m = np.where(j > i + (int(lk) - int(lq)), np.float32(-1e30),
-                     np.float32(0.0)).astype(np.float32)
+        visible = (j <= i + (int(lk) - int(lq)))
+        if int(window or 0) > 0:
+            # 与 PyT GlobalAttention 一致：kj >= qi - sw + 1
+            visible = visible & (j >= i - int(window) + 1)
+        m = np.where(visible, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
         _CAUSAL_MASK_CACHE[key] = m
     return m
 
 
-def attention_head_max(q, k, attn_mask=None, causal=True, chunk=256):
+def attention_head_max(q, k, attn_mask=None, causal=True, chunk=256, window=0):
     """逐 head pre-softmax 最大分数（QK-Clip 遥测；对齐 PyTorch `_sdpa_with_max`）。
 
     q: (B,H,Lq,Dh)，k: (B,H,Lk,Dh)（k 必须已按 n_q 头展开）
@@ -398,7 +441,7 @@ def attention_head_max(q, k, attn_mask=None, causal=True, chunk=256):
         else:
             mask_t = T.tensor(np.ascontiguousarray(np.asarray(attn_mask, np.float32)))
     elif causal:
-        mask_t = T.tensor(np.ascontiguousarray(_causal_mask_np(Lq, Lk)))
+        mask_t = T.tensor(np.ascontiguousarray(_causal_mask_np(Lq, Lk, window)))
     hm = None
     cq = int(chunk) if chunk else 0
     with T.no_grad():
@@ -427,7 +470,8 @@ def attention_head_max(q, k, attn_mask=None, causal=True, chunk=256):
 
 
 def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
-                   attn_mask=None, lowmem=False, flash=False, return_attn_max=False):
+                   attn_mask=None, lowmem=False, flash=False, return_attn_max=False,
+                   sliding_window=0):
 
     """GlobalAttention 的 ORV 张量版（训练路径）。
 
@@ -455,16 +499,19 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
     _use_fused_rope = (getattr(q, "device", "cpu") == "cuda"
                        and int(rot_dim) == d_k
                        and bool(__import__("tgai_go.train", fromlist=["x"]).policy("fused_rope", True)))
+    rd = int(rot_dim)
+    if rd != d_k:
+        _use_fused_rope = False
     if _use_fused_rope:
         cq, sq = _rope_table(cos, sin, B, n_q, Tlen, int(rot_dim), "q")
         q = T.fused_rope(q, cq, sq)
         ck_, sk_ = _rope_table(cos, sin, B, n_kv, Tlen, int(rot_dim), "k")
         k = T.fused_rope(k, ck_, sk_)
     else:
-        c = cos.reshape(1, 1, Tlen, int(rot_dim))
-        s = sin.reshape(1, 1, Tlen, int(rot_dim))
-        q = v3_rope(q, c, s)
-        k = v3_rope(k, c, s)
+        c = cos.reshape(1, 1, Tlen, rd)
+        s = sin.reshape(1, 1, Tlen, rd)
+        q = v3_rope_partial(q, c, s, rd)
+        k = v3_rope_partial(k, c, s, rd)
 
     if n_kv != n_q:
         # GQA：**交错**复制（第 h 个 q 头用第 h//rep 个 kv 头）。
@@ -473,15 +520,25 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
         k = T.cat([k[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
         v = T.cat([v[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
 
-    hm = attention_head_max(q, k, attn_mask, causal=causal) if return_attn_max else None
+    win = int(sliding_window or 0)
+    eff_mask = attn_mask
+    if win > 0:
+        wm = T.tensor(np.ascontiguousarray(_causal_mask_np(Tlen, Tlen, win)))
+        eff_mask = wm if attn_mask is None else (attn_mask + wm)
+    hm = (attention_head_max(q, k, eff_mask, causal=causal, window=win)
+          if return_attn_max else None)
 
-    if attn_mask is not None:
+    if eff_mask is not None:
         # SDPA 内部把 q 展平成 [B*H, S, S] 的分数，掩码也必须跟着变成同样的 batch 维：
         # (B,1,T,T) → (B,H,T,T) → (B*H,T,T)。ORV 没有 expand，用 cat 复制 H 份。
-        am = attn_mask
-        if am.shape[1] == 1 and n_q > 1:
-            am = T.cat([am] * n_q, dim=1)
-        am = am.reshape(B * n_q, int(am.shape[2]), int(am.shape[3]))
+        am = eff_mask
+        if len(am.shape) == 2:
+            _m2 = am.reshape(1, int(am.shape[0]), int(am.shape[1]))
+            am = T.cat([_m2] * (B * n_q), dim=0)
+        else:
+            if am.shape[1] == 1 and n_q > 1:
+                am = T.cat([am] * n_q, dim=1)
+            am = am.reshape(B * n_q, int(am.shape[2]), int(am.shape[3]))
         out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal,
                                                         attn_mask=am)
     elif flash:

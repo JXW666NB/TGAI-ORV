@@ -146,6 +146,68 @@ def _qk_clip_entries(P, cfg):
 
 
 # ═════════════════════════════════════════════════════════════════════════
+# V3 预设（与 PyTorch `model_v3.preset(name)` 逐字段同源；V3 1.5B 生产配置）
+# ═════════════════════════════════════════════════════════════════════════
+PRESET_V3_1_5B = {
+    "d": 1024, "layers": 16, "E": 16, "n_q": 16, "d_ff": 1664, "vocab": 96000,
+    "top_k": 2, "csa": 4,
+    "tie_embeddings": True, "moe_balance": "quantile", "pad_id": 256,
+    "z_loss": 1e-4, "aux_alpha": 1e-4, "moe_bias_lr": 1e-3,
+    "qk_clip_tau": 100.0, "qk_clip_alpha": 0.5, "qk_telemetry_every": 4,
+    "attn_res": True, "attn_res_block": 2, "moe_post_norm": True, "qk_norm": True,
+    "n_kv_heads": 1, "csa_compress": 4, "csa_latent": 256,
+    "csa_local_window": 128, "sliding_window": 128,
+    "rope_theta": 10000.0, "hetero_rope": True,
+    "rope_theta_local": 10000.0, "rope_theta_global": 160000.0,
+    "partial_rotary_local": 1.0, "partial_rotary_global": 0.25,
+    "max_seq": 2048,
+}
+PRESETS = {"save_v3_1_5b": PRESET_V3_1_5B}
+
+
+def apply_preset(a, name):
+    """把预设字段写到 argparse 结果上（只改模型架构/配置；数据/优化器/步数仍由 CLI 控制）。"""
+    key = str(name or "").strip().lower()
+    if not key:
+        return a
+    if key not in PRESETS:
+        raise SystemExit("未知 --preset %r（支持：%s）"
+                         % (name, ", ".join(sorted(PRESETS))))
+    for k, v in PRESETS[key].items():
+        setattr(a, k, v)
+    return a
+
+
+def _rope_pair_for(cfg, seq, is_global):
+    d_k = int(cfg["d"]) // int(cfg["n_q"])
+    if cfg.get("hetero_rope"):
+        th = float(cfg["rope_theta_global"] if is_global else cfg["rope_theta_local"])
+        pr = float(cfg["partial_rotary_global"] if is_global
+                   else cfg["partial_rotary_local"])
+    else:
+        th = float(cfg.get("rope_theta",
+                           500000.0 if int(cfg.get("csa", 0) or 0) > 0 else 10000.0))
+        pr = float(cfg.get("rope_partial", 1.0))
+    rd = V.rope_rot_dim(d_k, pr)
+    cos, sin = V.rope_cos_sin(int(seq), rd, th)
+    return T.tensor(cos), T.tensor(sin)
+
+
+def make_rope_tables(cfg, seq):
+    """按层类型给出 RoPE 表：{'local': (cos,sin), 'global': (cos,sin)}。
+
+    PyT `rope_cfg(is_global)`：hetero_rope=True 时 global / local 两套 (θ,partial)；
+    否则两者都用 cfg.rope_theta + partial=1.0（表完全相同）。
+    """
+    loc = _rope_pair_for(cfg, seq, False)
+    if cfg.get("hetero_rope"):
+        glob = _rope_pair_for(cfg, seq, True)
+    else:
+        glob = loc
+    return {"local": loc, "global": glob}
+
+
+# ═════════════════════════════════════════════════════════════════════════
 # 小工具
 # ═════════════════════════════════════════════════════════════════════════
 def _dump_grad_norms(params, path):
@@ -1033,6 +1095,9 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
     d = int(cfg["d"])
     n_q = int(cfg["n_q"])
     n_kv_attn = int(cfg.get("n_kv_attn", cfg["n_kv"]))
+    _g_rd = V.rope_rot_dim_cfg(cfg, d // n_q, is_global=True)
+    _rope_pairs = cos if isinstance(cos, dict) else {
+        "local": (cos, sin), "global": (cos, sin)}
     C = cfg.get("_csa_mod")
     csac = cfg.get("csa_cfg")
     n_csa = sum(1 for k in kinds if k == "csa")
@@ -1068,18 +1133,20 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
     def _attn_half(x, Li, L, kind):
         xn = V.rmsnorm_orv(x, L["ln1"])
         if kind == "csa":
+            _c, _s = _rope_pairs["local"]
             if return_qk_max:
-                _o, _hm = C.csa_forward(xn, L["csa"], plan, cos, sin, return_attn_max=True)
+                _o, _hm = C.csa_forward(xn, L["csa"], plan, _c, _s, return_attn_max=True)
                 if _hm is not None:
                     qk_layers[Li] = _hm
                 return _o
-            return C.csa_forward(xn, L["csa"], plan, cos, sin)
+            return C.csa_forward(xn, L["csa"], plan, _c, _s)
+        _c, _s = _rope_pairs["global"]
         if cfg.get("qk_norm"):
             # 参考 GlobalAttention.forward：先 QK-Norm（沿 d_k）再 RoPE
             if return_qk_max:
                 _o, _hm = CLI._attention_qk_norm(
                     xn, L["wq"], L["wk"], L["wv"], L["wo"], L["qn"], L["kn"],
-                    cos, sin, d // n_q, n_q, n_kv_attn,
+                    _c, _s, _g_rd, n_q, n_kv_attn,
                     causal=(am is None), lowmem=_lowmem, flash=_flash,
                     attn_mask=am, return_attn_max=True)
                 if _hm is not None:
@@ -1087,18 +1154,18 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
                 return _o
             return CLI._attention_qk_norm(
                 xn, L["wq"], L["wk"], L["wv"], L["wo"], L["qn"], L["kn"],
-                cos, sin, d // n_q, n_q, n_kv_attn,
+                _c, _s, _g_rd, n_q, n_kv_attn,
                 causal=(am is None), lowmem=_lowmem, flash=_flash, attn_mask=am)
         if return_qk_max:
             _o, _hm = V.attention_orv(
-                xn, L["wq"], L["wk"], L["wv"], L["wo"], cos, sin,
-                d // n_q, n_q, n_kv_attn, causal=(am is None), attn_mask=am,
+                xn, L["wq"], L["wk"], L["wv"], L["wo"], _c, _s,
+                _g_rd, n_q, n_kv_attn, causal=(am is None), attn_mask=am,
                 lowmem=_lowmem, flash=_flash, return_attn_max=True)
             if _hm is not None:
                 qk_layers[Li] = _hm
             return _o
-        return V.attention_orv(xn, L["wq"], L["wk"], L["wv"], L["wo"], cos, sin,
-                               d // n_q, n_q, n_kv_attn,
+        return V.attention_orv(xn, L["wq"], L["wk"], L["wv"], L["wo"], _c, _s,
+                               _g_rd, n_q, n_kv_attn,
                                causal=(am is None), attn_mask=am,
                                lowmem=_lowmem, flash=_flash)
 
@@ -1393,6 +1460,37 @@ def build_arg_parser():
     g.add_argument("--qk-norm", dest="qk_norm", action="store_true",
                    help="Global 层 q/k 在 RoPE 前做 RMSNorm（参考 attn_qk_norm=True；"
                         "CSA 层内部默认已开）")
+    g.add_argument("--preset", dest="preset", default="", choices=["", "save_v3_1_5b"],
+                   help="V3 预设：save_v3_1_5b = PyTorch `preset('save_v3_1_5b')` 的 1.5B 生产配置"
+                        "（只设模型架构/配置；--seq/--batch/--lr/--opt 等仍由 CLI 控制）")
+    g.add_argument("--n-kv-heads", dest="n_kv_heads", type=int, default=None, metavar="N",
+                   help="KV 头数（参考 config.n_kv_heads；0/缺省=等于 n_q 即 MHA；1=MQA）")
+    g.add_argument("--csa-compress", dest="csa_compress", type=int, default=None, metavar="C",
+                   help="CSA 压缩率（参考 csa_compress=4；需 --csa>0）")
+    g.add_argument("--csa-latent", dest="csa_latent", type=int, default=None, metavar="L",
+                   help="CSA KV 潜在维度（参考 csa_latent=256；缺省 0=自动 max(64,d/4)）")
+    g.add_argument("--csa-local-window", dest="csa_local_window", type=int, default=None,
+                   metavar="W", help="CSA 局部精确窗口（参考 128；缺省 0=自动 max(32,8c)）")
+    g.add_argument("--sliding-window", dest="sliding_window", type=int, default=None,
+                   metavar="W", help="滑窗注意力窗口（参考 sliding_window=128；"
+                                     "在参考实现里只作用于 GlobalAttention(is_global=False)，"
+                                     "即 csa_compress=1/无 CSA 时的非全局层）")
+    g.add_argument("--rope-theta", dest="rope_theta", type=float, default=None, metavar="TH",
+                   help="RoPE 基线 θ（参考 rope_theta；CSA 缺省 500000，非 CSA 缺省 10000）")
+    g.add_argument("--hetero-rope", dest="hetero_rope", action="store_true",
+                   help="异构双轨 RoPE（全局层/局部层各用一套 θ 与 partial，参考 hetero_rope=True）")
+    g.add_argument("--rope-theta-global", dest="rope_theta_global", type=float, default=None,
+                   metavar="TH", help="hetero 全局层 θ（参考 rope_theta_global；V3 1.5B=160000）")
+    g.add_argument("--rope-theta-local", dest="rope_theta_local", type=float, default=None,
+                   metavar="TH", help="hetero 局部层 θ（参考 rope_theta_local=10000）")
+    g.add_argument("--partial-rotary-global", dest="partial_rotary_global", type=float,
+                   default=None, metavar="P",
+                   help="hetero 全局层旋转比例（参考 partial_rotary_global=0.25）")
+    g.add_argument("--partial-rotary-local", dest="partial_rotary_local", type=float,
+                   default=None, metavar="P",
+                   help="hetero 局部层旋转比例（参考 partial_rotary_local=1.0）")
+    g.add_argument("--max-seq", dest="max_seq", type=int, default=None, metavar="N",
+                   help="模型最大序列长度（参考 max_seq_len；V3 1.5B=2048）")
     # ---- 数据 ----
     g = ap.add_argument_group("data")
     g.add_argument("--data", nargs="+", required=True,
@@ -1622,13 +1720,64 @@ def _expand_cfg(a):
             # 只重算前 N 层：显存换速度的中间档（N>=层数 等价于全开）
             cfg["grad_ckpt_layers"] = _nk
     if int(a.csa) > 0:
-        cfg.update(csa=int(a.csa), n_kv_attn=a.n_q, rope_theta=500000.0,
-                   csa_compress=4, csa_conv_kernel=3, csa_local_window=0)
+        _kv = getattr(a, "n_kv_heads", None)
+        n_kv_attn = int(a.n_q) if _kv in (None, 0) else int(_kv)
+        if n_kv_attn <= 0 or n_kv_attn > int(a.n_q) or int(a.n_q) % n_kv_attn != 0:
+            raise SystemExit("--n-kv-heads=%r 非法：必须为 0 或整除 n_q=%d"
+                             % (_kv, int(a.n_q)))
+        _cc = getattr(a, "csa_compress", None)
+        _cl = getattr(a, "csa_latent", None)
+        _cw = getattr(a, "csa_local_window", None)
+        _rt = getattr(a, "rope_theta", None)
+        cfg.update(csa=int(a.csa), n_kv_attn=n_kv_attn,
+                   rope_theta=float(500000.0 if _rt is None else _rt),
+                   csa_compress=int(4 if _cc is None else _cc),
+                   csa_conv_kernel=3,
+                   csa_local_window=int(0 if _cw is None else _cw))
+        if _cl is not None:
+            cfg["csa_latent"] = int(_cl)
+    else:
+        if getattr(a, "rope_theta", None) is not None:
+            cfg["rope_theta"] = float(a.rope_theta)
+    if bool(getattr(a, "hetero_rope", False)):
+        _tl_v = getattr(a, "rope_theta_local", None)
+        _tg_v = getattr(a, "rope_theta_global", None)
+        _pl_v = getattr(a, "partial_rotary_local", None)
+        _pg_v = getattr(a, "partial_rotary_global", None)
+        _base = getattr(a, "rope_theta", None)
+        _tl = float(10000.0 if _tl_v is None and _base is None else
+                    (_base if _tl_v is None else _tl_v))
+        _tg = float(5000000.0 if _tg_v is None else _tg_v)
+        _pl = float(1.0 if _pl_v is None else _pl_v)
+        _pg = float(0.25 if _pg_v is None else _pg_v)
+        if _tl <= 0 or _tg <= 0:
+            raise SystemExit("hetero-rope 的 θ 必须 > 0（local=%r global=%r）" % (_tl, _tg))
+        if not (0.0 < _pl <= 1.0 and 0.0 < _pg <= 1.0):
+            raise SystemExit("hetero-rope 的 partial 必须在 (0,1]（local=%r global=%r）"
+                             % (_pl, _pg))
+        _d_k = int(cfg["d"]) // int(cfg["n_q"])
+        if V.rope_rot_dim(_d_k, _pl) % 2 or V.rope_rot_dim(_d_k, _pg) % 2:
+            raise SystemExit("hetero-rope 旋转维数必须为偶数（d_k=%d）" % _d_k)
+        cfg.update(hetero_rope=True, rope_theta=_tl, rope_partial=_pl,
+                   rope_theta_local=_tl, rope_theta_global=_tg,
+                   partial_rotary_local=_pl, partial_rotary_global=_pg)
+    if getattr(a, "sliding_window", None) is not None:
+        _sw = int(a.sliding_window)
+        if _sw < 0:
+            raise SystemExit("--sliding-window 必须 >= 0（实际 %d）" % _sw)
+        cfg["sliding_window"] = _sw
+    if getattr(a, "max_seq", None) is not None:
+        _ms = int(a.max_seq)
+        if _ms < 2:
+            raise SystemExit("--max-seq 必须 >= 2（实际 %d）" % _ms)
+        cfg["max_seq"] = _ms
     return cfg
 
 
 def main(argv=None):
     a = build_arg_parser().parse_args(argv)
+    if getattr(a, "preset", ""):
+        apply_preset(a, a.preset)
     if int(a.steps) < 1:
         raise SystemExit("--steps 必须 >= 1")
     if int(a.seq) < 2:
@@ -1689,6 +1838,9 @@ def main(argv=None):
 
     # ---- 模型 ----
     cfg = _expand_cfg(a)
+    if cfg.get("max_seq") and int(a.seq) > int(cfg["max_seq"]):
+        raise SystemExit("--seq %d 超过模型的 --max-seq %d。修法：--seq <= max_seq"
+                         % (int(a.seq), int(cfg["max_seq"])))
     kinds = CLI.layer_kinds(cfg)
     n_csa = sum(1 for k in kinds if k == "csa")
     if n_csa:
@@ -1705,13 +1857,9 @@ def main(argv=None):
              int(a.top_k), int(a.csa), n_csa, len(kinds) - n_csa, len(params),
              nparam / 1e6, _now() - t_build0, seed), flush=True)
 
-    # 位置编码表（与 v3_train_cli 同源）
-    if n_csa:
-        C = cfg["_csa_mod"]
-        cos, sin = C.rope_tables(cfg["csa_cfg"], seq_len=a.seq)
-    else:
-        cos, sin = V.rope_cos_sin(a.seq, cfg["d"] // cfg["n_q"], 10000.0)
-        cos, sin = T.tensor(cos), T.tensor(sin)
+    # 位置编码表：按层类型（local/global）给出；hetero_rope 时两套 (θ,partial) 不同
+    _rope_tables = make_rope_tables(cfg, a.seq)
+    cos, sin = _rope_tables["local"]
 
     # ---- 优化器 / 调度器 ----
     if a.opt == "adamw":
@@ -2004,7 +2152,7 @@ def main(argv=None):
             _moe_state["usage"].clear()           # 只留本步使用率给 sign/aux-free bias 更新用
             _t_fwd = _now()
             _qk_collect = bool(_qk_tau > 0 and (step % _qk_every == 0))
-            loss, fmeta = forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
+            loss, fmeta = forward_loss(P, cfg, kinds, _rope_tables, sin, ids, labels, seg,
                                        top_k=int(a.top_k), shared=(not a.no_shared),
                                        use_seg=(not a.no_seg),
                                        ce_chunk=_ce_chunk_rows(

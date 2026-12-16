@@ -312,11 +312,15 @@ def build(cfg, rng):
         csac = cfg.get("csa_cfg")
         if csac is None:
             csac = C.CSAConfig(
-                d_model=d, n_heads=n_q, n_kv_heads=0,          # V3: n_kv_heads=0 ⇒ MHA
+                d_model=d, n_heads=n_q,
+                n_kv_heads=int(cfg.get("n_kv_attn", 0) or 0),  # 0 ⇒ 等于 n_q（MHA）
                 csa_compress=int(cfg.get("csa_compress", 4)),
                 csa_latent=int(cfg.get("csa_latent", 0)),
                 csa_conv_kernel=int(cfg.get("csa_conv_kernel", 3)),
-                csa_local_window=int(cfg.get("csa_local_window", 0)))
+                csa_local_window=int(cfg.get("csa_local_window", 0)),
+                rope_theta=float(cfg.get("rope_theta", 500000.0)),
+                rope_partial=float(cfg.get("rope_partial", 1.0)),
+                max_seq_len=int(cfg.get("max_seq", 65536)))
         if int(csac.d_model) != int(d) or int(csac.n_heads) != int(n_q):
             raise ValueError(
                 "cfg['csa_cfg'] 与 cfg 不自洽：CSAConfig(d_model=%d, n_heads=%d) vs "
@@ -465,7 +469,7 @@ def _sigmoid_orv(z):
 
 def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
                        n_q, n_kv, causal=True, lowmem=False, flash=False,
-                       attn_mask=None, return_attn_max=False):
+                       attn_mask=None, return_attn_max=False, sliding_window=0):
     """`v3_ops.attention_orv` 的**逐行副本**，只在 RoPE 之前多两行 QK-Norm。
 
     ## 为什么复制而不是改 `v3_ops.attention_orv`
@@ -498,11 +502,13 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
             "QK-Norm 的 γ 形状不对：qn=%s kn=%s，但 d_k=%d。"
             "修法：用 build() 建 P['layers'][i]['qn'/'kn']（形状 (d//n_q,)），"
             "不要手工拼参数字典" % (tuple(qn.shape), tuple(kn.shape), d_k))
-    if rot_dim != d_k:
-        raise ValueError(
-            "QK-Norm 路径只支持全维 RoPE（rot_dim=%d != d_k=%d）。"
-            "修法：partial RoPE 需要把 q/k 的旋转段与直通段分开处理，"
-            "本实现未覆盖；请用全维 RoPE（rope_partial=1.0）" % (rot_dim, d_k))
+    rd = int(rot_dim)
+    if rd > d_k or rd < 2 or rd % 2:
+        raise ValueError("rot_dim=%d 非法（要求 2 <= rot_dim <= d_k=%d 且为偶数）"
+                         % (rd, d_k))
+    if int(cos.shape[-1]) != rd or int(sin.shape[-1]) != rd:
+        raise ValueError("cos/sin 最后一维必须等于 rot_dim=%d，收到 cos=%s sin=%s"
+                         % (rd, tuple(cos.shape), tuple(sin.shape)))
 
     q = (x @ wq.transpose(0, 1)).reshape(B, Tlen, n_q, d_k).transpose(1, 2)
     k = (x @ wk.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
@@ -511,10 +517,10 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
     q = V.rmsnorm_orv(q, qn)
     k = V.rmsnorm_orv(k, kn)
 
-    c = cos.reshape(1, 1, Tlen, rot_dim)
-    s = sin.reshape(1, 1, Tlen, rot_dim)
-    q = V.v3_rope(q, c, s)
-    k = V.v3_rope(k, c, s)
+    c = cos.reshape(1, 1, Tlen, rd)
+    s = sin.reshape(1, 1, Tlen, rd)
+    q = V.v3_rope_partial(q, c, s, rd)
+    k = V.v3_rope_partial(k, c, s, rd)
 
     if n_kv != n_q:
         # GQA 的**交错**复制（与 attention_orv / 参考实现一致）
@@ -522,16 +528,26 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
         k = T.cat([k[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
         v = T.cat([v[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
 
-    hm = V.attention_head_max(q, k, attn_mask, causal=causal) if return_attn_max else None
-    if attn_mask is not None:
+    win = int(sliding_window or 0)
+    eff = attn_mask
+    if win > 0:
+        wm = T.tensor(np.ascontiguousarray(V._causal_mask_np(Tlen, Tlen, win)))
+        eff = wm if attn_mask is None else (attn_mask + wm)
+    hm = (V.attention_head_max(q, k, eff, causal=causal, window=win)
+          if return_attn_max else None)
+    if eff is not None:
         if flash or lowmem:
             raise ValueError(
-                "_attention_qk_norm: 自定义 attn_mask（seg 块对角等）只支持默认 SDPA 路径；"
+                "_attention_qk_norm: 自定义 attn_mask / sliding_window 只支持默认 SDPA 路径；"
                 "flash/lowmem 路径不支持，请关闭 flash/lowmem 后重试")
-        am = attn_mask
-        if int(am.shape[1]) == 1 and n_q > 1:
-            am = T.cat([am] * n_q, dim=1)
-        am = am.reshape(B * n_q, int(am.shape[2]), int(am.shape[3]))
+        am = eff
+        if len(am.shape) == 2:
+            _m2 = am.reshape(1, int(am.shape[0]), int(am.shape[1]))
+            am = T.cat([_m2] * (B * n_q), dim=0)
+        else:
+            if int(am.shape[1]) == 1 and n_q > 1:
+                am = T.cat([am] * n_q, dim=1)
+            am = am.reshape(B * n_q, int(am.shape[2]), int(am.shape[3]))
     else:
         am = None
 
@@ -674,16 +690,23 @@ def _attn_part(h, i, L, cfg, kinds, plan, cos, sin, opts, counts=None):
     （不是"跑通了就算验证"）。
     """
     xn = V.rmsnorm_orv(h, L["ln1"])
+    if isinstance(cos, dict):
+        tables = cos
+    else:
+        tables = {"local": (cos, sin), "global": (cos, sin)}
     if kinds[i] == "csa":
         if counts is not None:
             counts["csa"] += 1
         C = _csa_module()
-        return C.csa_forward(xn, L["csa"], plan, cos, sin)
+        _c, _s = tables["local"]
+        return C.csa_forward(xn, L["csa"], plan, _c, _s)
     if counts is not None:
         counts["global"] += 1
     n_q = int(cfg["n_q"])
     d_k = int(cfg["d"]) // n_q
     n_kv = int(cfg.get("n_kv_attn", cfg["n_kv"]))
+    rd = V.rope_rot_dim_cfg(cfg, d_k, is_global=True)
+    _c, _s = tables["global"]
     chunk = int(_opt(opts, "chunk", 0) or 0)
     lowmem = bool(_opt(opts, "lowmem", False))
     flash = bool(_opt(opts, "flash", False))
@@ -695,14 +718,14 @@ def _attn_part(h, i, L, cfg, kinds, plan, cos, sin, opts, counts=None):
                 "修法：去掉 --chunk（要省 S×S 显存可用 --flash 或 --lowmem），"
                 "或去掉 --qk-norm。")
         return _attention_qk_norm(xn, L["wq"], L["wk"], L["wv"], L["wo"],
-                                  L["qn"], L["kn"], cos, sin, d_k, n_q, n_kv,
+                                  L["qn"], L["kn"], _c, _s, rd, n_q, n_kv,
                                   lowmem=lowmem, flash=flash)
     if chunk > 0:
         from tgai_go.train import v3_attn_chunked as CH
         return CH.attention_orv_chunked(xn, L["wq"], L["wk"], L["wv"], L["wo"],
-                                        cos, sin, d_k, n_q, n_kv, chunk=chunk)
-    return V.attention_orv(xn, L["wq"], L["wk"], L["wv"], L["wo"], cos, sin,
-                           d_k, n_q, n_kv, lowmem=lowmem, flash=flash)
+                                        _c, _s, rd, n_q, n_kv, chunk=chunk)
+    return V.attention_orv(xn, L["wq"], L["wk"], L["wv"], L["wo"], _c, _s,
+                           rd, n_q, n_kv, lowmem=lowmem, flash=flash)
 
 
 def _mlp_part(h, i, L, cfg, opts, state=None):
