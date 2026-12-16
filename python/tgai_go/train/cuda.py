@@ -160,6 +160,37 @@ def _torch_norm_plan(n, num_mp, max_thr):
             ctas = min(max(target, c3), c2)
     return int(bw), int(ctas)
 
+
+def _torch_rmsnorm_plan(rows, d):
+    """PyTorch 2.6 CUDA `x.pow(2).mean(-1)` 的逐行归约计划。
+
+    返回 `(block_width, vectorized)`。注意 PyTorch `set_block_dimension(dim0, dim1)`
+    里 `dim1 = num_outputs = rows` 会参与 `block_height`，从而在 rows<16 时把
+    `block_width` 放大（例如 rows=1,d=1024 → bw=256；rows=128,d=1024 → bw=32）：
+      * `d > 128`：vectorize along input（float4，4 个独立累加器；dim0=d//4）；
+        （V100 wheel 2.6 实测：d=128 走非向量化，d=132+ 走向量化；clone 源码写
+        `dim0 >= 128`，与 wheel 行为差 1；`d=128` 实测匹配 scalar 归约。）
+      * `d < 128`：非向量化（dim0=d，vt0=4 累加器）；
+      * `bw0 = min(last_pow2(dim0), 32)`；`bh = min(last_pow2(rows), 512//bw0)`；
+        `bw = min(last_pow2(dim0), 512//bh)`。
+    两种分支：thread_reduce → shared 降序（bw/2..32）→ warp 升序（1,2,4,8,16，
+    wheel 2.6 实测；见 `torch_norm_parity`）→ `sum * (1/d)`。
+    仅实现 `values_per_thread < 16`（`d <= 8192`）的单 CTA 情形；更大 d 由
+    `rmsnorm_fwd_legacy` 回退。
+    """
+    rows, d = int(rows), int(d)
+    if rows <= 0 or d <= 0 or d > 8192:
+        return 0, 0
+    vec = 1 if d > 128 else 0
+    dim0 = (d // 4) if vec else d
+    max_thr = 512
+    d0p = min(1 << (min(dim0, max_thr).bit_length() - 1), max_thr)
+    d1p = min(1 << (min(rows, max_thr).bit_length() - 1), max_thr)
+    bw0 = min(d0p, 32)
+    bh = min(d1p, max_thr // bw0)
+    bw = min(d0p, max_thr // bh)
+    return int(bw), int(vec)
+
 # 环境变量开关。只认 "1"/"true"/"yes"/"on"（大小写不敏感）。
 _FP16_ENV = "TG_FP16"
 # 输出元素数小于这个数就别转 fp16 了（cast 比省下的 GEMM 时间还贵）。
@@ -801,8 +832,8 @@ extern "C" __global__ void reduce_sum_partial(const float* a, float* part, int n
 # 下面几段从 training/kernels/tgai_fwd.cu、tgai_bwd.cu 原样摘出来。
 # 不改公式。silu_mul_fwd 是原地的，Python 侧先 clone 再调。
 _M2_KERNELS = r"""
-extern "C" __global__ void rmsnorm_fwd(float* out, const float* x, const float* w,
-                                       int seq, int d, float eps) {
+extern "C" __global__ void rmsnorm_fwd_legacy(float* out, const float* x, const float* w,
+                                              int seq, int d, float eps) {
     const int t = (int)blockIdx.x;
     if (t >= seq || d <= 0) return;
 
@@ -826,6 +857,75 @@ extern "C" __global__ void rmsnorm_fwd(float* out, const float* x, const float* 
     float inv = rsqrtf(red[0] / (float)d + eps);
     for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
         orow[i] = row[i] * inv * w[i];
+    }
+}
+
+/* PyTorch 2.6 CUDA RMSNorm 前向逐位复刻（Round 19）：
+   PyTorch 模型执行 `x.pow(2).mean(-1)`（先平方舍入，再做 mean 归约）→
+   `+ eps` → `torch.rsqrt` → `(x * inv) * w`。
+   mean 归约 = Reduce.cuh：float 输入默认 vt0=4、input_vec_size=4；
+   d>=128 时 vectorize along input（float4 加载、4 个独立累加器、全部 add 无 FMA，
+   因为平方由独立 pow 内核先完成）；d<128 时非向量化（vt0=4 累加器）。
+   块内先 shared 降序（bw/2..32），再 warp 升序（1,2,4,8,16，V100 wheel 实测）；
+   最后 `sum * (1/d)`（MeanOps.project）。
+   `vec`：1=float4 向量化；0=非向量化；blockDim.x = bw。 */
+extern "C" __global__ void rmsnorm_fwd(float* out, const float* x, const float* w,
+                                       int seq, int d, float eps, int vec) {
+    const int t = (int)blockIdx.x;
+    if (t >= seq || d <= 0) return;
+    const int tid = (int)threadIdx.x;
+    const int bw = (int)blockDim.x;
+    const float* row = x + (long long)t * d;
+    float* orow = out + (long long)t * d;
+    float val = 0.f;
+    if (vec) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        const int dim0 = d >> 2;
+        for (int v = tid; v < dim0; v += bw) {
+            const float* p = row + 4 * v;
+            a0 = __fadd_rn(a0, __fmul_rn(p[0], p[0]));
+            a1 = __fadd_rn(a1, __fmul_rn(p[1], p[1]));
+            a2 = __fadd_rn(a2, __fmul_rn(p[2], p[2]));
+            a3 = __fadd_rn(a3, __fmul_rn(p[3], p[3]));
+        }
+        const int rem = d & 3;
+        if (tid < rem) {
+            float q = row[d - rem + tid];
+            a0 = __fadd_rn(a0, __fmul_rn(q, q));
+        }
+        val = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    } else {
+        for (int i = tid; i < d; i += bw) {
+            float q = row[i];
+            val = __fadd_rn(val, __fmul_rn(q, q));
+        }
+    }
+    __shared__ float sm[512];
+    sm[tid] = val;
+    __syncthreads();
+    if (bw > 32) {
+        for (int off = bw >> 1; off >= 32; off >>= 1) {
+            __syncthreads();
+            if (tid < off && tid + off < bw)
+                sm[tid] = __fadd_rn(sm[tid], sm[tid + off]);
+        }
+        __syncthreads();
+    }
+    const int wx = (bw >= 32) ? 32 : bw;
+    const unsigned wmask = (wx >= 32) ? 0xffffffffu : ((1u << wx) - 1u);
+    if (tid < wx) {
+        float wv = sm[tid];
+        for (int off = 1; off < wx; off <<= 1) {
+            float other = __shfl_down_sync(wmask, wv, off);
+            wv = __fadd_rn(wv, other);
+        }
+        if (tid == 0) sm[0] = wv;
+    }
+    __syncthreads();
+    const float mean = __fmul_rn(sm[0], 1.0f / (float)d);
+    const float inv = rsqrtf(__fadd_rn(mean, eps));
+    for (int i = tid; i < d; i += bw) {
+        orow[i] = __fmul_rn(__fmul_rn(row[i], inv), w[i]);
     }
 }
 
@@ -9851,12 +9951,21 @@ class CudaRuntime:
     def rmsnorm_fwd(self, x, w, seq, d, eps):
         out = self.empty(x.shape, dtype=np.float32)
         if seq and d:
-            # 动态共享内存按 256 个 float。block 必须是 256，和 kernel 里的树归约一致。
-            self.launch("rmsnorm_fwd", (int(seq), 1, 1), (256, 1, 1), [
-                self._ptr(out), self._ptr(x), self._ptr(w),
-                (int(seq), ctypes.c_int), (int(d), ctypes.c_int),
-                (float(eps), ctypes.c_float),
-            ], shared=256 * 4)
+            bw, vec = _torch_rmsnorm_plan(int(seq), int(d))
+            if bw <= 0:
+                # 超大 d（>8192，vpt>=16 跨 warp 切分）保留旧内核回退。
+                self.launch("rmsnorm_fwd_legacy", (int(seq), 1, 1), (256, 1, 1), [
+                    self._ptr(out), self._ptr(x), self._ptr(w),
+                    (int(seq), ctypes.c_int), (int(d), ctypes.c_int),
+                    (float(eps), ctypes.c_float),
+                ], shared=256 * 4)
+            else:
+                # block=bw，与 PyTorch Reduce.cuh 的归约树一致；shared 只需 bw 个 float。
+                self.launch("rmsnorm_fwd", (int(seq), 1, 1), (int(bw), 1, 1), [
+                    self._ptr(out), self._ptr(x), self._ptr(w),
+                    (int(seq), ctypes.c_int), (int(d), ctypes.c_int),
+                    (float(eps), ctypes.c_float), (int(vec), ctypes.c_int),
+                ], shared=int(bw) * 4)
         return out
 
     def rmsnorm_bwd_det(self, dy, x, w, seq, d, eps, dw_out):
