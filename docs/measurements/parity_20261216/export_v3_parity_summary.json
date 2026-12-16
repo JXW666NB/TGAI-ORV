@@ -1,0 +1,195 @@
+{
+ "kinds": [
+  "csa",
+  "csa",
+  "csa",
+  "global"
+ ],
+ "config": {
+  "vocab_size": 96000,
+  "d_model": 128,
+  "n_layers": 4,
+  "n_heads": 4,
+  "n_kv_heads": 1,
+  "max_seq_len": 128,
+  "attn_global_every": 4,
+  "csa_compress": 4,
+  "csa_latent": 32,
+  "csa_local_window": 32,
+  "sliding_window": 32,
+  "hetero_rope": true,
+  "moe_balance": "quantile",
+  "n_experts": 2,
+  "n_activated": 2
+ },
+ "state": {
+  "n_orig": 125,
+  "n_export": 125,
+  "missing": [],
+  "extra": [],
+  "params": {
+   "n": 105,
+   "max_abs": 0.0,
+   "min_eq_frac": 1.0,
+   "worst": [
+    {
+     "key": "blocks.0.ln1.weight",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    },
+    {
+     "key": "blocks.0.ln2.weight",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    },
+    {
+     "key": "blocks.0.attn.gate",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    }
+   ]
+  },
+  "rope": {
+   "n": 14,
+   "max_abs": 5.960464477539063e-08,
+   "min_eq_frac": 0.87451171875,
+   "worst": [
+    {
+     "key": "blocks.0.attn.l_rope.cos",
+     "max_abs": 5.960464477539063e-08,
+     "eq_frac": 0.87451171875
+    },
+    {
+     "key": "blocks.0.attn.l_rope.sin",
+     "max_abs": 5.960464477539063e-08,
+     "eq_frac": 0.90673828125
+    },
+    {
+     "key": "blocks.0.attn.g_rope.cos",
+     "max_abs": 5.960464477539063e-08,
+     "eq_frac": 0.87451171875
+    }
+   ]
+  },
+  "expert_bias": {
+   "n": 4,
+   "max_abs": 0.0,
+   "min_eq_frac": 1.0,
+   "worst": [
+    {
+     "key": "blocks.0.ffn.expert_bias",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    },
+    {
+     "key": "blocks.1.ffn.expert_bias",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    },
+    {
+     "key": "blocks.2.ffn.expert_bias",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    }
+   ]
+  },
+  "tied_embed_head": {
+   "n": 2,
+   "max_abs": 0.0,
+   "min_eq_frac": 1.0,
+   "worst": [
+    {
+     "key": "embed.weight",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    },
+    {
+     "key": "lm_head.weight",
+     "max_abs": 0.0,
+     "eq_frac": 1.0
+    }
+   ]
+  },
+  "params_nonzero": []
+ },
+ "pt": {
+  "path": "D:\\orv_work\\export_parity\\orv_export_v3.pt",
+  "bytes": 54767674
+ },
+ "checkpoint_export": {
+  "ckpt_dir": "D:\\orv_work\\export_parity\\orv_ckpt\\step_000042",
+  "n_ckpt_param_files": 107,
+  "wall_s": 0.89,
+  "out": "D:\\orv_work\\export_parity\\orv_export_v3_from_ckpt.pt",
+  "bytes": 54769018,
+  "n_state_keys": 125,
+  "n_param_scalars": 25918723,
+  "moe_bias_layers": 4,
+  "ce": 11.503116607666016,
+  "ce_vs_orv_rel": 0.0,
+  "logits_max_abs_vs_mem_export": 0.0
+ },
+ "forward": {
+  "infer_missing": [],
+  "infer_extra": [],
+  "logits_orig_vs_export_max_abs": 7.748603820800781e-07,
+  "logits_orig_vs_export_rel": 6.50450317607465e-07,
+  "ce_orig": 11.503116607666016,
+  "ce_export": 11.503116607666016,
+  "ce_orv": 11.503116607666016,
+  "ce_export_vs_orig_rel": 0.0,
+  "ce_export_vs_orv_rel": 0.0
+ },
+ "generate": {
+  "ok": true,
+  "tokens": [
+   25840,
+   45382,
+   58966,
+   41418,
+   22697,
+   73751
+  ],
+  "text": "果有一天以推抖音是详细好地理解状发生改"
+ },
+ "cli": {
+  "rc": 0,
+  "tail": [
+   "[load] 设备 cuda / 精度 float32 / 用时 0.1s",
+   "[load] 词表 vocab_v3.txt (96000 token)",
+   "",
+   "────────────────────────────────────────────────────────────────────────",
+   "用户: 你好",
+   "TGAI: 新手I这份连接犯罪的的总量达到",
+   "────────────────────────────────────────────────────────────────────────",
+   "[6 token / 0.33s / 19.2 tok/s]"
+  ]
+ },
+ "go_convert": {
+  "rc": 0,
+  "warns": [
+   "[V3-WARN] hetero_rope=True —— ★ 引擎当前【未实现】异质 RoPE，数值会不符（阶段3）",
+   "[V3-WARN] csa_compress>1 —— ★ 引擎当前【未实现】CSA，数值会不符（阶段3）",
+   "[V3-WARN] sliding_window>0 —— ★ 引擎当前【未实现】滑窗，数值会不符（阶段3）",
+   "[V3-WARN] n_shared_experts>0 —— ★ 引擎当前【未实现】共享专家（阶段3）"
+  ],
+  "notes": [
+   "★ V3 名字映射: 重命名 21 个张量 (embed→token_embedding, o_proj→out_proj, attn/mlp_res_proj→blocks.N.*)",
+   "配置: layers=4 d_model=128 heads=4 kv_heads=1 vocab=96000 experts=0×top0",
+   "V3 结构: attn_res=True(block=2) qk_norm=True csa_compress=4 sliding_window=32 hetero_rope=True dense_ffn=False rope_theta=10000.0",
+   "[OK] vocab_size 一致 (96000), 不会乱码",
+   "权重数: 124",
+   "权重数据: 26.2 MB"
+  ],
+  "tg_exists": true,
+  "tg_bytes": 28443164,
+  "tail": [
+   "  格式: .TG v3 (modality_flags=TEXT, 可被 GO 引擎直接加载)",
+   "         后续可用 pack_multi.py 追加 DiT/VAE/Audio 子模型 → 多模态 .TG v3",
+   "  权重数: 124",
+   "  Tokenizer: 940.5 KB",
+   "  权重数据: 26.2 MB",
+   "  精度: FP16"
+  ]
+ }
+}
