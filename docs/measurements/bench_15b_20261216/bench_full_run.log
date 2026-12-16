@@ -1,0 +1,9 @@
+[data] 1328 shards {'npz': 1328}  seq=1024  windows=5311451  tokens=5438925824  scan=7.15s
+[data] 1 epoch = 5311451 windows = 5438925824 tokens; steps/epoch @B=4 = 27663
+[accum] micro_batch=4 × accum=48 = 192 seq/opt-step (196608 token/opt-step)
+[data] vocab check: first 512 rows of part-00000.npz -> id range [10, 95994]
+[model] d=1024 layers=16 E=16 d_ff=1664 vocab=96000 n_q=16 top_k=2 csa=4 (csa=12 global=4) tensors=1090 params=1526.726M build=23.24s seed=42
+[muon] Muon 908 tensors / 1428.29M params (lr=0.042 adjust=match_rms_adamw ns=5 state=fp16) | AdamW 182 tensors / 98.43M params (lr=0.00052 betas=(0.9,0.95))
+[optim] AdamW lr=5.200e-04 wd=0.1 betas=(0.9,0.999) eps=1.0e-08 clip=1
+[sched] CosineLR warmup=2000 t_max=25669 eta_min=1.040e-05 horizon=27669
+step      0/2 loss=11.700383 lr=0.000e+00 gnorm=    0.820 241.754s tok/s=   813.3 peak_live=23.55GiB consumed=192 qkmax=41.33 clip=0

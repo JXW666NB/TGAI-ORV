@@ -1,0 +1,239 @@
+[23:03:33] ==============================================================================
+[23:03:33] TGAI V3 预训练  preset=save_v3_1_5b
+[23:03:33] ==============================================================================
+[23:03:33] 数据: D:\TGAI-V3-1.5B\01_corpus\packed_1024\train
+[23:03:33] BPB 口径: bytes/token=4.7363  ln2=0.6931471806  ⇒ 常数K=3.282953   (BPB = val_nat / K；PPL = exp(val_nat))
+[23:04:06] 数据集: 5311451 个打包序列 / 1328 个分片
+[23:04:06]   !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+[23:04:06]   ⚠️⚠️ 未提供 --val-data —— 验证将使用【训练集】本身！
+[23:04:06]   ⇒ val 指标不反映泛化能力，best.pt 无意义
+[23:04:06]   ⇒ 检测到可能有验证集: D:\TGAI-V3-1.5B\01_corpus\packed_1024\val
+[23:04:06]   ⇒ 建议加参数: --val-data "D:\TGAI-V3-1.5B\01_corpus\packed_1024\val"
+[23:04:06]   !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+[23:04:06] 设备: Tesla V100-PCIE-32GB  SM7.0  31.9GB  BF16 ❌ 不支持  ⇒ 用 fp16+scaler
+[23:04:06] 精度: fp16
+C:\Python311\Lib\site-packages\torch\nn\modules\module.py:1329: UserWarning: expandable_segments not supported on this platform (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\c10/cuda/CUDAAllocatorConfig.h:28.)
+  return t.to(
+[23:04:21] 模型: 总参 1.527B / 激活 381.46M / 每专家 5.11M
+[23:04:21] 配置: {"vocab_size": 96000, "d_model": 1024, "n_layers": 16, "n_heads": 16, "d_ff": 1664, "max_seq_len": 1024, "dropout": 0.0, "pad_token_id": 256, "tie_embeddings": true, "norm_eps": 1e-06, "attn_global_every": 4, "n_kv_heads": 1, "csa_compress": 4, "csa_latent": 256, "csa_conv_kernel": 3, "csa_local_window": 128, "attn_qk_norm": true, "csa_seg_isolate": true, "csa_causal_conv": true, "qk_telemetry_eve
+[23:04:22] 优化器: Muon: 908 张量 / 1428.29M 参数 (lr=0.042, match_rms_adamw, NS=fp16, state=fp16)   |   AdamW: 182 张量 / 98.43M 参数 (lr=0.00052)
+[23:04:22] 序列长度: 1024  有效 batch = 4×48 = 192 序列 = 196608 token/优化器步
+[23:04:22] 梯度累积: 真累积（48 次 backward → 1 次 optimizer.step），μstep 数据窗口 192 序列
+[23:04:22] QK 遥测: 每 4 步采样一次（1=每步）   NS 精度: fp16   NS 步数: 5
+[23:04:22] 其它开关: grad_ckpt=1  ce_chunk=512  moe_impl=sorted  amp=fp16  timing=1
+[23:04:22] 
+[23:04:22] 训练开始（每 1 步记录一次，每 999999 步验证，每 999999 步保存）
+[23:04:22] step     loss       gnorm      lr        tok/s     QKmax   val       备注
+[23:04:22] ------------------------------------------------------------------------------------------------
+[MEMDBG] zero_grad.done         alloc=5.830 GB  reserved=5.865 GB  peak=5.830 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=18.178 GB  peak=16.777 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.424 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.424 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.424 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.424 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.432 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.344 GB  reserved=24.432 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.344 GB  reserved=24.432 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.341 GB  reserved=24.432 GB  peak=22.492 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.344 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.344 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.432 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.341 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.341 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.496 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.341 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.342 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.341 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=12.343 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] optim.step.done        alloc=15.756 GB  reserved=24.436 GB  peak=22.498 GB
+[23:05:26] 1       11.6705   0.779     2.60e-07  3079     41.3    -         -         -       
+[MEMDBG] zero_grad.done         alloc=10.014 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=24.436 GB  peak=22.498 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.734 GB  peak=25.903 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.734 GB  peak=25.904 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.734 GB  peak=25.906 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.734 GB  peak=25.909 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.909 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.909 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.740 GB  peak=25.909 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.740 GB  peak=25.910 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.746 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.746 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] optim.step.done        alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[23:06:23] 2       11.6706   0.812     5.20e-07  3244     41.3    -         -         -       
+[MEMDBG] zero_grad.done         alloc=10.014 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.724 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.746 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.744 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.746 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.746 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.746 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.746 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.748 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.746 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] optim.step.done        alloc=15.744 GB  reserved=27.748 GB  peak=25.914 GB
+[23:07:20] 3       11.6675   0.836     7.80e-07  3314     41.3    -         -         -       
+[MEMDBG] zero_grad.done         alloc=10.013 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.703 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.723 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.723 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.748 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.750 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.742 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.754 GB  peak=25.914 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.745 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.743 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.744 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] micro.fp16.bwd         alloc=15.746 GB  reserved=27.754 GB  peak=25.917 GB
+[MEMDBG] optim.step.done        alloc=15.746 GB  reserved=27.754 GB  peak=25.917 GB
+[23:08:17] 4       11.6653   0.809     1.04e-06  3352     41.3    -         -         -       
+[23:08:17] 达到 max_steps=4（冒烟模式），停止
+[23:08:25]   💾 已保存 last.pt (step=4 tokens=0.8M)
+[23:08:25] 
+[23:08:25] ==============================================================================
+[23:08:25] TRAIN DONE: step=4  tokens=0.79M  best_val=inf  (PPL inf / BPB inf)  spikes=0  elapsed 4.1 min
+[23:08:25] SCAN metrics: peak=25.92 GB  平均 tok/s=3230.8  (B=4 × accum=48, grad_ckpt=1, ce_chunk=512)
+[23:08:25] BPB 口径: bytes/token=4.7363  K=3.282953（与 _history.json 的 bpb_k 一致）
+[23:08:25] ==============================================================================

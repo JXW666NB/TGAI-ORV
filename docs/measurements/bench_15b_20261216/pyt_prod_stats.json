@@ -1,0 +1,21 @@
+{
+ "n_steps": 299,
+ "step_first_last": [
+  1,
+  299
+ ],
+ "step_s_mean": 56.22147651006711,
+ "step_s_median": 56,
+ "step_s_p10": 53,
+ "step_s_p90": 60,
+ "tok_s_median": 3470.0,
+ "lines": [
+  "[06:04:56] 模型: 总参 1.527B / 激活 381.46M / 每专家 5.11M",
+  "[06:04:56] 配置: {\"vocab_size\": 96000, \"d_model\": 1024, \"n_layers\": 16, \"n_heads\": 16, \"d_ff\": 1664, \"max_seq_len\": 1024, \"dropout\": 0.0, \"pad_token_id\": 256, \"tie_embeddings\": true, \"norm_eps\": 1e-06, \"attn_global_every\": 4, \"n_kv_heads\": 1, \"csa_compress\": 4, \"csa_latent\": 256, \"csa_conv_kernel\": 3, \"csa_local_window\": 128, \"attn_qk_norm\": true, \"csa_seg_isolate\": true, \"csa_causal_conv\": true, \"qk_telemetry_eve",
+  "[06:04:57] 优化器: Muon: 908 张量 / 1428.29M 参数 (lr=0.042, match_rms_adamw, NS=fp16, state=fp16)   |   AdamW: 182 张量 / 98.43M 参数 (lr=0.00052)",
+  "[06:04:57] 序列长度: 1024  有效 batch = 4×48 = 192 序列 = 196608 token/优化器步",
+  "[06:04:57] 梯度累积: 真累积（48 次 backward → 1 次 optimizer.step），μstep 数据窗口 192 序列",
+  "[06:04:57] QK 遥测: 每 4 步采样一次（1=每步）   NS 精度: fp16   NS 步数: 5",
+  "[06:04:57] 其它开关: grad_ckpt=1  ce_chunk=512  moe_impl=sorted  amp=fp16  timing=0"
+ ]
+}
