@@ -1,0 +1,8 @@
+[06:04:22] TGAI V3 预训练  preset=save_v3_1_5b
+[06:04:41] 设备: Tesla V100-PCIE-32GB  SM7.0  31.9GB  BF16 ❌ 不支持  ⇒ 用 fp16+scaler
+[06:04:41] 精度: fp16
+[06:04:57] 优化器: Muon: 908 张量 / 1428.29M 参数 (lr=0.042, match_rms_adamw, NS=fp16, state=fp16)   |   AdamW: 182 张量 / 98.43M 参数 (lr=0.00052)
+[06:04:57] 序列长度: 1024  有效 batch = 4×48 = 192 序列 = 196608 token/优化器步
+[06:04:57] 梯度累积: 真累积（48 次 backward → 1 次 optimizer.step），μstep 数据窗口 192 序列
+[06:04:57] QK 遥测: 每 4 步采样一次（1=每步）   NS 精度: fp16   NS 步数: 5
+[06:04:57] 其它开关: grad_ckpt=1  ce_chunk=512  moe_impl=sorted  amp=fp16  timing=0
