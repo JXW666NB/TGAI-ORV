@@ -681,10 +681,14 @@ extern "C" __global__ void situ_glu_fwd(const float* g, const float* u, float* o
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float gv = g[i], uv = u[i];
-        float t1 = tanhf(gv / b1);
-        float s = 1.0f / (1.0f + expf(-gv));
-        float up = b2 * tanhf(uv / b2);
-        out[i] = (b1 * t1 * s) * up;
+        // PyTorch `g / b` 对 scalar 走 `g * (1/b)`（float32 倒数），不是真除法；
+        // 且 `(b1*tanh)*sigmoid`、`sigmoid=1/(1+exp(-g))` 分步舍入。
+        // 用 rn 运算与倒数乘法逐位贴近 PyTorch（见 Round 20 situ 对拍）。
+        float t1 = tanhf(__fmul_rn(gv, 1.0f / b1));
+        float s = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gv)));
+        float up = __fmul_rn(b2, tanhf(__fmul_rn(uv, 1.0f / b2)));
+        float gate = __fmul_rn(__fmul_rn(b1, t1), s);
+        out[i] = __fmul_rn(gate, up);
     }
 }
 
@@ -696,16 +700,18 @@ extern "C" __global__ void situ_glu_bwd(const float* dout, const float* g, const
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float gv = g[i], uv = u[i];
-        float t1 = tanhf(gv / b1);
-        float s = 1.0f / (1.0f + expf(-gv));
-        float t2 = tanhf(uv / b2);
-        float gate = b1 * t1 * s;
-        float up = b2 * t2;
-        float dgate = (1.0f - t1 * t1) * s + b1 * t1 * s * (1.0f - s);
-        float dup = 1.0f - t2 * t2;
+        float t1 = tanhf(__fmul_rn(gv, 1.0f / b1));
+        float s = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gv)));
+        float t2 = tanhf(__fmul_rn(uv, 1.0f / b2));
+        float gate = __fmul_rn(__fmul_rn(b1, t1), s);
+        float up = __fmul_rn(b2, t2);
+        float dgate = __fadd_rn(
+            __fmul_rn(__fsub_rn(1.0f, __fmul_rn(t1, t1)), s),
+            __fmul_rn(__fmul_rn(__fmul_rn(b1, t1), s), __fsub_rn(1.0f, s)));
+        float dup = __fsub_rn(1.0f, __fmul_rn(t2, t2));
         float d = dout[i];
-        dg[i] = d * up * dgate;
-        du[i] = d * gate * dup;
+        dg[i] = __fmul_rn(__fmul_rn(d, up), dgate);
+        du[i] = __fmul_rn(__fmul_rn(d, gate), dup);
     }
 }
 
