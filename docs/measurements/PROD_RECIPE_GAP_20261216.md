@@ -132,3 +132,13 @@ quantile/aux+z；seq64 B2；2 步；生产优化器 NS=fp16/state=fp16；LR=cosi
   未逐算子枚举 autocast 策略（后续实现 AMP 时需逐项核对）。
 - 生产日志来自 `_v3_main_20261018`；不同 batch 脚本若显式传参可能不同，以日志为准。
 
+## 6. Round 18 补充：1.5B 前向实测（`PARITY_15B_FWD_20261216.md`）
+
+- 低负载 1.5B（`save_v3_1_5b`, max_seq_len=1024, B=1, seq=128, forward-only）：
+  **ORV fp32 vs PyT fp32**：loss_total rel **1.62e-6**、aux_rel 6.7e-8、
+  QKmax rel **1.36e-6**；
+  **PyT amp16 vs PyT fp32**：loss_total rel **1.93e-4**、QKmax rel **12.13%**；
+  ORV fp32 vs PyT amp16：loss 1.95e-4、QKmax 11.86%。
+- 即 1.5B 上 ORV 当前前向接近 **PyT fp32** 而非生产 `amp=fp16`；
+  生产 AMP 前向差在 1.5B 被实证放大（QKmax ~12%）。1.5B 前向 fp32 残差 1.6e-6
+  高于小模型 1.7e-7，尚未定位到具体算子；多步/反向/优化器未做（硬件 MCE 风险）。
