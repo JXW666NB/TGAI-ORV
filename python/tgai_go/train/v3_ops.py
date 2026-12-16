@@ -360,8 +360,74 @@ def _rope_table(cos, sin, B, nh, Tlen, rot, kind):
     return t
 
 
+_CAUSAL_MASK_CACHE = {}
+
+
+def _causal_mask_np(lq, lk):
+    """PyTorch `_sdpa_with_max` 口径的加性因果掩码（严格上三角 -inf；用 -1e30 代替 -inf，
+    避免 ORV 核里 inf 参与加法；只要存在有效位置，max 结果与 -inf 等价）。"""
+    key = (int(lq), int(lk))
+    m = _CAUSAL_MASK_CACHE.get(key)
+    if m is None:
+        i = np.arange(int(lq))[:, None]
+        j = np.arange(int(lk))[None, :]
+        m = np.where(j > i + (int(lk) - int(lq)), np.float32(-1e30),
+                     np.float32(0.0)).astype(np.float32)
+        _CAUSAL_MASK_CACHE[key] = m
+    return m
+
+
+def attention_head_max(q, k, attn_mask=None, causal=True, chunk=256):
+    """逐 head pre-softmax 最大分数（QK-Clip 遥测；对齐 PyTorch `_sdpa_with_max`）。
+
+    q: (B,H,Lq,Dh)，k: (B,H,Lk,Dh)（k 必须已按 n_q 头展开）
+    scores = q.detach() @ k.detach().transpose(-2,-1)（**不乘 1/sqrt(d)**，与参考一致）
+             + 加性掩码；对 key / query / batch 维取 max → numpy (H,) float32。
+    attn_mask: ORV Tensor 或 numpy（(B,1,Lq,Lk) / (Lq,Lk)）；None 且 causal=True 时
+    用严格上三角掩码。
+    """
+    import tgai_go.train as T
+    qd = q.detach() if hasattr(q, "detach") else q
+    kd = k.detach() if hasattr(k, "detach") else k
+    H, Lq = int(qd.shape[1]), int(qd.shape[2])
+    Lk = int(kd.shape[2])
+    mask_t = None
+    if attn_mask is not None:
+        if hasattr(attn_mask, "device") and not isinstance(attn_mask, np.ndarray):
+            mask_t = attn_mask
+        else:
+            mask_t = T.tensor(np.ascontiguousarray(np.asarray(attn_mask, np.float32)))
+    elif causal:
+        mask_t = T.tensor(np.ascontiguousarray(_causal_mask_np(Lq, Lk)))
+    hm = None
+    cq = int(chunk) if chunk else 0
+    with T.no_grad():
+        if cq <= 0 or Lq <= cq:
+            sc = qd @ kd.swap_last2()
+            if mask_t is not None:
+                sc = sc + mask_t
+            r = sc.max(axis=-1).max(axis=2).max(axis=0)
+            hm = np.asarray(r.to_numpy(), np.float32).reshape(-1)
+        else:
+            for a in range(0, Lq, cq):
+                b = min(a + cq, Lq)
+                sc = qd[:, :, a:b, :] @ kd.swap_last2()
+                if mask_t is not None:
+                    ms = mask_t
+                    shape = getattr(ms, "shape", ())
+                    if len(shape) == 4:
+                        ms = ms[:, :, a:b, :]
+                    elif len(shape) == 2:
+                        ms = ms[a:b, :]
+                    sc = sc + ms
+                r = np.asarray(sc.max(axis=-1).max(axis=2).max(axis=0).to_numpy(),
+                               np.float32).reshape(-1)
+                hm = r if hm is None else np.maximum(hm, r)
+    return hm
+
+
 def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
-                  attn_mask=None, lowmem=False, flash=False):
+                   attn_mask=None, lowmem=False, flash=False, return_attn_max=False):
 
     """GlobalAttention 的 ORV 张量版（训练路径）。
 
@@ -407,6 +473,8 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
         k = T.cat([k[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
         v = T.cat([v[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
 
+    hm = attention_head_max(q, k, attn_mask, causal=causal) if return_attn_max else None
+
     if attn_mask is not None:
         # SDPA 内部把 q 展平成 [B*H, S, S] 的分数，掩码也必须跟着变成同样的 batch 维：
         # (B,1,T,T) → (B,H,T,T) → (B*H,T,T)。ORV 没有 expand，用 cat 复制 H 份。
@@ -421,7 +489,7 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
         from tgai_go.train import v3_flash_op as _FO
         o = _FO.flash_attn(q, k, v, causal=causal)
         out = o.transpose(1, 2).reshape(B, Tlen, n_q * d_k) @ wo.transpose(0, 1)
-        return out
+        return (out, hm) if return_attn_max else out
     elif lowmem:
         # ★ 不物化 P 的内核：需要 dh==64 + causal + CUDA（见 _sdpa_lowmem_ok）。
         #   长序列下这是显存的决定因素 —— 物化路径要存 B*H*S*S 的分数矩阵。
@@ -430,7 +498,8 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
     else:
         out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal)
     out = out.transpose(1, 2).reshape(B, Tlen, n_q * d_k)
-    return out @ wo.transpose(0, 1)
+    out = out @ wo.transpose(0, 1)
+    return (out, hm) if return_attn_max else out
 
 
 def moe_route_orv(x, router_w, top_k, expert_bias=None):

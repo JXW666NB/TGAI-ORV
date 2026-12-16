@@ -464,7 +464,8 @@ def _sigmoid_orv(z):
 
 
 def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
-                       n_q, n_kv, causal=True, lowmem=False, flash=False):
+                       n_q, n_kv, causal=True, lowmem=False, flash=False,
+                       attn_mask=None, return_attn_max=False):
     """`v3_ops.attention_orv` 的**逐行副本**，只在 RoPE 之前多两行 QK-Norm。
 
     ## 为什么复制而不是改 `v3_ops.attention_orv`
@@ -521,17 +522,35 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
         k = T.cat([k[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
         v = T.cat([v[:, h:h + 1] for h in range(n_kv) for _ in range(rep)], dim=1)
 
+    hm = V.attention_head_max(q, k, attn_mask, causal=causal) if return_attn_max else None
+    if attn_mask is not None:
+        if flash or lowmem:
+            raise ValueError(
+                "_attention_qk_norm: 自定义 attn_mask（seg 块对角等）只支持默认 SDPA 路径；"
+                "flash/lowmem 路径不支持，请关闭 flash/lowmem 后重试")
+        am = attn_mask
+        if int(am.shape[1]) == 1 and n_q > 1:
+            am = T.cat([am] * n_q, dim=1)
+        am = am.reshape(B * n_q, int(am.shape[2]), int(am.shape[3]))
+    else:
+        am = None
+
     if flash:
         from tgai_go.train import v3_flash_op as _FO
         o = _FO.flash_attn(q, k, v, causal=causal)
-        return o.transpose(1, 2).reshape(B, Tlen, n_q * d_k) @ wo.transpose(0, 1)
+        out = o.transpose(1, 2).reshape(B, Tlen, n_q * d_k) @ wo.transpose(0, 1)
+        return (out, hm) if return_attn_max else out
     if lowmem:
         out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal,
                                                         lowmem=True)
+    elif am is not None:
+        out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal,
+                                                        attn_mask=am)
     else:
         out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal)
     out = out.transpose(1, 2).reshape(B, Tlen, n_q * d_k)
-    return out @ wo.transpose(0, 1)
+    out = out @ wo.transpose(0, 1)
+    return (out, hm) if return_attn_max else out
 
 
 def _route_quantile(hn, router_w, top_k, bias_np=None):

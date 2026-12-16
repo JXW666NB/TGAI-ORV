@@ -2052,6 +2052,16 @@ extern "C" __global__ void moe_row_scale(const float* y, const float* w, float* 
         dst[j] = __fmul_rn(src[j], s);
 }
 
+/* 通用：把 2D 权重张量的 [r0, r1) 行就地乘以标量 s（QK-Clip 用）。
+   只写 own row，可与输入同址；s==1.0 直接跳过（不改变任何 bit）。 */
+extern "C" __global__ void qk_scale_rows(float* y, int r0, int r1, int d, float s) {
+    int r = (int)blockIdx.x + r0;
+    if (r >= r1 || s == 1.0f) return;
+    float* row = y + (long long)r * d;
+    for (int j = (int)threadIdx.x; j < d; j += (int)blockDim.x)
+        row[j] = __fmul_rn(row[j], s);
+}
+
 extern "C" __global__ void moe_row_dot(const float* g, const float* y, float* dw,
                                         int m, int d) {
     int i = (int)blockIdx.x;
@@ -11056,6 +11066,25 @@ class CudaRuntime:
                 (m, ctypes.c_int), (d, ctypes.c_int),
             ])
         return out
+
+    def qk_scale_rows(self, y, r0, r1, s):
+        """就地缩放 2D buffer 的 [r0, r1) 行：y[r, :] *= s（QK-Clip 通用原语）。"""
+        if len(y.shape) != 2:
+            raise CudaError("qk_scale_rows 需要 2D，收到 %s" % (y.shape,))
+        rows, d = int(y.shape[0]), int(y.shape[1])
+        a = 0 if int(r0) < 0 else int(r0)
+        b = rows if int(r1) > rows else int(r1)
+        sf = float(s)
+        if a < b and d and sf != 1.0:
+            try:
+                self._split_forget_ptr(y)
+            except Exception:                     # noqa: BLE001 - 仅缓存失效
+                pass
+            self.launch("qk_scale_rows", (b - a, 1, 1), (self._moe_row_block(d), 1, 1), [
+                self._ptr(y), (a, ctypes.c_int), (b, ctypes.c_int),
+                (d, ctypes.c_int), (sf, ctypes.c_float),
+            ])
+        return y
 
     def moe_row_dot(self, g, y):
         m, d = int(g.shape[0]), int(g.shape[1])

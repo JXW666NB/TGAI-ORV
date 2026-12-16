@@ -102,6 +102,7 @@ _STEP_SYNC = os.environ.get("TG_STEP_SYNC", "1") != "0"
 from tgai_go import train as T
 from tgai_go.train import ckpt
 from tgai_go.train import moe_balance as MB
+from tgai_go.train import qk_clip as QKC
 from tgai_go.train import v3_moe as MOE
 from tgai_go.train import v3_ops as V
 from tgai_go.train import v3_masks as MK
@@ -126,6 +127,22 @@ def _aux_coefs(cfg=None):
     """
     return (MB.resolve_coef(cfg, "moe_router_z_loss", "ORV_Z_LOSS", 0.0),
             MB.resolve_coef(cfg, "moe_aux_alpha", "ORV_AUX_BAL", 0.0))
+
+
+def _qk_clip_entries(P, cfg):
+    """V3 flat 参数 → QK-Clip 通用 entries（Global: wq/wk；CSA: csa["wq"]/csa["wk"]）。"""
+    d_k = int(cfg["d"]) // int(cfg["n_q"])
+    entries = []
+    for L in P["layers"]:
+        cw = L.get("csa")
+        if cw is not None:
+            q, k = cw["wq"], cw.get("wk")
+        else:
+            q, k = L["wq"], L["wk"]
+        nq = int(q.shape[0]) // d_k
+        nk = (int(k.shape[0]) // d_k) if k is not None else 0
+        entries.append({"q": q, "k": k, "n_q": nq, "n_kv": nk, "d_k": d_k})
+    return entries
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -994,7 +1011,8 @@ def _overlap_order(P, params):
 
 
 def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
-                 top_k=2, shared=True, use_seg=True, ce_chunk=0, moe_state=None):
+                 top_k=2, shared=True, use_seg=True, ce_chunk=0, moe_state=None,
+                 return_qk_max=False):
     """一次前向 + shift 后的 CE。返回 `(loss, meta)`，`loss` 是 0 维张量。
 
     与参考实现（`model_v3.py:1368-1515`）对齐的三点：
@@ -1020,6 +1038,7 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
     n_csa = sum(1 for k in kinds if k == "csa")
 
     am = _attention_mask(seg) if use_seg else None
+    qk_layers = {}
     plan = None
     if n_csa:
         plan = C.make_plan(csac, B, Tlen, seg=(seg if use_seg else None))
@@ -1049,13 +1068,35 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
     def _attn_half(x, Li, L, kind):
         xn = V.rmsnorm_orv(x, L["ln1"])
         if kind == "csa":
+            if return_qk_max:
+                _o, _hm = C.csa_forward(xn, L["csa"], plan, cos, sin, return_attn_max=True)
+                if _hm is not None:
+                    qk_layers[Li] = _hm
+                return _o
             return C.csa_forward(xn, L["csa"], plan, cos, sin)
         if cfg.get("qk_norm"):
             # 参考 GlobalAttention.forward：先 QK-Norm（沿 d_k）再 RoPE
+            if return_qk_max:
+                _o, _hm = CLI._attention_qk_norm(
+                    xn, L["wq"], L["wk"], L["wv"], L["wo"], L["qn"], L["kn"],
+                    cos, sin, d // n_q, n_q, n_kv_attn,
+                    causal=(am is None), lowmem=_lowmem, flash=_flash,
+                    attn_mask=am, return_attn_max=True)
+                if _hm is not None:
+                    qk_layers[Li] = _hm
+                return _o
             return CLI._attention_qk_norm(
                 xn, L["wq"], L["wk"], L["wv"], L["wo"], L["qn"], L["kn"],
                 cos, sin, d // n_q, n_q, n_kv_attn,
-                causal=(am is None), lowmem=_lowmem, flash=_flash)
+                causal=(am is None), lowmem=_lowmem, flash=_flash, attn_mask=am)
+        if return_qk_max:
+            _o, _hm = V.attention_orv(
+                xn, L["wq"], L["wk"], L["wv"], L["wo"], cos, sin,
+                d // n_q, n_q, n_kv_attn, causal=(am is None), attn_mask=am,
+                lowmem=_lowmem, flash=_flash, return_attn_max=True)
+            if _hm is not None:
+                qk_layers[Li] = _hm
+            return _o
         return V.attention_orv(xn, L["wq"], L["wk"], L["wv"], L["wo"], cos, sin,
                                d // n_q, n_q, n_kv_attn,
                                causal=(am is None), attn_mask=am,
@@ -1204,6 +1245,13 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
     meta = {"counts": counts, "n_csa": n_csa, "n_global": len(kinds) - n_csa,
             "aux": _aux_val,
             "n_valid": int((target != IGNORE_INDEX).sum())}
+    if return_qk_max:
+        _qk = np.zeros((len(P["layers"]), int(n_q)), np.float32)
+        for _li, _hm in qk_layers.items():
+            _hm = np.asarray(_hm, np.float32).reshape(-1)
+            _n = min(int(_hm.size), int(n_q))
+            _qk[_li, :_n] = _hm[:_n]
+        meta["qk_max"] = _qk
     return loss, meta
 
 
@@ -1329,6 +1377,12 @@ def build_arg_parser():
     g.add_argument("--moe-bias-lr", dest="moe_bias_lr", type=float, default=None, metavar="GAMMA",
                    help="sign/aux-free 平衡的偏置更新步长（参考 moe_bias_lr=1e-3；"
                         "不给则默认 1e-3，不写入 cfg）")
+    g.add_argument("--qk-clip-tau", dest="qk_clip_tau", type=float, default=0.0, metavar="TAU",
+                   help="QK-Clip 阈值 τ（参考 qk_clip_tau=100.0；0=关闭，默认保持旧行为）")
+    g.add_argument("--qk-clip-alpha", dest="qk_clip_alpha", type=float, default=0.5, metavar="A",
+                   help="QK-Clip 的 Q/K 分配指数 α（参考 0.5：Q×γ^α，K×γ^(1−α)）")
+    g.add_argument("--qk-telemetry-every", dest="qk_telemetry_every", type=int, default=1,
+                   metavar="N", help="QKmax 遥测采样间隔（参考生产=4；仅 τ>0 时生效）")
     g.add_argument("--attn-res", dest="attn_res", action="store_true",
                    help="打开 BlockAttnRes 四段式层循环（参考 attn_res_enabled=True，"
                         "默认关；打开后 loss 曲线才与真 V3 同构）")
@@ -1539,6 +1593,17 @@ def _expand_cfg(a):
             if not np.isfinite(_fv) or _fv < 0:
                 raise SystemExit("%s 必须是非负有限数（实际 %r）" % (_k, _v))
             cfg[_k] = _fv
+    _qk_tau = float(getattr(a, "qk_clip_tau", 0.0) or 0.0)
+    if _qk_tau > 0:
+        _qk_a = float(getattr(a, "qk_clip_alpha", 0.5))
+        _qk_n = int(getattr(a, "qk_telemetry_every", 1) or 1)
+        if not (_qk_a >= 0.0 and _qk_a <= 1.0):
+            raise SystemExit("--qk-clip-alpha 必须在 [0,1]（实际 %r）" % (_qk_a,))
+        if _qk_n < 1:
+            raise SystemExit("--qk-telemetry-every 必须 >= 1（实际 %r）" % (_qk_n,))
+        cfg["qk_clip_tau"] = _qk_tau
+        cfg["qk_clip_alpha"] = _qk_a
+        cfg["qk_telemetry_every"] = _qk_n
     if getattr(a, "pad_id", None) is not None:
         cfg["pad_id"] = int(a.pad_id)
     if getattr(a, "attn_res", False):
@@ -1915,6 +1980,13 @@ def main(argv=None):
             _LC0 = rt.launch_stats()["n"] if os.environ.get("TG_LAUNCH_STATS") else 0
         except Exception:  # noqa: BLE001
             _LC0 = 0
+        _qk_tau = float(cfg.get("qk_clip_tau", 0.0) or 0.0)
+        _qk_alpha = float(cfg.get("qk_clip_alpha", 0.5))
+        _qk_every = int(cfg.get("qk_telemetry_every", 1) or 1)
+        _qk_max = None
+        _qk_entries = None
+        _qk_clip_stats = None
+        _qk_seen_max = 0.0
         for step in range(start_step, stop_step):
             lr = sched.step()
             t0 = _now()
@@ -1931,12 +2003,16 @@ def main(argv=None):
             _moe_state["scores"].clear()          # 只留本步的亲和度给 quantile bias 更新用
             _moe_state["usage"].clear()           # 只留本步使用率给 sign/aux-free bias 更新用
             _t_fwd = _now()
+            _qk_collect = bool(_qk_tau > 0 and (step % _qk_every == 0))
             loss, fmeta = forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
                                        top_k=int(a.top_k), shared=(not a.no_shared),
                                        use_seg=(not a.no_seg),
                                        ce_chunk=_ce_chunk_rows(
                                            getattr(a, "ce_chunk", 0)),
-                                       moe_state=_moe_state)
+                                       moe_state=_moe_state,
+                                       return_qk_max=_qk_collect)
+            if _qk_collect and "qk_max" in fmeta:
+                _qk_max = fmeta["qk_max"]
             _fwd_s = _now() - _t_fwd
             lv = _scalar(loss)
             if not _is_finite(lv):
@@ -2042,6 +2118,17 @@ def main(argv=None):
             # ★ 参考 Trainer.optim_step()：opt.step() 之后立刻 update_moe_bias()，
             #   新 b 从下一步生效（因果性）。quantile 与 sign/aux-free 都需要。
             CLI.update_moe_bias(P, cfg, _moe_state)
+            # ★ QK-Clip：在 opt.step() + MoE bias 更新之后，用本步 forward 的 QKmax 统计。
+            #   参考 Trainer.optim_step 顺序：unscale→clip→step→update_moe_bias→apply_qk_clip。
+            _qk_step_clip = 0
+            if _qk_tau > 0 and _qk_max is not None:
+                if _qk_entries is None:
+                    _qk_entries = _qk_clip_entries(P, cfg)
+                _qk_clip_stats = QKC.apply_qk_clip(
+                    _qk_entries, _qk_max, tau=_qk_tau, alpha=_qk_alpha)
+                _qk_step_clip = int(_qk_clip_stats.get("clipped_heads", 0))
+                _qk_seen_max = max(_qk_seen_max,
+                                   float(_qk_clip_stats.get("max_seen", 0.0)))
             # ★ 权重已更新 ⇒ 必须让 fp16 权重影子失效，否则下一步会用上一步的 fp16 权重。
             #   `cuda.py` 写明"缓存失效责任在调用方"；只 amp_on 不失效是静默错误。
             if _AMP["gemm"]:
@@ -2082,17 +2169,23 @@ def main(argv=None):
                    "consumed": int(corpus.consumed),
                    "peak_live": int(rt.pool_stats()["peak_live_bytes"]),
                    "n_valid": fmeta["n_valid"]}
+            if _qk_tau > 0 and _qk_max is not None:
+                rec["qk_max"] = float(np.max(_qk_max))
+                rec["qk_clipped"] = int(_qk_step_clip)
             if log_f is not None:
                 log_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 log_f.flush()
             if int(a.log_every) > 0 and ((step - start_step) % int(a.log_every) == 0
                                         or step == stop_step - 1):
                 ps = rt.pool_stats()
+                _qk_log = ((" qkmax=%.2f clip=%d" % (float(np.max(_qk_max)), _qk_step_clip))
+                           if (_qk_tau > 0 and _qk_max is not None) else "")
                 print("%sstep %6d/%d loss=%.6f lr=%.3e gnorm=%9.3f %.3fs tok/s=%8.1f "
-                      "peak_live=%.2fGiB consumed=%d%s"
+                      "peak_live=%.2fGiB consumed=%d%s%s"
                       % (_prefix, step, stop_step, lv, lr, gnorm, dt, rec["tok_s"],
                          _gib(ps["peak_live_bytes"]), corpus.consumed,
-                         "" if _comm_s is None else " comm=%.3fs" % _comm_s),
+                         "" if _comm_s is None else " comm=%.3fs" % _comm_s,
+                         _qk_log),
                       flush=True)
             # ---- 周期性存档（★ 只有 rank0 写盘）----
             if (a.out and _is_main and int(a.ckpt_every) > 0
@@ -2165,6 +2258,10 @@ def main(argv=None):
         "schema": SCHEMA,
         "seed": seed,
         "cfg": _jsonable(cfg),
+        "qk_clip": ({"tau": _qk_tau, "alpha": _qk_alpha,
+                     "telemetry_every": _qk_every, "max_seen": _qk_seen_max,
+                     "qk_max_last": (None if _qk_max is None else _qk_max.tolist())}
+                    if _qk_tau > 0 else None),
         "kinds": kinds,
         "step_range": [int(start_step), int(step) + 1],
         "losses": [round(x, 8) for x in losses],

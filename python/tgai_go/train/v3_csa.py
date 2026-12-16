@@ -908,7 +908,7 @@ def _attn(q, k, v, mask, row_mask, scale):
 # ═════════════════════════════════════════════════════════════════════════
 # 前向
 # ═════════════════════════════════════════════════════════════════════════
-def csa_forward(x, w, plan, cos, sin):
+def csa_forward(x, w, plan, cos, sin, return_attn_max=False):
     """CSA 前向。形状：`x` (B,T,d_model) → (B,T,d_model)。
 
     `w`：权重 dict（见 `init_weights` / `weights_from_torch_state_dict`）
@@ -969,6 +969,10 @@ def csa_forward(x, w, plan, cos, sin):
     # ★ 长序列的唯一二次项就在这里：Lq=T、Lk=Tc=T/c ⇒ (T, Tc) 的 scores。
     #   开关打开时走 `_attn_auto`（按 query 分块 + 反向重算），峰值 O(cq*Tc)。
     out_g = _attn_auto(q_g, k_g, v_g, t["mask_g"], t.get("row_g"), scale)
+    hm_g = None
+    if return_attn_max:
+        from tgai_go.train import v3_ops as _V
+        hm_g = _V.attention_head_max(q_g, k_g, t["mask_g"], causal=False)
 
     # ── 局部精确窗分支（key 是最后 lk 个 chunk，参考实现口径）──
     lk = plan.lk
@@ -981,12 +985,25 @@ def csa_forward(x, w, plan, cos, sin):
         k_l = k_l.repeat_interleave(rep, dim=1)
         v_l = v_l.repeat_interleave(rep, dim=1)
     out_l = _attn(q_l, k_l, v_l, t["mask_l"], t.get("row_l"), scale)
+    hm_l = None
+    if return_attn_max and int(lk) > 0:
+        from tgai_go.train import v3_ops as _V
+        hm_l = _V.attention_head_max(q_l, k_l, t["mask_l"], causal=False)
 
     # ── 合并 + 上投影 ──
     gate = nn_ops.sigmoid(w["gate"])                           # (1,)
     out = out_g + gate * out_l
     out = out.transpose(1, 2).reshape(B, Tlen, n_q * d_k)
-    return out @ w["wo"].transpose(0, 1)
+    out = out @ w["wo"].transpose(0, 1)
+    if return_attn_max:
+        if hm_g is not None and hm_l is not None:
+            head_max = np.maximum(hm_g, hm_l)
+        elif hm_g is not None:
+            head_max = hm_g
+        else:
+            head_max = hm_l
+        return out, head_max
+    return out
 
 
 # ═════════════════════════════════════════════════════════════════════════
