@@ -1,5 +1,15 @@
 # CSA 路径多步（真实 seg）ORV↔PyTorch 对拍：生产特性小模型 + 生产优化器/LR 语义
 
+> **Round 16 更新（2026-12-16）**：本文件是 Round 14 的结果；当时 fp16 NS/state
+> 多步漂移（loss 6.43e-5、gnorm 1.03e-2、参数 max_rel 2.33e-2）的根因已定位并
+> 修复（torch.norm 归约/half GEMM C=fp16/非连续转置布局/动量与更新 FMA）。
+> 最新 6 步结果：A fp16 step5 loss_rel **7.94e-6**、gnorm_rel **2.60e-3**、
+> weights max_rel **2.56e-2**；B fp32 step5 loss_rel **4.38e-8**、gnorm_rel
+> **2.02e-7**、weights max_rel **1.59e-5**、muon_state 1.32e-6。
+> 详见 `MUON_EXACT_20261216.md` 与 `parity_20261216/r16_csa_multistep_prod_parity_*`；
+> 同梯度下 Muon 优化器已逐位一致，A 的剩余漂移由前向/反向 1e-7 梯度差触发
+> fp16 边界翻转（0.51% 元素）解释。
+
 本文件是第 8 项「CSA 路径多步及 1.5B 生产配置 ORV↔PyTorch 数学对拍」的
 **小模型生产特性多步证据**；1.5B 生产配置多步对拍因 V100 主机 MCE 重启风险尚未进行
 （见 `BENCH_V3_1_5B_V100_20261216.md`）。
@@ -90,4 +100,3 @@
    ORV↔PyT 对拍，再做满配置多步。
 4. 本轮未新增 CPU 单测（复用 Round 13 的 `test_v3_lr_align.py` / `test_muon_fp16_semantics.py`）；
    选测 117 passed 保持通过。
-

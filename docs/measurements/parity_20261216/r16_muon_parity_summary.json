@@ -1,0 +1,265 @@
+{
+ "opt_parity": {
+  "routing": {
+   "orv": {
+    "muon_tensors": 29,
+    "muon_numel": 700928,
+    "adamw_tensors": 23,
+    "adamw_numel": 133249
+   },
+   "pyt": {
+    "muon_tensors": 29,
+    "muon_numel": 700928,
+    "adamw_tensors": 23,
+    "adamw_numel": 133249
+   },
+   "muon_shapes_equal": true,
+   "adamw_shapes_equal": false,
+   "tie_preserved": true
+  },
+  "steps": [
+   {
+    "step": 0,
+    "loss_orv": 6.952802658081055,
+    "loss_pyt": 6.952801684004953,
+    "loss_rel": 1.400983583060193e-07,
+    "gnorm_orv": 5.766677884364748,
+    "gnorm_pyt": 5.766677379608154,
+    "gnorm_rel": 8.752988256986602e-08
+   },
+   {
+    "step": 1,
+    "loss_orv": 6.963893890380859,
+    "loss_pyt": 6.9638935985276476,
+    "loss_rel": 4.190948751454662e-08,
+    "gnorm_orv": 5.235012641898761,
+    "gnorm_pyt": 5.23501443862915,
+    "gnorm_rel": 3.432140274724731e-07
+   }
+  ],
+  "weights": {
+   "n_compared": 52,
+   "max_abs_over_refmax": 9.222340304404497e-05,
+   "missing_mapping": [],
+   "selected": {
+    "layers.0.ffn.router.weight": {
+     "max_abs": 1.5855766832828522e-07,
+     "max_abs_over_refmax": 1.7635762787904241e-06
+    },
+    "layers.0.attn.q_proj.weight": {
+     "max_abs": 3.688037395477295e-07,
+     "max_abs_over_refmax": 3.904288405465195e-06
+    },
+    "layers.0.attn.kv_down.weight": {
+     "max_abs": 6.034970283508301e-07,
+     "max_abs_over_refmax": 7.613340130774304e-06
+    },
+    "layers.0.attn.k_down.weight": {
+     "max_abs": 5.736947059631348e-07,
+     "max_abs_over_refmax": 7.528324204031378e-06
+    },
+    "layers.0.attn.v_down.weight": {
+     "max_abs": 5.848705768585205e-07,
+     "max_abs_over_refmax": 5.722540208807914e-06
+    },
+    "layers.0.attn.o_proj.weight": {
+     "max_abs": 3.8929283618927e-07,
+     "max_abs_over_refmax": 4.6148816181812435e-06
+    },
+    "layers.0.ffn.experts.0.w1.weight": {
+     "max_abs": 3.46451997756958e-07,
+     "max_abs_over_refmax": 3.089043957515969e-06
+    },
+    "layers.0.ffn.experts.1.w1.weight": {
+     "max_abs": 3.2782554626464844e-07,
+     "max_abs_over_refmax": 3.3168928439408774e-06
+    }
+   },
+   "worst": [
+    {
+     "name": "embed.weight",
+     "max_abs": 8.638948202133179e-06,
+     "max_abs_over_refmax": 9.222340304404497e-05
+    },
+    {
+     "name": "layers.0.attn.kv_down.weight",
+     "max_abs": 6.034970283508301e-07,
+     "max_abs_over_refmax": 7.613340130774304e-06
+    },
+    {
+     "name": "layers.0.attn.k_down.weight",
+     "max_abs": 5.736947059631348e-07,
+     "max_abs_over_refmax": 7.528324204031378e-06
+    },
+    {
+     "name": "layers.1.attn.q_proj.weight",
+     "max_abs": 5.587935447692871e-07,
+     "max_abs_over_refmax": 6.109276910137851e-06
+    },
+    {
+     "name": "layers.0.attn.v_down.weight",
+     "max_abs": 5.848705768585205e-07,
+     "max_abs_over_refmax": 5.722540208807914e-06
+    },
+    {
+     "name": "layers.1.attn.k_proj.weight",
+     "max_abs": 4.55416738986969e-07,
+     "max_abs_over_refmax": 5.374196916818619e-06
+    },
+    {
+     "name": "layers.1.attn.o_proj.weight",
+     "max_abs": 4.945322871208191e-07,
+     "max_abs_over_refmax": 5.10116387886228e-06
+    },
+    {
+     "name": "layers.0.attn.o_proj.weight",
+     "max_abs": 3.8929283618927e-07,
+     "max_abs_over_refmax": 4.6148816181812435e-06
+    },
+    {
+     "name": "layers.1.ffn.router.weight",
+     "max_abs": 2.905726432800293e-07,
+     "max_abs_over_refmax": 4.552133304969175e-06
+    },
+    {
+     "name": "layers.1.attn.v_proj.weight",
+     "max_abs": 4.246830940246582e-07,
+     "max_abs_over_refmax": 4.540504505712306e-06
+    }
+   ]
+  },
+  "muon_state": {
+   "n": 29,
+   "max_abs": 2.868473529815674e-07,
+   "max_ref": 0.04101356491446495,
+   "max_abs_over_maxref": 6.993962938354575e-06,
+   "worst": {
+    "name": "layers.0.attn.kv_down.weight",
+    "max_abs": 2.868473529815674e-07,
+    "ref_max": 0.04101356491446495
+   }
+  },
+  "adamw_state": {
+   "n": 34,
+   "max_abs": 3.463355824351311e-08,
+   "max_ref": 0.003969041630625725,
+   "max_abs_over_maxref": 8.725924660571796e-06,
+   "worst": {
+    "name": "embed.weight.m",
+    "max_abs": 3.463355824351311e-08,
+    "ref_max": 0.003969041630625725
+   }
+  },
+  "embed_state": {
+   "m": {
+    "max_abs": 3.463355824351311e-08,
+    "ref_max": 0.003969041630625725
+   },
+   "v": {
+    "max_abs": 8.149072527885437e-10,
+    "ref_max": 7.8561257396359e-05
+   }
+  }
+ },
+ "resume": {
+  "muon_fp16": {
+   "loss_full": [
+    6.25447655,
+    6.24304152,
+    6.23206711,
+    6.25192451
+   ],
+   "loss_resumed": [
+    6.25447655,
+    6.24304152,
+    6.23206711,
+    6.25192451
+   ],
+   "loss_abs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "param_max_abs": 0.0,
+   "n_param_files": 45,
+   "baseline_param_max_abs": 0.0,
+   "baseline_loss_abs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "worst_param": "000000_emb.npy",
+   "worst_abs": 0.0,
+   "opt": "muon",
+   "accum": 1
+  },
+  "muon_fp32": {
+   "loss_full": [
+    6.25447655,
+    6.24313641,
+    6.23207378,
+    6.25183153
+   ],
+   "loss_resumed": [
+    6.25447655,
+    6.24313641,
+    6.23207378,
+    6.25183105
+   ],
+   "loss_abs": [
+    0.0,
+    0.0,
+    0.0,
+    4.799999997473492e-07
+   ],
+   "param_max_abs": 4.7497451305389404e-08,
+   "n_param_files": 45,
+   "baseline_param_max_abs": 4.7497451305389404e-08,
+   "baseline_loss_abs": [
+    0.0,
+    0.0,
+    0.0,
+    4.799999997473492e-07
+   ],
+   "worst_param": "000008_layers.0.csa.wk.npy",
+   "worst_abs": 4.7497451305389404e-08,
+   "opt": "muon",
+   "accum": 1
+  },
+  "adafactor": {
+   "loss_full": [
+    6.25447655,
+    6.2554884,
+    6.20992184,
+    6.22811651
+   ],
+   "loss_resumed": [
+    6.25447655,
+    6.2554884,
+    6.20992184,
+    6.22811651
+   ],
+   "loss_abs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "param_max_abs": 0.0,
+   "n_param_files": 45,
+   "baseline_param_max_abs": 0.0,
+   "baseline_loss_abs": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "worst_param": "000000_emb.npy",
+   "worst_abs": 0.0,
+   "opt": "adafactor",
+   "accum": 1
+  }
+ }
+}

@@ -130,6 +130,36 @@ CUBLAS_COMPUTE_32F = 68
 # algo=-1 在所有形状上都不慢于 99(DEFAULT_TENSOR_OP)，且不用碰已废弃枚举。
 CUBLAS_GEMM_DEFAULT = -1
 
+
+def _torch_norm_plan(n, num_mp, max_thr):
+    """PyTorch 2.6 CUDA `linalg_vector_norm(p=2)`（fp32 连续）的归约计划。
+
+    返回 `(block_width, ctas_per_output)`；`n < 128` 时 PyTorch 走非向量化分支，
+    返回 `(0, 0)` 表示由调用方走回退路径。规则来自 `Reduce.cuh::setReduceConfig`：
+      * vectorize：`dim0 = n // 4`，`bw = last_pow2(min(dim0, 512))`
+      * `split_across_warps = values_per_thread() >= 16`
+      * 只有 `vpt >= 256` 且 grid<=target 才按块切分；`ctas = clamp(target, c3, c2)`，
+        其中 `target = num_mp * (max_thr // bw)`，`c2 = ceil(vpt/16)`，
+        `c3 = ceil(vpt/256)`。
+    V100 实测（`ReduceNormKernel` 逐位对齐；见 docs/measurements/MUON_EXACT_20261216.md）。
+    """
+    n = int(n)
+    if n < 128:
+        return 0, 0
+    dim0 = n // 4
+    bw = 1 << (int(dim0).bit_length() - 1)
+    if dim0 >= 512:
+        bw = 512
+    vpt = (n + bw - 1) // bw
+    ctas = 1
+    if vpt >= 16:
+        target = int(num_mp) * (int(max_thr) // bw)
+        if vpt >= 256 and target >= 1:
+            c2 = (vpt + 15) // 16
+            c3 = (vpt + 255) // 256
+            ctas = min(max(target, c3), c2)
+    return int(bw), int(ctas)
+
 # 环境变量开关。只认 "1"/"true"/"yes"/"on"（大小写不敏感）。
 _FP16_ENV = "TG_FP16"
 # 输出元素数小于这个数就别转 fp16 了（cast 比省下的 GEMM 时间还贵）。
@@ -182,6 +212,8 @@ def fp16_split_env_requested():
 # cuda.h
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
+CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
+CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR = 39
 
 HINT_MATMUL = "（怎么办：矩阵乘要求 A.shape[-1] == B.shape[0]；若在算 attention 的 q@k^T，用 bmm_nt 而不是先转置）"
 HINT_BCAST = "（怎么办：用 .reshape 显式对齐维度，或检查是不是漏了 keepdim=True / 多套了一层 batch 维）"
@@ -1450,6 +1482,13 @@ extern "C" __global__ void ewise_sub_scale(float* p, const float* o, float scale
     if (i < n) p[i] = __fsub_rn(p[i], __fmul_rn(scale, o[i]));
 }
 
+/* p = fma(scale, o, p)：PyTorch `p.add_(o, alpha=-lr*scale)` 的 CUDA add 内核
+   把 alpha*o + p 缩成 FMA；分开 mul+sub 会多一次舍入（差 1 fp32 ulp）。 */
+extern "C" __global__ void ewise_add_scale(float* p, const float* o, float scale, int n) {
+    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i < n) p[i] = __fmaf_rn(scale, o[i], p[i]);
+}
+
 /* 行优先 C = A@B，多种 K 维累加顺序。用来对齐 numpy 的 matmul，mode 选定后训练走那一种。 */
 extern "C" __global__ void sgemm_mode(
     const float* A, const float* B, float* C,
@@ -1698,6 +1737,90 @@ extern "C" __global__ void sumsq_final(const float* part, float* out, int nb) {
         __syncthreads();
     }
     if (threadIdx.x == 0) out[0] = sm[0];
+}
+
+/* PyTorch 2.6 CUDA `linalg_vector_norm(p=2)`（ReduceNormKernel/NormTwoOps）连续 fp32
+   归约顺序的精确复刻。2026-12-16 V100 实测：PyTorch wheel（2.6.0+cu124）的
+   block_x_reduce 先 shared 降序、再 warp **升序**（1,2,4,8,16）；thread_reduce 用
+   float4 向量化加载 + 每线程 4 个 FMA 累加器；全局归约按 lane 步进求和后同序块归约。
+   与 torch.norm 逐位一致（19 形状 × 4 seeds = 76/76，含 1024×1024/1664×1024
+   的 ctas 全局归约与 n%4 != 0 的尾部路径；见 r16_torch_norm_parity）。
+
+   Kernel A：grid=(1,ctas,1), block=(bw,1,1)。bw/ctas 由 host 按 PyTorch
+   setReduceConfig 公式计算（bw=last_pow2(min(n/4,512))，ctas 同 clamp 规则）。
+   ctas==1 时直接写 sqrt 到 out[0]；否则写 partial[cta]。 */
+extern "C" __global__ void sumsq_torch_partial(const float* x, float* part,
+                                               float* out, int n, int bw,
+                                               int ctas) {
+    int tid = threadIdx.x;
+    int cta = blockIdx.y;
+    int stride = bw * ctas;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    int v = tid + cta * bw;
+    for (; v * 4 + 3 < n; v += stride) {
+        const float* p = x + 4 * v;
+        a0 = __fmaf_rn(p[0], p[0], a0);
+        a1 = __fmaf_rn(p[1], p[1], a1);
+        a2 = __fmaf_rn(p[2], p[2], a2);
+        a3 = __fmaf_rn(p[3], p[3], a3);
+    }
+    int rem = n & 3;
+    if (cta == 0 && tid < rem) {
+        int idx = n - rem + tid;
+        a0 = __fmaf_rn(x[idx], x[idx], a0);
+    }
+    float val = __fadd_rn(a0, a1);
+    val = __fadd_rn(val, a2);
+    val = __fadd_rn(val, a3);
+    __shared__ float sm[512];
+    if (bw > 32) {
+        sm[tid] = val;
+        for (int off = bw >> 1; off >= 32; off >>= 1) {
+            __syncthreads();
+            if (tid < off && tid + off < bw)
+                sm[tid] = __fadd_rn(sm[tid], sm[tid + off]);
+        }
+        __syncthreads();
+        val = sm[tid];
+    }
+    if (tid < 32) {
+        for (int off = 1; off < 32; off <<= 1) {
+            float other = __shfl_down_sync(0xffffffffu, val, off);
+            val = __fadd_rn(val, other);
+        }
+        if (tid == 0) {
+            if (ctas == 1) out[0] = __fsqrt_rn(val);
+            else part[cta] = val;
+        }
+    }
+}
+
+/* Kernel B：ctas>1 的全局归约（同 PyTorch 最后完成 block 的顺序）：
+   每个 lane 对 partial[lane], partial[lane+bw], ... 顺序求和，再做同一套
+   shared(降序) + warp(升序) 块归约，最后 sqrt。 */
+extern "C" __global__ void sumsq_torch_final(const float* part, float* out,
+                                             int ctas, int bw) {
+    int tid = threadIdx.x;
+    float val = 0.f;
+    for (int c = tid; c < ctas; c += bw) val = __fadd_rn(val, part[c]);
+    __shared__ float sm[512];
+    if (bw > 32) {
+        sm[tid] = val;
+        for (int off = bw >> 1; off >= 32; off >>= 1) {
+            __syncthreads();
+            if (tid < off && tid + off < bw)
+                sm[tid] = __fadd_rn(sm[tid], sm[tid + off]);
+        }
+        __syncthreads();
+        val = sm[tid];
+    }
+    if (tid < 32) {
+        for (int off = 1; off < 32; off <<= 1) {
+            float other = __shfl_down_sync(0xffffffffu, val, off);
+            val = __fadd_rn(val, other);
+        }
+        if (tid == 0) out[0] = __fsqrt_rn(val);
+    }
 }
 
 /* 多张量平方和（**确定性**）：一个 block 处理一个张量，结果写进自己的槽位 slots[t]。
@@ -3231,7 +3354,8 @@ extern "C" __global__ void muon_momentum_pyt(
     if (do_wd) p[i] = __fmul_rn(p[i], wd_factor);
     float b = __fadd_rn(__fmul_rn(mom, buf[i]), g[i]);
     buf[i] = b;
-    if (nesterov) u[i] = __fadd_rn(g[i], __fmul_rn(mom, b));
+    /* PyTorch `g.add(buf, alpha=mom)` 在 CUDA 上为 FMA（a + alpha*b），与 half 路径同。 */
+    if (nesterov) u[i] = __fmaf_rn(mom, b, g[i]);
     else u[i] = b;
 }
 
@@ -3249,7 +3373,8 @@ extern "C" __global__ void muon_momentum_f16(
     unsigned int b_bits = tg_f32_to_f16_bits(__fadd_rn(t, g16));
     buf[i] = (unsigned short)b_bits;
     float bf = tg_f16_bits_to_f32(b_bits);
-    if (nesterov) u[i] = __fadd_rn(g[i], __fmul_rn(mom, bf));
+    /* 同上：PyTorch `g.add(buf.to(fp32), alpha=mom)` 为 FMA。 */
+    if (nesterov) u[i] = __fmaf_rn(mom, bf, g[i]);
     else u[i] = bf;
 }
 """
@@ -4831,6 +4956,27 @@ class CudaRuntime:
             ctypes.byref(minor), CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, self.dev),
             "compute capability minor")
         return "compute_%d%d" % (int(major.value), int(minor.value))
+
+    def device_props(self):
+        """(multiProcessorCount, maxThreadsPerMultiProcessor)，缓存。
+
+        供 `norm_l2_torch_host` 复刻 PyTorch `setReduceConfig` 的 ctas 公式。
+        """
+        v = getattr(self, "_device_props_cache", None)
+        if v is not None:
+            return v
+        num_mp = ctypes.c_int()
+        max_thr = ctypes.c_int()
+        self._chk(self.cu.cuDeviceGetAttribute(
+            ctypes.byref(num_mp), CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+            self.dev), "multiProcessorCount")
+        self._chk(self.cu.cuDeviceGetAttribute(
+            ctypes.byref(max_thr),
+            CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+            self.dev), "maxThreadsPerMultiProcessor")
+        v = (int(num_mp.value), int(max_thr.value))
+        self._device_props_cache = v
+        return v
 
     def _device_smem_limit(self):
         """单 block 动态共享内存上限（字节）。优先 opt-in 上限，取不到退回普通上限。
@@ -8372,6 +8518,57 @@ class CudaRuntime:
                                B16, int(K), A16, int(N), C, int(K))
         return C
 
+    def _gemm_f16_f16_raw(self, opA, opB, m, n, k, A16, lda, B16, ldb,
+                          C16, ldc):
+        """fp16 输入 + **fp16 输出** 的 cuBLAS GEMM（fp32 累加）。
+
+        PyTorch half matmul 的 `cublasGemmEx` 直接把 C 写成 CUDA_R_16F（见
+        `CUDABlas.cpp:gemm_internal_cublas_half_helper`）；旧 `gemm_f16_*_raw`
+        写 fp32 再 cast，在非连续/转置布局下 cuBLAS epilogue 选核不同、结果差 1 ulp。
+        V100 实测：C=FA16 时与 PyTorch half matmul 逐位一致（含转置/非连续布局）。
+        """
+        self._bind_gemm_ex()
+        alpha = ctypes.c_float(1.0)
+        beta = ctypes.c_float(0.0)
+        self._activate()
+        self._chk_blas(self.cublas.cublasGemmEx(
+            self.handle, opA, opB, int(m), int(n), int(k),
+            ctypes.byref(alpha),
+            ctypes.c_uint64(int(A16.ptr)), CUDA_R_16F, int(lda),
+            ctypes.c_uint64(int(B16.ptr)), CUDA_R_16F, int(ldb),
+            ctypes.byref(beta),
+            ctypes.c_uint64(int(C16.ptr)), CUDA_R_16F, int(ldc),
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT,
+        ), "cublasGemmEx(fp16->fp16)")
+
+    def gemm_f16_nt_f16_raw(self, A16, B16, M, N, K):
+        """C16[M,N] (fp16) = A16[M,K] @ B16[N,K]^T（fp32 累加、fp16 输出）。"""
+        M, N, K = int(M), int(N), int(K)
+        C = self.empty((M, N), dtype=np.float16)
+        if M and N and K:
+            self._gemm_f16_f16_raw(CUDA_OP_T, CUDA_OP_N, N, M, K,
+                                   B16, K, A16, K, C, N)
+        return C
+
+    def gemm_f16_nn_f16_raw(self, A16, B16, M, N, K):
+        """C16[M,K] (fp16) = A16[M,N] @ B16[N,K]。"""
+        M, N, K = int(M), int(N), int(K)
+        C = self.empty((M, K), dtype=np.float16)
+        if M and K and N:
+            self._gemm_f16_f16_raw(CUDA_OP_N, CUDA_OP_N, K, M, N,
+                                   B16, K, A16, N, C, K)
+        return C
+
+    def gemm_f16_tn_f16_raw(self, A16, B16, M, N, K):
+        """C16[N,K] (fp16) = A16[M,N]^T @ B16[M,K]。"""
+        M, N, K = int(M), int(N), int(K)
+        C = self.empty((N, K), dtype=np.float16)
+        if N and K and M:
+            self._gemm_f16_f16_raw(CUDA_OP_N, CUDA_OP_T, K, N, M,
+                                   B16, K, A16, N, C, K)
+        return C
+
     def _bind_gemm_ex(self):
         st = self._fp16_state()
         if st["inited"]:
@@ -10719,6 +10916,23 @@ class CudaRuntime:
         ])
         return p
 
+    def add_scale_(self, p, o, scale):
+        """原地 p = fma(scale, o, p)（PyTorch `p.add_(o, alpha=scale)` 语义）。"""
+        self._split_forget_ptr(p)
+        n = int(p.n)
+        if int(o.n) != n:
+            raise CudaError("add_scale 长度不一致: p=%d o=%d" % (n, o.n) + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+        if n <= 0:
+            return p
+        if n > 2147483647:
+            raise CudaError("add_scale 元素个数超过 int32" + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+        grid, block = self._ewise_grid(n)
+        self.launch("ewise_add_scale", grid, block, [
+            self._ptr(p), self._ptr(o), (float(scale), ctypes.c_float),
+            (n, ctypes.c_int),
+        ])
+        return p
+
     def muon_momentum(self, p, g, buf, u, mom, wd_lr, do_wd, nesterov):
         """原地写 p（weight decay）和 buf，u 是正交化的输入。"""
         self._split_forget_ptr(p)
@@ -10806,6 +11020,43 @@ class CudaRuntime:
         ])
         out.keepalive = part
         return out
+
+    def norm_l2_torch_host(self, buf):
+        """与 PyTorch 2.6 CUDA `buf.norm()`（连续 fp32，归约全部元素）逐位一致的
+        L2 范数，返回 Python float（fp32 级）。
+
+        背景（2026-12-16）：Muon fp16 Newton-Schulz 的归一化 `G / (G.norm()+eps)`
+        对归一化值的 fp16 舍入边界极敏感；旧 `sumsq_parallel` 与 `torch.norm`
+        归约顺序差 1 ulp 就会翻转少量 fp16 元素。这里按 `Reduce.cuh` 实测语义
+        复刻：vectorized float4 + 4 个 FMA 累加器、shared 降序、warp **升序**、
+        ctas 全局归约；V100 40/40 随机矩阵与 `torch.norm` 逐位相同。
+
+        n < 128 走旧 `sumsq_parallel` 回退（PyTorch 非向量化分支；Muon 矩阵均远大于
+        该阈值，生产路径不受影响）。
+        """
+        n = int(buf.n)
+        if n <= 0:
+            return 0.0
+        num_mp, max_thr = self.device_props()
+        bw, ctas = _torch_norm_plan(n, num_mp, max_thr)
+        if bw == 0:
+            # 非向量化分支（PyTorch 在 n<128 时走 thread_reduce_impl）未逐位复刻；
+            # 保留旧归约作为回退，避免影响极小张量/旧测试。
+            sumsq = self.read_scalar(self.sumsq_parallel(buf))
+            return float(np.sqrt(np.float32(sumsq)))
+        part = self.empty((ctas,), dtype=np.float32)
+        out = self.empty((), dtype=np.float32)
+        self.launch("sumsq_torch_partial", (1, ctas, 1), (bw, 1, 1), [
+            self._ptr(buf), self._ptr(part), self._ptr(out),
+            (n, ctypes.c_int), (bw, ctypes.c_int), (ctas, ctypes.c_int),
+        ])
+        if ctas > 1:
+            self.launch("sumsq_torch_final", (1, 1, 1), (bw, 1, 1), [
+                self._ptr(part), self._ptr(out),
+                (ctas, ctypes.c_int), (bw, ctypes.c_int),
+            ])
+            out.keepalive = part
+        return float(self.read_scalar(out))
 
     def _ptrs_and_sizes(self, bufs):
         """把一组张量打包成设备侧的（指针数组, 长度数组），供多张量 kernel 使用。

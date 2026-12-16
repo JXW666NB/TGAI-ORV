@@ -5553,12 +5553,17 @@ def _newton_schulz5_gpu(rt, x, steps=5, eps=1e-7, fast=False):
     #   `sumsq_sequential` 是**单线程顺序归约**（当年为了与 OpenBLAS 逐位一致），
     #   实测单个 [1024,4096] 矩阵就要 **101 ms**（含 read_scalar 同步），
     #   而 5 步 NS 的纯 GEMM 只要 9.3 ms —— 91% 的时间花在这里，不是算力问题。
-    #   `fast=True` 本来就已放弃逐位一致（cuBLAS 单次 ~3e-8），
-    #   所以这里同步改用两趟**并行**归约 `sumsq_parallel`。
-    #   顺序版保留给 `fast=False`（需要与 numpy 逐位对齐的场合）。
-    sumsq = rt.read_scalar(
-        rt.sumsq_parallel(x) if fast else rt.sumsq_sequential(x))
-    nrm = np.sqrt(np.float32(sumsq))
+    #   `fast=True` 路径此后改走并行归约；2026-12-16 Round 16 又换成
+    #   `norm_l2_torch_host`（复刻 PyTorch ReduceNormKernel，既并行又与
+    #   torch.norm 逐位一致；旧 `sumsq_parallel` 会差 1 ulp）。
+    #   顺序版保留给 `fast=False`（需要与 numpy/OpenBLAS 逐位对齐的场合）。
+    if fast:
+        # ★ 2026-12-16：与 PyTorch `torch.norm`（ReduceNormKernel）逐位一致的归约。
+        #   旧 sumsq_parallel 与 torch.norm 差 1 ulp，会让 fp16 NS 归一化边界翻转。
+        nrm = np.float32(rt.norm_l2_torch_host(x))
+    else:
+        sumsq = rt.read_scalar(rt.sumsq_sequential(x))
+        nrm = np.sqrt(np.float32(sumsq))
     denom = np.float32(nrm + np.float32(eps))
     x = rt.div_scalar(x, float(denom))
     a = _f32(3.4445)
@@ -5618,36 +5623,57 @@ def _newton_schulz5_gpu_fp16(rt, x, steps=5, eps=1e-7):
          标量乘/加按 half 逐次舍入）；
       ③ 迭代结束转回 fp32 再转置回原形状。
 
-    已实测（V100，2026-12-16）：对 (64,128)/(128,64)/(32,32)/(16,31)/(64,64)
-    与 PyTorch fp16 NS **逐位相同**；大形状（如 256×128）残留 ~5/32768 个归一化
-    元素在 fp16 舍入边界翻转，来源是 ORV `sumsq_parallel` 与 `torch.norm` 的
-    fp32 归约顺序差（~3e-8–8e-8 相对）→ NS 后最多 2 个 fp16 ulp（见 docs）。
+    ★ 2026-12-16 精确对齐（V100 实测全部形状逐位相同）：
+      1) 归一化用 `norm_l2_torch_host`（复刻 PyTorch ReduceNormKernel：float4 +
+         FMA + shared 降序 + warp 升序 + ctas 全局归约；与 torch.norm 逐位一致）；
+      2) GEMM 用 C=fp16 直出的 `gemm_f16_*_f16_raw`（PyTorch half matmul 直接写
+         CUDA_R_16F；旧 fp32 输出再 cast 在大形状/非连续布局下 epilogue 不同）；
+      3) rows>cols 时**不物化转置**，按 PyTorch 非连续视图（logical X = S^T，
+         S 即原 G 的 row-major 存储）在存储布局 S 上迭代：
+           A  = S^T S          -> gemm_f16_tn_f16_raw(S,S,R,C,C)
+           AA = A A            -> gemm_f16_nn_f16_raw(A,A,C,C,C)
+           BX 存储             -> B @ X = (B @ S^T) -> gemm_f16_nt_f16_raw(B,S,C,R,C)
+           S' = a*S + (BX)^T   -> transpose 后 _f16_add
+        （PyTorch `X=a*X+B@X` 保留非连续 strides [1,C]，故 X 始终按 S^T 布局）。
+        rows<=cols（X 连续 row-major）路径用 nt/nn C-fp16 GEMM 同样逐位对齐。
     """
-    transposed = False
-    if int(x.shape[0]) > int(x.shape[1]):
-        x = rt.transpose2d(x)
-        transposed = True
     rows, cols = int(x.shape[0]), int(x.shape[1])
-    # ① 归一化在 fp32（与 fp32 NS 同一条 sumsq_parallel + 显式 f32 运算）
-    sumsq = rt.read_scalar(rt.sumsq_parallel(x))
-    nrm = np.sqrt(np.float32(sumsq))
+    transposed = rows > cols
+    # ① 归一化在 fp32：用与 PyTorch `torch.norm` 逐位一致的归约
+    #    （非连续转置视图的 norm 与连续 G 的 norm 实测 120/120 逐位相同）
+    nrm = np.float32(rt.norm_l2_torch_host(x))
     denom = np.float32(nrm + np.float32(eps))
     xn = rt.div_scalar(x, float(denom))
-    X = rt.cast_f32_to_f16(xn)                      # ② fp16 迭代起点
     a = _f32(3.4445)
     b = _f32(-4.7750)
     c = _f32(2.0315)
+    if not transposed:
+        # X 连续 row-major (rows,cols)：与 PyTorch 同布局，C=fp16 直出 GEMM
+        X = rt.cast_f32_to_f16(xn)
+        for _ in range(int(steps)):
+            A = rt.gemm_f16_nt_f16_raw(X, X, rows, rows, cols)
+            AA = rt.gemm_f16_nn_f16_raw(A, A, rows, rows, rows)
+            B = _f16_add(rt, _f16_mul_scalar(rt, A, b),
+                         _f16_mul_scalar(rt, AA, c))
+            BX = rt.gemm_f16_nn_f16_raw(B, X, rows, rows, cols)
+            X = _f16_add(rt, _f16_mul_scalar(rt, X, a), BX)
+        return rt.cast_f16_to_f32(X)
+    # rows > cols：PyTorch 的 X 是 G.T 的非连续视图（logical X = S^T，S 即原 G
+    # 的 row-major (rows,cols) 存储），且每轮 `a*X + B@X` 仍保留 strides [1,C]。
+    # 因此直接在存储布局 S 上迭代，不做转置拷贝：
+    S = rt.cast_f32_to_f16(xn)                     # (R,C) storage of X=S^T
     for _ in range(int(steps)):
-        A = rt.cast_f32_to_f16(rt.gemm_f16_nt_raw(X, X, rows, rows, cols))
-        AA = rt.cast_f32_to_f16(rt.gemm_f16_nt_raw(A, A, rows, rows, rows))
+        A = rt.gemm_f16_tn_f16_raw(S, S, rows, cols, cols)     # S^T S  (C,C)
+        AA = rt.gemm_f16_nn_f16_raw(A, A, cols, cols, cols)    # A A    (C,C)
         B = _f16_add(rt, _f16_mul_scalar(rt, A, b),
                      _f16_mul_scalar(rt, AA, c))
-        BX = rt.cast_f32_to_f16(rt.gemm_f16_nn_raw(B, X, rows, rows, cols))
-        X = _f16_add(rt, _f16_mul_scalar(rt, X, a), BX)
-    out = rt.cast_f16_to_f32(X)                     # ③ 回 fp32
-    if transposed:
-        out = rt.transpose2d(out)
-    return out
+        BX = rt.gemm_f16_nt_f16_raw(B, S, cols, rows, cols)    # B S^T (C,R)
+        # B@X 在行主序逻辑布局 (C,R)，X_new 存回 S 布局需转置（fp16→fp32→转置→fp16
+        # 逐位无损），再与 a*S 做 half 加。
+        BXT = rt.cast_f32_to_f16(
+            rt.transpose2d(rt.cast_f16_to_f32(BX)))             # (R,C)
+        S = _f16_add(rt, _f16_mul_scalar(rt, S, a), BXT)
+    return rt.cast_f16_to_f32(S)
 
 
 def _muon_default_ns_fast():
@@ -5951,7 +5977,9 @@ class Muon(_Optim):
         else:
             o = _newton_schulz5_gpu(rt, u, steps=self.ns_steps, fast=self.ns_fast)
         scale = _muon_scale(rows, cols, self.adjust_mode)
-        rt.sub_scale_(p._gpu, o, _f32(self.lr * scale))
+        # PyTorch `p.add_(o, alpha=-lr*scale)`：CUDA add 内核为 FMA（p + alpha*o），
+        # 分开 mul+sub 会差 1 fp32 ulp；用 FMA 版本做到逐位一致。
+        rt.add_scale_(p._gpu, o, _f32(-float(self.lr) * float(scale)))
 
     @_invalidate_fp16_after_step
     def step(self):
