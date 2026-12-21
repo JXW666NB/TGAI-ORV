@@ -142,12 +142,32 @@
   "fastce loss rel 1.31e-6, gnorm identical, 1.53x faster",
   "ns_fp32 identical and slower",
   "old R17 speed gap unresolved",
-  "aux-off flags invalid due preset precedence"
+  "aux-off flags invalid due preset precedence",
+  "old R17 vs current B4 accum1 gnorm rel 9.1e-5 => old R17 full gnorm 0.8199 vs current 1.019 not a current-code regression (likely old full batch/order/accum recording); old full not rerun",
+  "speed regression mostly exact CE: old 9.30s cell vs current exact 17.60s(ns32) / 15.47s(fp16); fast 10.12s ~ old 1.09x; old code pre-R24 CUDA CE; copy current fast restores speed"
  ],
  "open": [
-  "old R17 commit/profile for speed & gnorm",
-  "same-seed PyT full step0",
+  "old R17 full 0.8199 gnorm / 241.75s cause would need old full step or same-seed PyT full step0 (not rerun; hardware reboot risk)",
   "full-config multi-step hardware reboot",
   "AMP policy"
- ]
+ ],
+ "old_r17_commit_control": {
+  "commit": "c3ce7ae",
+  "ns": "fp32",
+  "loss": 11.690688133239746,
+  "gnorm": 4.678739983570609,
+  "ce": 11.66364911198616,
+  "qkmax": 42.106754302978516,
+  "sec": 9.298758799999973,
+  "tok_s": 440.48889621698885,
+  "pool_live_gib": 22.284,
+  "nvidia_peak_mib": 32167,
+  "current_ns32": {
+   "loss": 11.690665245056152,
+   "gnorm": 4.679166583329854,
+   "sec": 17.595443199999977,
+   "nvidia_peak_mib": 29971
+  },
+  "current_fast_fp16_sec": 10.117891900000018
+ }
 }

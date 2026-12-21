@@ -133,3 +133,5 @@
   详见 `ROUND46_FINAL_TESTS_AND_AUTOSTART_20261221.md`。
 
 - **Round48 控制变量消融**（B4 accum1 真实数据，6+1 次）：base 两次逐位一致（确定性）；RMSNorm vecnorm on/off loss/gnorm 相同 ⇒ 旧 R17 gnorm 0.8199→1.019 非 RMSNorm 造成；fast CE loss rel 1.31e-6、gnorm 逐位不变、15.465→10.118s；NS fp32 数值同但更慢 ⇒ fp16 NS 非速度回退源；旧 R17 241.75s 速度差仍未定位。详见 `CONTROLLED_ABLATION_ROUND48_20261221.md`。
+
+  - 追加旧 R17 `c3ce7ae` 对照（同一 B4 accum1 命令/数据/seed）：旧 gnorm 4.67874 vs 当前 4.67917（rel 9.1e-5，基本一致）⇒ 当前代码没有把 gnorm 变大，R17 满配置 0.8199 vs 当前 1.019 非当前代码回退；速度回退主要定位到 exact CE：旧 9.30s vs 当前 exact 17.60s(ns32)/15.47s(fp16)，当前 fast 10.12s≈旧 1.09×（旧代码用 pre-R24 CUDA CE；当前 fast 可恢复）。详见 §4。
