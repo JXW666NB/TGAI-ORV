@@ -131,3 +131,5 @@
 - **Round46**：V100 重启后 `ka_loop` 于 22:26:04 自动拉起推理（再次占用 21.75GiB）；已按用户要求再次停止，GPU 10MiB free。
   zero-row 修复后 V100 回归：9 文件 43 passed；13 文件 77 passed/1 known unrelated failed。
   详见 `ROUND46_FINAL_TESTS_AND_AUTOSTART_20261221.md`。
+
+- **Round48 控制变量消融**（B4 accum1 真实数据，6+1 次）：base 两次逐位一致（确定性）；RMSNorm vecnorm on/off loss/gnorm 相同 ⇒ 旧 R17 gnorm 0.8199→1.019 非 RMSNorm 造成；fast CE loss rel 1.31e-6、gnorm 逐位不变、15.465→10.118s；NS fp32 数值同但更慢 ⇒ fp16 NS 非速度回退源；旧 R17 241.75s 速度差仍未定位。详见 `CONTROLLED_ABLATION_ROUND48_20261221.md`。
