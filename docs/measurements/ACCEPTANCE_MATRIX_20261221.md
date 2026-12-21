@@ -91,4 +91,6 @@
   5 个核心源码 `py_compile` 通过；`git status` clean；CPU 回归
   `test_adamw_parity.py + test_optimizer_parity.py + test_chunked_ce.py`: **8 passed, 1 skipped**。
   审计记录：`parity_20261221/r39_audit_raw.txt`、`r39_summary.json`。
-
+- **Round40 CPU 回归**：新增 `tests/test_ce_reduction_cpu.py`（CPU `cross_entropy` 的
+  `reduction='mean'|'sum'` × ignore × 3 shape：**13 passed**），覆盖 R36 新增的 PyTorch 风格
+  reduction API 的 CPU 路径；V100 仍被推理 11450/11451 占用（只读确认，未动）。

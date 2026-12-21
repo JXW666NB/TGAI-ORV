@@ -1,0 +1,7 @@
+{
+ "round": 40,
+ "date": "2026-12-21",
+ "summary": "Added tests/test_ce_reduction_cpu.py (CPU cross_entropy reduction mean/sum x ignore x 3 shapes, 13 passed). V100 still occupied by inference services 11450/11451 (21.75GiB used); no GPU work. Goal remains active: open items are AMP fp16 autocast equivalence and full-config/fast 1.5B end-to-end validation pending user window.",
+ "cpu_tests": "13 passed",
+ "v100": "occupied by inference services 11450/11451, 21.75GiB used / 10.9GiB free"
+}
