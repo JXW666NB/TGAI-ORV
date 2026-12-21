@@ -4032,49 +4032,71 @@ _RMSNORM_VECNORM_KERNELS = r'''
    (numpy prototype, Round 25). Requires d%4==0 (caller falls back otherwise). */
 extern "C" __global__ void rmsnorm_vecnorm_fwd(float* out, const float* x, const float* w,
                                                int seq, int d, float eps) {
+    /* Round 28b: generalized block=(bw,bh) from PyTorch set_block_dimension:
+       bw=min(last_pow2(dim0),32); bh=min(last_pow2(dim1),512/bw); bw=min(dim0_pow2,512/bh).
+       For rows<16 bw can be 64/128/256/512 -> cross-warp block_x_reduce. */
+    __shared__ float sm[512];
+    __shared__ float sm_rms[16];
+    const int bw = (int)blockDim.x;
     const int lane = (int)threadIdx.x;
     const int row = (int)(blockIdx.x * blockDim.y + threadIdx.y);
-    if (row >= seq) return;             // all lanes of a warp share row -> safe before shfl
-    const float* r = x + (long long)row * d;
-    float* o = out + (long long)row * d;
+    const bool active = row < seq;
+    const float* r = active ? x + (long long)row * d : x;
+    float* o = active ? out + (long long)row * d : out;
     float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
     if (d > 128) {
         const int dim0 = d >> 2;
-        for (int idx = lane; idx < dim0; idx += 32) {
-            const float* p = r + 4 * idx;
-            a0 = __fmaf_rn(p[0], p[0], a0);
-            a1 = __fmaf_rn(p[1], p[1], a1);
-            a2 = __fmaf_rn(p[2], p[2], a2);
-            a3 = __fmaf_rn(p[3], p[3], a3);
+        if (active) {
+            for (int idx = lane; idx < dim0; idx += bw) {
+                const int j = 4 * idx;
+                a0 = __fmaf_rn(r[j], r[j], a0); a1 = __fmaf_rn(r[j+1], r[j+1], a1);
+                a2 = __fmaf_rn(r[j+2], r[j+2], a2); a3 = __fmaf_rn(r[j+3], r[j+3], a3);
+            }
         }
     } else {
-        int idx = lane;
-        for (int i = 0; i < 4; ++i) {
-            int j = idx + i * 32;
-            if (j < d) {
-                float q = r[j];
-                if (i == 0) a0 = __fmaf_rn(q, q, a0);
-                else if (i == 1) a1 = __fmaf_rn(q, q, a1);
-                else if (i == 2) a2 = __fmaf_rn(q, q, a2);
-                else a3 = __fmaf_rn(q, q, a3);
+        if (active) {
+            for (int i = 0; i < 4; ++i) {
+                int j = lane + i * bw;
+                if (j < d) {
+                    float q = r[j];
+                    if (i == 0) a0 = __fmaf_rn(q, q, a0);
+                    else if (i == 1) a1 = __fmaf_rn(q, q, a1);
+                    else if (i == 2) a2 = __fmaf_rn(q, q, a2);
+                    else a3 = __fmaf_rn(q, q, a3);
+                }
             }
         }
     }
     float v = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    if (bw > 32) {
+        const int base = lane + (int)threadIdx.y * bw;
+        sm[base] = v;
+        for (int off = bw >> 1; off >= 32; off >>= 1) {
+            __syncthreads();
+            if (lane < off && lane + off < bw) {
+                float other = sm[base + off];
+                v = __fadd_rn(v, other);
+                sm[base] = v;
+            }
+        }
+    }
+    __syncthreads();
     for (int off = 1; off < 32; off <<= 1) {
         float other = __shfl_down_sync(0xffffffffu, v, off);
         v = __fadd_rn(v, other);
     }
-    float rms = 0.f;
     if (lane == 0) {
         float n = __fsqrt_rn(v);
-        float nn = __fmul_rn(n, n);
-        float me = __fdiv_rn(nn, (float)d);
-        rms = rsqrtf(__fadd_rn(me, eps));
+        float invd = __fdiv_rn(1.0f, (float)d);
+        float me = __fmul_rn(__fmul_rn(n, n), invd);
+        sm_rms[threadIdx.y] = rsqrtf(__fadd_rn(me, eps));
     }
-    rms = __shfl_sync(0xffffffffu, rms, 0);
-    for (int i = lane; i < d; i += 32) {
-        o[i] = __fmul_rn(__fmul_rn(r[i], rms), w[i]);
+    __syncthreads();
+    const float rms = sm_rms[threadIdx.y];
+    if (active) {
+        for (int i = lane; i < d; i += bw) {
+            o[i] = __fmul_rn(__fmul_rn(r[i], rms), w[i]);
+        }
     }
 }
 '''
@@ -4090,121 +4112,226 @@ _RMSNORM_VECNORM_BWD_KERNELS = r'''
    rstd computed with the same vector_norm FMA warp plan as forward. */
 extern "C" __global__ void rmsnorm_vecnorm_bwd_dx(const float* dy, const float* x, const float* w,
                                                    float* dx, float* rstd, int seq, int d, float eps) {
+    /* Round 28b: generalized block=(bw,bh) (same set_block_dimension as fwd).
+       g1=dy*w; dot=sum_d(g1*x) via AddOps warp plan (float4 if d>128, scalar otherwise);
+       block_x_reduce across bw threads; dx=g1*rms + gn*(x/n) bitwise (norm_backward). */
+    __shared__ float sm_a[512];
+    __shared__ float sm_b[512];
+    __shared__ float sm_stat[48];
+    const int bw = (int)blockDim.x;
     const int lane = (int)threadIdx.x;
     const int row = (int)(blockIdx.x * blockDim.y + threadIdx.y);
-    if (row >= seq) return;
-    const float* r = x + (long long)row * d;
-    const float* g = dy + (long long)row * d;
-    float* o = dx + (long long)row * d;
+    const bool active = row < seq;
+    const float* r = active ? x + (long long)row * d : x;
+    const float* g = active ? dy + (long long)row * d : dy;
+    float* o = active ? dx + (long long)row * d : dx;
     float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-    if (d > 128) {
-        const int dim0 = d >> 2;
-        for (int idx = lane; idx < dim0; idx += 32) {
-            const int j = 4 * idx;
-            float g1 = __fmul_rn(g[j], w[j]); a0 = __fadd_rn(a0, __fmul_rn(g1, r[j]));
-            g1 = __fmul_rn(g[j+1], w[j+1]); a1 = __fadd_rn(a1, __fmul_rn(g1, r[j+1]));
-            g1 = __fmul_rn(g[j+2], w[j+2]); a2 = __fadd_rn(a2, __fmul_rn(g1, r[j+2]));
-            g1 = __fmul_rn(g[j+3], w[j+3]); a3 = __fadd_rn(a3, __fmul_rn(g1, r[j+3]));
-        }
-    } else {
-        for (int i = 0; i < 4; ++i) {
-            int j = lane + i * 32;
-            if (j < d) {
-                float g1 = __fmul_rn(g[j], w[j]);
-                float p = __fmul_rn(g1, r[j]);
-                if (i == 0) a0 = __fadd_rn(a0, p);
-                else if (i == 1) a1 = __fadd_rn(a1, p);
-                else if (i == 2) a2 = __fadd_rn(a2, p);
-                else a3 = __fadd_rn(a3, p);
-            }
-        }
-    }
     float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
     if (d > 128) {
         const int dim0 = d >> 2;
-        for (int idx = lane; idx < dim0; idx += 32) {
-            const int j = 4 * idx;
-            b0 = __fmaf_rn(r[j], r[j], b0); b1 = __fmaf_rn(r[j+1], r[j+1], b1);
-            b2 = __fmaf_rn(r[j+2], r[j+2], b2); b3 = __fmaf_rn(r[j+3], r[j+3], b3);
+        if (active) {
+            for (int idx = lane; idx < dim0; idx += bw) {
+                const int j = 4 * idx;
+                float g1 = __fmul_rn(g[j], w[j]); a0 = __fadd_rn(a0, __fmul_rn(g1, r[j]));
+                g1 = __fmul_rn(g[j+1], w[j+1]); a1 = __fadd_rn(a1, __fmul_rn(g1, r[j+1]));
+                g1 = __fmul_rn(g[j+2], w[j+2]); a2 = __fadd_rn(a2, __fmul_rn(g1, r[j+2]));
+                g1 = __fmul_rn(g[j+3], w[j+3]); a3 = __fadd_rn(a3, __fmul_rn(g1, r[j+3]));
+                b0 = __fmaf_rn(r[j], r[j], b0); b1 = __fmaf_rn(r[j+1], r[j+1], b1);
+                b2 = __fmaf_rn(r[j+2], r[j+2], b2); b3 = __fmaf_rn(r[j+3], r[j+3], b3);
+            }
         }
     } else {
-        for (int i = 0; i < 4; ++i) {
-            int j = lane + i * 32;
-            if (j < d) {
-                float q = r[j];
-                if (i == 0) b0 = __fmaf_rn(q, q, b0);
-                else if (i == 1) b1 = __fmaf_rn(q, q, b1);
-                else if (i == 2) b2 = __fmaf_rn(q, q, b2);
-                else b3 = __fmaf_rn(q, q, b3);
+        if (active) {
+            for (int i = 0; i < 4; ++i) {
+                int j = lane + i * bw;
+                if (j < d) {
+                    float g1 = __fmul_rn(g[j], w[j]);
+                    float p = __fmul_rn(g1, r[j]);
+                    if (i == 0) a0 = __fadd_rn(a0, p);
+                    else if (i == 1) a1 = __fadd_rn(a1, p);
+                    else if (i == 2) a2 = __fadd_rn(a2, p);
+                    else a3 = __fadd_rn(a3, p);
+                    float q = r[j];
+                    if (i == 0) b0 = __fmaf_rn(q, q, b0);
+                    else if (i == 1) b1 = __fmaf_rn(q, q, b1);
+                    else if (i == 2) b2 = __fmaf_rn(q, q, b2);
+                    else b3 = __fmaf_rn(q, q, b3);
+                }
             }
         }
     }
-    float nn = __fadd_rn(__fadd_rn(__fadd_rn(b0, b1), b2), b3);
     float dot = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
-    for (int off = 1; off < 32; off <<= 1) {
-        float o1 = __shfl_down_sync(0xffffffffu, nn, off); nn = __fadd_rn(nn, o1);
-        float o2 = __shfl_down_sync(0xffffffffu, dot, off); dot = __fadd_rn(dot, o2);
+    float nn = __fadd_rn(__fadd_rn(__fadd_rn(b0, b1), b2), b3);
+    const int base = lane + (int)threadIdx.y * bw;
+    if (bw > 32) {
+        sm_a[base] = dot; sm_b[base] = nn;
+        for (int off = bw >> 1; off >= 32; off >>= 1) {
+            __syncthreads();
+            if (lane < off && lane + off < bw) {
+                dot = __fadd_rn(dot, sm_a[base + off]); sm_a[base] = dot;
+                nn = __fadd_rn(nn, sm_b[base + off]); sm_b[base] = nn;
+            }
+        }
     }
-    float n = 0.f, rms = 0.f, gn = 0.f;
+    __syncthreads();
+    for (int off = 1; off < 32; off <<= 1) {
+        float o1 = __shfl_down_sync(0xffffffffu, dot, off); dot = __fadd_rn(dot, o1);
+        float o2 = __shfl_down_sync(0xffffffffu, nn, off); nn = __fadd_rn(nn, o2);
+    }
     if (lane == 0) {
-        n = __fsqrt_rn(nn);
-        rms = rsqrtf(__fadd_rn(__fdiv_rn(__fmul_rn(n, n), (float)d), eps));
-        rstd[row] = rms;
+        float n = __fsqrt_rn(nn);
+        float invd = __fdiv_rn(1.0f, (float)d);
+        float rms = rsqrtf(__fadd_rn(__fmul_rn(__fmul_rn(n, n), invd), eps));
         float t = __fmul_rn(-0.5f, rms);
         t = __fmul_rn(t, rms);
         t = __fmul_rn(t, rms);
         t = __fmul_rn(t, dot);
-        float gnn = __fdiv_rn(t, (float)d);
-        gn = __fmul_rn(gnn, __fmul_rn(2.0f, n));
+        float gnn = __fmul_rn(t, invd);
+        float gn = __fmul_rn(gnn, __fmul_rn(2.0f, n));
+        sm_stat[3 * (int)threadIdx.y] = n;
+        sm_stat[3 * (int)threadIdx.y + 1] = rms;
+        sm_stat[3 * (int)threadIdx.y + 2] = gn;
+        if (active) rstd[row] = rms;
     }
-    n = __shfl_sync(0xffffffffu, n, 0);
-    rms = __shfl_sync(0xffffffffu, rms, 0);
-    gn = __shfl_sync(0xffffffffu, gn, 0);
-    for (int i = lane; i < d; i += 32) {
-        float g1 = __fmul_rn(g[i], w[i]);
-        float dxn = __fdiv_rn(__fmul_rn(gn, r[i]), n);
-        o[i] = __fadd_rn(__fmul_rn(g1, rms), dxn);
+    __syncthreads();
+    const float n = sm_stat[3 * (int)threadIdx.y];
+    const float rms = sm_stat[3 * (int)threadIdx.y + 1];
+    const float gn = sm_stat[3 * (int)threadIdx.y + 2];
+    if (active) {
+        for (int i = lane; i < d; i += bw) {
+            float g1 = __fmul_rn(g[i], w[i]);
+            float dxn = __fmul_rn(gn, __fdiv_rn(r[i], n));
+            o[i] = __fadd_rn(__fmul_rn(g1, rms), dxn);
+        }
     }
 }
 
 extern "C" __global__ void rmsnorm_vecnorm_bwd_dw(const float* dy, const float* x, const float* rstd,
-                                                   float* dw, int seq, int d) {
+                                                   float* dw, int seq, int d,
+                                                   int bw, int bh, int step_input, int input_mult1,
+                                                   int input_mult2, int step_output, int grid_y, int group_count,
+                                                   float* stage, int* sema) {
+    /* Round 28: exact PyTorch 2.6 torch.sum(dim=0) ReduceConfig (output_vec_size=4):
+       - reduction_on_fastest=false; dim0=d/4; max_threads=512/ovs=128;
+       - output_mult[0]=1; step_output=bw;
+       - if R >= min(bh*16,256): split_input(bh); input_mult1=1; else output_mult1=step_output...
+       - optional global reduce (ctas>1): each CTA stages lane+ (cta1*grid_y+cta2)*bw arg_vecs;
+         last CTA combines cta = warp, warp+bh, ... then block_y tree, lane writes 4 cols.
+       Each output group is 4 consecutive columns; per lane 4 accumulators (vt0=4) x 4 cols;
+       plain __fadd_rn (AddOps), no FMA; order matches PyTorch. */
+    extern __shared__ float smem[];
     const int lane = (int)threadIdx.x;
-    const int col = (int)(blockIdx.x * blockDim.y + threadIdx.y);
-    if (col >= d) return;
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-    int idx = 0;
-    while (idx + 96 < seq) {
-        for (int i = 0; i < 4; ++i) {
-            int row = idx + i * 32 + lane;
-            if (row < seq) {
-                float t = __fmul_rn(dy[(long long)row * d + col],
-                                    __fmul_rn(x[(long long)row * d + col], rstd[row]));
-                if (i == 0) a0 = __fadd_rn(a0, t);
-                else if (i == 1) a1 = __fadd_rn(a1, t);
-                else if (i == 2) a2 = __fadd_rn(a2, t);
-                else a3 = __fadd_rn(a3, t);
+    const int warp = (int)threadIdx.y;
+    const int cta1 = (int)blockIdx.x;
+    int group, input_start;
+    if (input_mult1) { group = lane + cta1 * step_output; input_start = warp + (int)blockIdx.y * input_mult2; }
+    else { group = lane + warp * bw + cta1 * step_output; input_start = 0; }
+    const bool valid = group < group_count;
+    const int off = 4 * group;
+    float a[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) a[i][j] = 0.f;
+    int idx = input_start;
+    while (idx + 3 * step_input < seq) {
+        if (valid) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = idx + i * step_input;
+                const long long o = (long long)row * d + off;
+                const float rr = rstd[row];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float tt = __fmul_rn(dy[o + j], __fmul_rn(x[o + j], rr));
+                    a[i][j] = __fadd_rn(a[i][j], tt);
+                }
             }
         }
-        idx += 128;
+        idx += 4 * step_input;
     }
-    for (int i = 0; i < 4; ++i) {
-        int row = idx + i * 32 + lane;
-        if (row < seq) {
-            float t = __fmul_rn(dy[(long long)row * d + col],
-                                __fmul_rn(x[(long long)row * d + col], rstd[row]));
-            if (i == 0) a0 = __fadd_rn(a0, t);
-            else if (i == 1) a1 = __fadd_rn(a1, t);
-            else if (i == 2) a2 = __fadd_rn(a2, t);
-            else a3 = __fadd_rn(a3, t);
+    {
+        int rr = idx;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (valid && rr < seq) {
+                const long long o = (long long)rr * d + off;
+                const float rv = rstd[rr];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float tt = __fmul_rn(dy[o + j], __fmul_rn(x[o + j], rv));
+                    a[i][j] = __fadd_rn(a[i][j], tt);
+                }
+            }
+            rr += step_input;
         }
     }
-    float v = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
-    for (int off = 1; off < 32; off <<= 1) {
-        float other = __shfl_down_sync(0xffffffffu, v, off);
-        v = __fadd_rn(v, other);
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        v[j] = __fadd_rn(__fadd_rn(__fadd_rn(a[0][j], a[1][j]), a[2][j]), a[3][j]);
+    if (input_mult1) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) smem[(warp * bw + lane) * 4 + j] = v[j];
+        __syncthreads();
+        for (int ov = bh >> 1; ov > 0; ov >>= 1) {
+            if (warp < ov) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    smem[(warp * bw + lane) * 4 + j] = __fadd_rn(
+                        smem[(warp * bw + lane) * 4 + j], smem[((warp + ov) * bw + lane) * 4 + j]);
+            }
+            __syncthreads();
+        }
+        if (warp == 0) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] = smem[lane * 4 + j];
+        }
     }
-    if (lane == 0) dw[col] = v;
+    if (grid_y == 1) {
+        if (valid && (!input_mult1 || warp == 0)) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) dw[off + j] = v[j];
+        }
+        return;
+    }
+    if (valid && (!input_mult1 || warp == 0)) {
+        const int slot = lane + (cta1 * grid_y + (int)blockIdx.y) * bw;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) stage[slot * 4 + j] = v[j];
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ int last_flag;
+    if (lane == 0 && warp == 0) {
+        int prev = atomicAdd(&sema[cta1], 1);
+        last_flag = (prev == grid_y - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!last_flag) return;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = 0.f;
+    for (int io = warp; io < grid_y; io += bh) {
+        const int slot = lane + (cta1 * grid_y + io) * bw;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = __fadd_rn(v[j], stage[slot * 4 + j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) smem[(warp * bw + lane) * 4 + j] = v[j];
+    __syncthreads();
+    for (int ov = bh >> 1; ov > 0; ov >>= 1) {
+        if (warp < ov) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                smem[(warp * bw + lane) * 4 + j] = __fadd_rn(
+                    smem[(warp * bw + lane) * 4 + j], smem[((warp + ov) * bw + lane) * 4 + j]);
+        }
+        __syncthreads();
+    }
+    if (warp == 0 && valid) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) dw[off + j] = smem[lane * 4 + j];
+    }
 }
 '''
 
@@ -10165,54 +10292,107 @@ class CudaRuntime:
                 ], shared=int(bw) * 4)
         return out
 
+    def _vecnorm_plan(self, seq, d):
+        """PyTorch setReduceConfig for reduction over last dim (reduction_on_fastest=True,
+        output_vec_size=1, max_threads=512): block=(bw,bh); one row per warp group of bw."""
+        seq, d = int(seq), int(d)
+        def lp2(n):
+            return 1 << (int(n).bit_length() - 1) if n > 0 else 1
+        d0p = lp2(d) if d < 512 else 512
+        d1p = lp2(seq) if seq < 512 else 512
+        bw = min(d0p, 32)
+        bh = min(d1p, 512 // bw)
+        bw = min(d0p, 512 // bh)
+        return int(max(bw, 1)), int(max(bh, 1))
+
     def rmsnorm_vecnorm_fwd(self, x, w, seq, d, eps):
-        """Round 25: PyTorch 2.6 vector_norm-based RMSNorm forward (bitwise target).
+        """Round 25/28b: PyTorch 2.6 vector_norm-based RMSNorm forward (bitwise target).
         Requires d % 4 == 0; caller falls back to rmsnorm_fwd otherwise.
-        Block=(32, bh) where bh=min(last_pow2(seq),16): one warp per row, matching
-        Reduce.cuh set_block_dimension for vector_norm rows/d shapes."""
+        block=(bw,bh) from _vecnorm_plan (rows<16 gets bw=64/128/256/512)."""
         out = self.empty(x.shape, dtype=np.float32)
         seq, d = int(seq), int(d)
         if seq and d:
-            bh = 1 << (int(seq).bit_length() - 1)
-            if bh > 16:
-                bh = 16
-            if bh < 1:
-                bh = 1
+            bw, bh = self._vecnorm_plan(seq, d)
             grid = ((seq + bh - 1) // bh, 1, 1)
-            self.launch("rmsnorm_vecnorm_fwd", grid, (32, bh, 1), [
+            self.launch("rmsnorm_vecnorm_fwd", grid, (bw, bh, 1), [
                 self._ptr(out), self._ptr(x), self._ptr(w),
                 (seq, ctypes.c_int), (d, ctypes.c_int), (float(eps), ctypes.c_float),
             ])
         return out
 
     def rmsnorm_vecnorm_bwd(self, dy, x, w, seq, d, eps):
-        """Round 27: RMSNorm backward matching PyTorch vector_norm-RMSNorm autograd.
-        Returns (dx, dw); requires d % 4 == 0 (caller falls back otherwise)."""
+        """Round 27/28: RMSNorm backward matching PyTorch vector_norm-RMSNorm autograd.
+        dx is bitwise (norm_backward = grad*(self/norm)); dw uses exact PyTorch
+        torch.sum(dim=0) ReduceConfig (output_vec_size=4, block_y warps, optional
+        global cta reduce). Requires d % 4 == 0 (caller falls back otherwise)."""
         seq, d = int(seq), int(d)
         dx = self.empty(x.shape, dtype=np.float32)
         dw = self.zeros(w.shape, dtype=np.float32)
         if seq and d:
             rstd = self._rms_rstd_scratch(seq)
-            bh = 1 << (seq.bit_length() - 1)
-            if bh > 16:
-                bh = 16
-            if bh < 1:
-                bh = 1
-            grid = ((seq + bh - 1) // bh, 1, 1)
-            self.launch("rmsnorm_vecnorm_bwd_dx", grid, (32, bh, 1), [
+            bw_dx, bh_dx = self._vecnorm_plan(seq, d)
+            grid = ((seq + bh_dx - 1) // bh_dx, 1, 1)
+            self.launch("rmsnorm_vecnorm_bwd_dx", grid, (bw_dx, bh_dx, 1), [
                 self._ptr(dy), self._ptr(x), self._ptr(w), self._ptr(dx), self._ptr(rstd),
                 (seq, ctypes.c_int), (d, ctypes.c_int), (float(eps), ctypes.c_float),
             ])
-            bhc = 1 << (d.bit_length() - 1)
-            if bhc > 16:
-                bhc = 16
-            if bhc < 1:
-                bhc = 1
-            grid2 = ((d + bhc - 1) // bhc, 1, 1)
-            self.launch("rmsnorm_vecnorm_bwd_dw", grid2, (32, bhc, 1), [
+            # ---- dw: derive PyTorch sum(dim=0) ReduceConfig ----
+            G = d // 4
+            max_thr = 512 // 4                      # output_vec_size = 4
+            dim0 = G
+            d0p = (1 << (dim0.bit_length() - 1)) if dim0 < max_thr else max_thr
+            d1p = (1 << (seq.bit_length() - 1)) if seq < max_thr else max_thr
+            bw = min(d0p, 32)
+            bh2 = min(d1p, max_thr // bw)
+            bw = min(d0p, max_thr // bh2)
+            step_output = bw
+            if seq >= min(bh2 * 16, 256):
+                input_mult1 = 1
+                step_input = bh2
+            else:
+                input_mult1 = 0
+                step_input = 1
+                step_output *= bh2
+            grid_x = (G + step_output - 1) // step_output
+            vpt = (seq + step_input - 1) // step_input
+            ctas = 1
+            input_mult2 = 0
+            if input_mult1 and vpt >= 256 and grid_x >= 1:
+                num_mp, max_t = self.device_props()
+                blocks_per_sm = max_t // (bw * bh2) if (bw * bh2) else 0
+                target = num_mp * blocks_per_sm
+                if target >= grid_x:
+                    c1 = (target + grid_x - 1) // grid_x
+                    c2 = (vpt + 15) // 16
+                    c3 = (vpt + 255) // 256
+                    ctas = c1 if c1 < c2 else c2
+                    if ctas < c3:
+                        ctas = c3
+                    if ctas > num_mp:
+                        if num_mp < 128:
+                            ctas = num_mp * (4 if ctas > 512 else 2)
+                        else:
+                            ctas = num_mp
+                    elif ctas > (num_mp + 1) // 2:
+                        ctas = (num_mp + 1) // 2
+                    elif ctas < 16:
+                        ctas = 1
+            if ctas > 1:
+                input_mult2 = step_input
+                step_input *= ctas
+                stage = self.empty((grid_x * ctas * bw * 4,), dtype=np.float32)
+                sema = self.h2d(np.zeros((grid_x,), dtype=np.int32), dtype=np.int32)
+            else:
+                stage = self.empty((4,), dtype=np.float32)
+                sema = self.h2d(np.zeros((1,), dtype=np.int32), dtype=np.int32)
+            self.launch("rmsnorm_vecnorm_bwd_dw", (grid_x, ctas, 1), (bw, bh2, 1), [
                 self._ptr(dy), self._ptr(x), self._ptr(rstd), self._ptr(dw),
                 (seq, ctypes.c_int), (d, ctypes.c_int),
-            ])
+                (bw, ctypes.c_int), (bh2, ctypes.c_int), (step_input, ctypes.c_int),
+                (input_mult1, ctypes.c_int), (input_mult2, ctypes.c_int), (step_output, ctypes.c_int),
+                (ctas, ctypes.c_int), (G, ctypes.c_int),
+                self._ptr(stage), self._ptr(sema),
+            ], shared=int(bw * bh2 * 4 * 4))
         return dx, dw
 
     def rmsnorm_bwd_det(self, dy, x, w, seq, d, eps, dw_out):

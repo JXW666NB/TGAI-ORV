@@ -1,0 +1,6 @@
+ABL B_base {"loss_rel": 9.696888652588525e-08, "qk_max_rel": 6.46114131086506e-07, "loss_abs": 6.842892616987228e-07}
+ABL B_no_attnres {"loss_rel": 7.987331163340043e-08, "qk_max_rel": 5.499081225934788e-07, "loss_abs": 5.736947059631348e-07}
+ABL B_no_hetero {"loss_rel": 7.969694657165987e-09, "qk_max_rel": 5.978086505820102e-07, "loss_abs": 5.6228600442409515e-08}
+ABLATION:{"B_base": {"loss_rel": 9.696888652588525e-08, "qk_max_rel": 6.46114131086506e-07, "loss_abs": 6.842892616987228e-07}, "B_no_attnres": {"loss_rel": 7.987331163340043e-08, "qk_max_rel": 5.499081225934788e-07, "loss_abs": 5.736947059631348e-07}, "B_no_hetero": {"loss_rel": 7.969694657165987e-09, "qk_max_rel": 5.978086505820102e-07, "loss_abs": 5.6228600442409515e-08}}
+
+---STDERR---

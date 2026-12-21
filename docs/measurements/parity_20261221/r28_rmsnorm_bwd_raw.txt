@@ -1,0 +1,7 @@
+{"rows": 128, "d": 1024, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}
+{"rows": 2048, "d": 64, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}
+{"rows": 128, "d": 256, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}
+{"rows": 128, "d": 128, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}
+R26RMSBWD:[{"rows": 128, "d": 1024, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}, {"rows": 2048, "d": 64, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}, {"rows": 128, "d": 256, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}, {"rows": 128, "d": 128, "dx": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}, "dw": {"max_abs": 0.0, "max_rel": 0.0, "eq": 1.0}}]
+
+---STDERR---
