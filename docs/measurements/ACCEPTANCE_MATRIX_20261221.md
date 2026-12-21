@@ -139,3 +139,5 @@
   - **R49 aux-off 闭环**：修 CLI/preset 优先级后 `--z-loss 0 --aux-alpha 0` 生效：gnorm **4.67873876**，与旧 R17 代码 4.67873998 相对差 2.6e-7，而 base 4.67916658；⇒ R17 full gnorm 0.8199 是 R34 修复前 aux/z-loss 上游梯度丢失所致，当前 1.019 含恢复后的 aux 梯度，**不是回退**；CLI override 修复 `_explicit_cli_dests` + `test_preset_cli_override.py` 2 passed。详见 `CONTROLLED_ABLATION_ROUND48_20261221.md` §5。
 
 - **Round50 状态**：用户要求后推理已恢复（ka_loop 6460；11450/11451 5484/5696；11440/11441 5884/1564；四端口 UP，`/v1/models` tgai，冒烟 0.48s）；GPU 21757MiB used。V100 不再用于训练实验。本机全量 pytest 1303 passed/72 skipped/23 既有环境失败。Round48/49 控制变量已在 `CONTROLLED_ABLATION_ROUND48_20261221.md` 记录。
+
+- **Round49 CLI 优先级影响审计**（`CLI_PRECEDENCE_AUDIT_ROUND49_20261221.md`）：preset 与 bench 显式参数只重叠 `max_seq`（预设2048 vs CLI1024，仅 seq 校验、无数值影响）和 `qk_telemetry_every`（同为4）⇒ R43/R44 full step0、R48 消融命令数值路径不受修复影响；`--z-loss/--aux-alpha/--pad-id/qk_clip_*` 显式优先已生效。本机全量 1303 passed。
