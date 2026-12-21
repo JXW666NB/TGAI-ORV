@@ -28,7 +28,7 @@ def block_attn_res(blocks, partial_block, w, norm_w, eps=1e-6):
     `w`：(D,) 伪查询（对应 `proj.weight.reshape(-1)`）；`norm_w`：(D,) RMSNorm 的 γ。
     """
     import tgai_go.train as T
-    from tgai_go.train import nn_ops
+    from tgai_go.train import v3_ops as V
 
     blocks = _as_list(blocks)
     if not blocks:
@@ -42,7 +42,7 @@ def block_attn_res(blocks, partial_block, w, norm_w, eps=1e-6):
     # ★ 不 stack：ORV 的 CUDA stack 未实现（__init__.py:2453 抛 NotImplementedError），
     #   CPU 上跑得通会把这个问题完全掩盖掉 —— 2026-11-16 在 V100 上实测到的。
     #   改成逐块算 logits，再用逐元素 max/exp/sum 做 softmax。
-    logits = [(nn_ops.rms_norm(t, norm_w, eps).reshape(B * Tn, D) @ w2).reshape(B, Tn)
+    logits = [(V.rmsnorm_orv(t, norm_w, eps).reshape(B * Tn, D) @ w2).reshape(B, Tn)
               for t in Vs]
     # softmax over blocks，逐元素完成。不减最大值：w 初值 std=0.02、norm 后量级很小，
     # exp 不会溢出；且减去同一常数对归一化后的结果没有影响（numpy 参考里减了，两者等价）。

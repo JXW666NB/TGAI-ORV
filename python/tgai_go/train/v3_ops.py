@@ -675,7 +675,14 @@ def rmsnorm_orv_fused(x, weight, eps=1e-6):
     d = int(x.shape[-1])
     seq = int(x.numel() // d) if d else 0
     e = float(eps)
-    y = rt.rmsnorm_fwd(x._gpu, weight._gpu, seq, d, e)
+    # Round 25: V3 的 PyTorch 参考 RMSNorm 用 torch.linalg.vector_norm（2026-10-19 起）；
+    # ORV 旧 rmsnorm_fwd 对齐的是 pow(2).mean 路径。d%4==0 时走向量范数融合内核（与
+    # torch.linalg.vector_norm + rsqrt 逐位；见 docs/measurements/RMSNORM_VECNORM_ROUND25）。
+    _vn = os.environ.get("TG_RMSNORM_VECNORM", "1").strip().lower() not in ("0", "false", "off", "no")
+    if _vn and d % 4 == 0 and seq > 0:
+        y = rt.rmsnorm_vecnorm_fwd(x._gpu, weight._gpu, seq, d, e)
+    else:
+        y = rt.rmsnorm_fwd(x._gpu, weight._gpu, seq, d, e)
     need = bool(x.requires_grad or weight.requires_grad)
     out = T.Tensor._from_gpu(y, requires_grad=need,
                              _parents=(x, weight) if need else ())

@@ -4020,10 +4020,71 @@ def _fuse_env_flag(name):
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+_RMSNORM_VECNORM_KERNELS = r'''
+/* Round 25: PyTorch 2.6 vector_norm-based RMSNorm forward.
+   Mirrors aten/src/ATen/native/cuda/Reduce.cuh (setReduceConfig / NormTwoOps /
+   input_vectorized_thread_reduce_impl / block_x_reduce):
+     block=(32,bh), one warp per row; d>128: float4 + 4 FMA accs, stride 32 vectors;
+     d<=128: scalar + 4 FMA accs, stride 32; combine ((a0+a1)+a2)+a3;
+     warp shfl_down offset 1,2,4,8,16; project sqrt;
+     rms = rsqrtf(n*n / d + eps); y = (x*rms)*w.
+   Matches torch.linalg.vector_norm(x,2,-1,dtype=float32) bitwise for d=1024/64/128/1664/256
+   (numpy prototype, Round 25). Requires d%4==0 (caller falls back otherwise). */
+extern "C" __global__ void rmsnorm_vecnorm_fwd(float* out, const float* x, const float* w,
+                                               int seq, int d, float eps) {
+    const int lane = (int)threadIdx.x;
+    const int row = (int)(blockIdx.x * blockDim.y + threadIdx.y);
+    if (row >= seq) return;             // all lanes of a warp share row -> safe before shfl
+    const float* r = x + (long long)row * d;
+    float* o = out + (long long)row * d;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    if (d > 128) {
+        const int dim0 = d >> 2;
+        for (int idx = lane; idx < dim0; idx += 32) {
+            const float* p = r + 4 * idx;
+            a0 = __fmaf_rn(p[0], p[0], a0);
+            a1 = __fmaf_rn(p[1], p[1], a1);
+            a2 = __fmaf_rn(p[2], p[2], a2);
+            a3 = __fmaf_rn(p[3], p[3], a3);
+        }
+    } else {
+        int idx = lane;
+        for (int i = 0; i < 4; ++i) {
+            int j = idx + i * 32;
+            if (j < d) {
+                float q = r[j];
+                if (i == 0) a0 = __fmaf_rn(q, q, a0);
+                else if (i == 1) a1 = __fmaf_rn(q, q, a1);
+                else if (i == 2) a2 = __fmaf_rn(q, q, a2);
+                else a3 = __fmaf_rn(q, q, a3);
+            }
+        }
+    }
+    float v = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    for (int off = 1; off < 32; off <<= 1) {
+        float other = __shfl_down_sync(0xffffffffu, v, off);
+        v = __fadd_rn(v, other);
+    }
+    float rms = 0.f;
+    if (lane == 0) {
+        float n = __fsqrt_rn(v);
+        float nn = __fmul_rn(n, n);
+        float me = __fdiv_rn(nn, (float)d);
+        rms = rsqrtf(__fadd_rn(me, eps));
+    }
+    rms = __shfl_sync(0xffffffffu, rms, 0);
+    for (int i = lane; i < d; i += 32) {
+        o[i] = __fmul_rn(__fmul_rn(r[i], rms), w[i]);
+    }
+}
+'''
+
+
 def _device_source():
     return (_CE_AND_HELPERS + "\n" + _M2_KERNELS + "\n" + _M3_KERNELS + "\n"
             + _M5_KERNELS + "\n" + _MOE_KERNELS + "\n" + _CAT_KERNELS + "\n"
-            + _FP16_KERNELS + "\n" + _FUSED_KERNELS + "\n" + _VEC4_KERNELS)
+            + _FP16_KERNELS + "\n" + _FUSED_KERNELS + "\n" + _VEC4_KERNELS
+            + "\n" + _RMSNORM_VECNORM_KERNELS)
 
 
 # Adafactor 扁平内核里每个线程处理几个元素。**必须等于 CUDA 源码里的 `ADA_PER`**
@@ -9972,6 +10033,26 @@ class CudaRuntime:
                     (int(seq), ctypes.c_int), (int(d), ctypes.c_int),
                     (float(eps), ctypes.c_float), (int(vec), ctypes.c_int),
                 ], shared=int(bw) * 4)
+        return out
+
+    def rmsnorm_vecnorm_fwd(self, x, w, seq, d, eps):
+        """Round 25: PyTorch 2.6 vector_norm-based RMSNorm forward (bitwise target).
+        Requires d % 4 == 0; caller falls back to rmsnorm_fwd otherwise.
+        Block=(32, bh) where bh=min(last_pow2(seq),16): one warp per row, matching
+        Reduce.cuh set_block_dimension for vector_norm rows/d shapes."""
+        out = self.empty(x.shape, dtype=np.float32)
+        seq, d = int(seq), int(d)
+        if seq and d:
+            bh = 1 << (int(seq).bit_length() - 1)
+            if bh > 16:
+                bh = 16
+            if bh < 1:
+                bh = 1
+            grid = ((seq + bh - 1) // bh, 1, 1)
+            self.launch("rmsnorm_vecnorm_fwd", grid, (32, bh, 1), [
+                self._ptr(out), self._ptr(x), self._ptr(w),
+                (seq, ctypes.c_int), (d, ctypes.c_int), (float(eps), ctypes.c_float),
+            ])
         return out
 
     def rmsnorm_bwd_det(self, dy, x, w, seq, d, eps, dw_out):

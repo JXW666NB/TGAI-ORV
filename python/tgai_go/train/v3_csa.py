@@ -236,8 +236,12 @@ def _rope(x, cos, sin, device):
 
 
 def _rms(x, w, eps):
-    """RMSNorm（组合式，与参考实现的公式逐式一致）。x 的最后一维 = len(w)。"""
-    return nn_ops.rms_norm(x, w, eps)
+    """RMSNorm。x 的最后一维 = len(w)。
+
+    Round 25：改走 V.rmsnorm_orv（CUDA 上默认用对齐 PyTorch vector_norm 的新内核）；
+    旧组合式 nn_ops.rms_norm 对齐的是 pow(2).mean 路径，与当前 model_v3.RMSNorm 差 1 ulp。
+    """
+    return V.rmsnorm_orv(x, w, eps)
 
 
 def _heads(x, n_heads, d_k):

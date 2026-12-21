@@ -1,0 +1,6 @@
+R25FMA_NORM: FMA accumulation + warp tree vs torch.linalg.vector_norm
+(128, 1024) fma norm (0.0, 1.0)
+(2048, 64) fma norm (0.0, 1.0)
+(128, 128) fma norm (0.0, 1.0)
+(64, 1664) fma norm (0.0, 1.0)
+(128, 256) fma norm (0.0, 1.0)
