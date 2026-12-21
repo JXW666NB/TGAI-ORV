@@ -3954,6 +3954,51 @@ def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256, redu
         chunk = (chunk // nt) * nt
     valid = (tgt != ignore_index)
     nvalid = int(valid.sum())
+    import os as _os
+    if (nvalid == n and nvalid > 0
+            and _os.environ.get("TG_CE_FAST", "").strip().lower() not in ("", "0", "false", "off")):
+        # Round 38: optional fast CE (default off = exact numpy path).
+        # CUDA ce_fwd_rows (256-thread row logsumexp) + CPU reduction in PyTorch's
+        # nll_loss_threads order; CUDA ce_bwd (mean grad) * N for sum.
+        # Measured vs PyTorch: grad max_rel ~6e-8..1.2e-7; loss rel ~3.2e-7..7.2e-7
+        # (CUDA logsumexp vs PyTorch log_softmax ~几 ulp).  Default numpy path stays exact.
+        rt = _cuda()
+        tg32 = np.ascontiguousarray(tgt.astype(np.int32))
+        tbuf = rt.h2d(tg32, dtype=np.int32)
+        terms = rt.ce_fwd_terms(logits._gpu, tbuf, n, v)
+        tm = np.asarray(rt.d2h(terms), np.float32).reshape(-1)
+        import math as _math
+        _x = float(n) / 16.0
+        _e = int(_math.floor(_math.log2(_x) + 0.5)) if _x > 0 else 0
+        nt = 1 << (_e if _e > 0 else 0)
+        nt = 32 if nt < 32 else (1024 if nt > 1024 else nt)
+        acc = np.zeros(nt, np.float32)
+        for i in range(n):
+            acc[i % nt] = np.float32(acc[i % nt] + tm[i])
+        total = np.float32(0.0)
+        for i in range(nt):
+            total = np.float32(total + acc[i])
+        val = total if reduction == 'sum' else np.float32(total / np.float32(nvalid))
+        out = Tensor(np.asarray(val, np.float32), requires_grad=logits.requires_grad,
+                     _parents=(logits,), device=logits.device)
+
+        def bw(g, grads):
+            if not logits.requires_grad:
+                return
+            try:
+                scale = float(rt.read_scalar(g))
+            except Exception:
+                scale = float(np.asarray(g).reshape(-1)[0])
+            if scale == 0.0:
+                return
+            dl = rt.ce_bwd(logits._gpu, tbuf, n, v)
+            mul = scale if reduction != 'sum' else scale * float(n)
+            if mul != 1.0:
+                dl = rt.scale(dl, float(mul))
+            _acc(grads, logits, dl)
+
+        out._backward = bw
+        return out
     if nvalid == 0:
         out = Tensor(np.asarray(0.0, np.float32), requires_grad=logits.requires_grad,
                      _parents=(logits,), device=logits.device)

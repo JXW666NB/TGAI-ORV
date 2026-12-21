@@ -10263,6 +10263,16 @@ class CudaRuntime:
         loss.keepalive = terms
         return loss
 
+    def ce_fwd_terms(self, logits, targets, n, v):
+        """Round 38: per-row nll terms (m + log(sum exp) - logit[target]) on CUDA; for TG_CE_FAST."""
+        n = int(n); v = int(v)
+        terms = self.empty((n,), dtype=np.float32)
+        if n > 0 and v > 0:
+            self.launch("ce_fwd_rows", (n, 1, 1), (256, 1, 1), [
+                self._ptr(logits), self._ptr(targets), self._ptr(terms),
+                (n, ctypes.c_int), (v, ctypes.c_int)])
+        return terms
+
     def ce_bwd(self, logits, targets, n, v, out=None):
         """out 与 logits 可以是同一块。
 

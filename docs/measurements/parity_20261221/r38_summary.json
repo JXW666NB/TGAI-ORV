@@ -1,0 +1,137 @@
+{
+ "round": 38,
+ "date": "2026-12-21",
+ "summary": "Optional TG_CE_FAST=1 CUDA CE fast path added (default off; default exact numpy path unchanged). At V=96000: N512 numpy 7.96e-8 loss_rel / grad 3.5e-10 / 0.775s vs fast 3.18e-7 / 5.96e-8 / 0.00341s (227x); N1024 numpy 1.59e-7 / 0.1.5s vs fast 9.56e-7 / 0.00499s (305x). Full 1.5B fast run OOMed in PyTorch optimizer because V100 was occupied by two inference servers (ports 11450/11451, PIDs 9856/10964, created 20:51:22, ~21.7GB used); did not kill/interfere. Default exact R36 results remain valid.",
+ "ce_fast_bench": {
+  "N512": {
+   "numpy": {
+    "loss_rel": 7.957257432555878e-08,
+    "grad_max_rel": 3.4924613201425814e-10,
+    "fwd_bwd_s": 0.774571975072225
+   },
+   "fast": {
+    "loss_rel": 3.182902973022351e-07,
+    "grad_max_rel": 5.960467319710006e-08,
+    "fwd_bwd_s": 0.0034074783325195312
+   }
+  },
+  "N1024": {
+   "numpy": {
+    "loss_rel": 1.593673498691833e-07,
+    "grad_max_rel": 3.492460765031069e-10,
+    "fwd_bwd_s": 1.522788445154826
+   },
+   "fast": {
+    "loss_rel": 9.562040992150998e-07,
+    "grad_max_rel": 5.96046660916727e-08,
+    "fwd_bwd_s": 0.00499423344930013
+   }
+  }
+ },
+ "ce_fast_v1024": {
+  "N128": {
+   "mean": {
+    "loss_abs": 1.430511474609375e-05,
+    "loss_rel": 1.925444232075077e-06,
+    "grad_max_rel": 8.196112162295321e-07
+   },
+   "sum": {
+    "loss_abs": 0.0018310546875,
+    "loss_rel": 1.925444232075077e-06,
+    "grad_max_rel": 8.196112162295321e-07
+   }
+  },
+  "N511": {
+   "mean": {
+    "loss_abs": 1.3828277587890625e-05,
+    "loss_rel": 1.8605301676947166e-06,
+    "grad_max_rel": 1.050831542670494e-06
+   },
+   "sum": {
+    "loss_abs": 0.007080078125,
+    "loss_rel": 1.8641710943944248e-06,
+    "grad_max_rel": 1.0510253787288093e-06
+   }
+  },
+  "N512": {
+   "mean": {
+    "loss_abs": 1.2874603271484375e-05,
+    "loss_rel": 1.720764200303836e-06,
+    "grad_max_rel": 7.811660793777264e-07
+   },
+   "sum": {
+    "loss_abs": 0.006591796875,
+    "loss_rel": 1.720764200303836e-06,
+    "grad_max_rel": 7.811660793777264e-07
+   }
+  },
+  "N1023": {
+   "mean": {
+    "loss_abs": 1.2874603271484375e-05,
+    "loss_rel": 1.7373659871485108e-06,
+    "grad_max_rel": 9.978822390621644e-07
+   },
+   "sum": {
+    "loss_abs": 0.01318359375,
+    "loss_rel": 1.7390643447366574e-06,
+    "grad_max_rel": 9.979264632420382e-07
+   }
+  },
+  "N1024": {
+   "mean": {
+    "loss_abs": 1.52587890625e-05,
+    "loss_rel": 2.0495999341053622e-06,
+    "grad_max_rel": 1.3621073549074936e-06
+   },
+   "sum": {
+    "loss_abs": 0.015625,
+    "loss_rel": 2.0495999341053622e-06,
+    "grad_max_rel": 1.3621073549074936e-06
+   }
+  },
+  "N4096": {
+   "mean": {
+    "loss_abs": 1.4781951904296875e-05,
+    "loss_rel": 1.9805482055211038e-06,
+    "grad_max_rel": 1.7909626421896974e-06
+   },
+   "sum": {
+    "loss_abs": 0.060546875,
+    "loss_rel": 1.9805482055211038e-06,
+    "grad_max_rel": 1.7909626421896974e-06
+   }
+  },
+  "ce_chunk512_ignore": {
+   "N": 1023,
+   "nvalid": 919,
+   "loss_abs": 0.0,
+   "loss_rel": 0.0,
+   "gx_max_rel": 1.1995594206837268e-07,
+   "gh_max_rel": 1.4358974453898554e-07
+  }
+ },
+ "fast_15b_oom": "OOM in PyTorch optimizer due to inference servers 11450/11451 occupying V100 (see r38_15b_fast_oom_raw.txt)",
+ "v100_occupancy": {
+  "pids": [
+   9856,
+   10964
+  ],
+  "ports": [
+   11450,
+   11451
+  ],
+  "started": "2026-12-21 20:51:22",
+  "used_mib": [
+   8046,
+   13694
+  ],
+  "total_used_gib": 21.75,
+  "free_gib": 10.9
+ },
+ "notes": [
+  "TG_CE_FAST default off; set env to 1 to opt in",
+  "fast path grad max_rel 5.96e-8, loss rel 3-10e-7 at V=96000; V=1024 worse ~2e-6",
+  "did not kill inference servers; no GPU experiments further",
+  "local test_chunked_ce 4 passed; compileall ok"
+ ]
+}

@@ -1,0 +1,20 @@
+
+---STDERR---
+Traceback (most recent call last):
+  File "D:\orv_work\orv_1036\lab\rent\parity_remote\parity_15b_seq1024_ckpt.py", line 237, in <module>
+    main()
+  File "D:\orv_work\orv_1036\lab\rent\parity_remote\parity_15b_seq1024_ckpt.py", line 97, in main
+    o.step()
+  File "C:\Python311\Lib\site-packages\torch\optim\optimizer.py", line 493, in wrapper
+    out = func(*args, **kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python311\Lib\site-packages\torch\utils\_contextlib.py", line 116, in decorate_context
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "D:\TGAI-V3-1.5B\03_src\optim_v3.py", line 207, in step
+    o = zeropower_via_newtonschulz5(upd, steps=ns, ns_dtype=nsdt)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\TGAI-V3-1.5B\03_src\optim_v3.py", line 106, in zeropower_via_newtonschulz5
+    X = a * X + B @ X
+        ~~~~~~^~~~~~~
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 20.00 MiB. GPU 0 has a total capacity of 31.86 GiB of which 13.06 MiB is free. Of the allocated memory 12.91 GiB is allocated by PyTorch, and 1.08 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)
