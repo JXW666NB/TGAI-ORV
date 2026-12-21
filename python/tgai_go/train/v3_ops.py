@@ -489,9 +489,11 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
     n_q, n_kv = int(n_q), int(n_kv)
     d_k = int(wq.shape[0]) // n_q
 
-    q = (x @ wq.transpose(0, 1)).reshape(B, Tlen, n_q, d_k).transpose(1, 2)
-    k = (x @ wk.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
-    v = (x @ wv.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
+    # 2026-12-21 Round 22: 同 _attention_qk_norm：3D 先扁平 2D，避免 3D×2D 走 sgemm 的 ~5e-7 差。
+    _x2 = x.reshape(B * Tlen, int(wq.shape[1]))
+    q = (_x2 @ wq.transpose(0, 1)).reshape(B, Tlen, n_q, d_k).transpose(1, 2)
+    k = (_x2 @ wk.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
+    v = (_x2 @ wv.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
 
     # ★ RoPE：优先走引擎的融合核（fwd/bwd 各 1 个 kernel），否则用组合实现。
     #   组合版是 1 个 matmul + 3 个 elementwise；融合版在整模型上每步省约 2.1 GiB 流量。
@@ -545,7 +547,8 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
         # 块化在线 softmax：不物化 S×S，反向重算（数值已验 1e-9~1e-8）
         from tgai_go.train import v3_flash_op as _FO
         o = _FO.flash_attn(q, k, v, causal=causal)
-        out = o.transpose(1, 2).reshape(B, Tlen, n_q * d_k) @ wo.transpose(0, 1)
+        _o2 = o.transpose(1, 2).reshape(B * Tlen, n_q * d_k)
+        out = (_o2 @ wo.transpose(0, 1)).reshape(B, Tlen, int(wo.shape[0]))
         return (out, hm) if return_attn_max else out
     elif lowmem:
         # ★ 不物化 P 的内核：需要 dh==64 + causal + CUDA（见 _sdpa_lowmem_ok）。
@@ -554,8 +557,8 @@ def attention_orv(x, wq, wk, wv, wo, cos, sin, rot_dim, n_q, n_kv, causal=True,
                                                         lowmem=True)
     else:
         out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal)
-    out = out.transpose(1, 2).reshape(B, Tlen, n_q * d_k)
-    out = out @ wo.transpose(0, 1)
+    _o2 = out.transpose(1, 2).reshape(B * Tlen, n_q * d_k)
+    out = (_o2 @ wo.transpose(0, 1)).reshape(B, Tlen, int(wo.shape[0]))
     return (out, hm) if return_attn_max else out
 
 

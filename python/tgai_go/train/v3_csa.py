@@ -937,7 +937,9 @@ def csa_forward(x, w, plan, cos, sin, return_attn_max=False):
     scale = 1.0 / math.sqrt(float(d_k))
 
     # ── 低秩下投影 + 压缩（池化 → 卷积 → RMSNorm）──
-    kv = x @ w["wkv"].transpose(0, 1)                          # (B,T,latent)
+    # 2026-12-21 Round 22: 3D 先扁平 2D（2D×2D gemm_nt 与 PyTorch 逐位；3D×2D 差 ~5e-7）
+    _x2 = x.reshape(B * Tlen, int(w["wkv"].shape[1]))
+    kv = (_x2 @ w["wkv"].transpose(0, 1)).reshape(B, Tlen, -1)  # (B,T,latent)
     if plan.use_seg:
         pooled = _pool_from_layout(kv, c, plan._n["pool"]["layout"], Tc)
         if plan.single:
@@ -956,9 +958,10 @@ def csa_forward(x, w, plan, cos, sin, return_attn_max=False):
     hc = _rms(hc, w["ln"], eps)
 
     # ── 投影出 q / k / v ──
-    q = _heads(x @ w["wq"].transpose(0, 1), n_q, d_k)           # (B,n_q,T,d_k)
-    k = _heads(hc @ w["wk"].transpose(0, 1), n_kv, d_k)        # (B,n_kv,Tc,d_k)
-    v = _heads(hc @ w["wv"].transpose(0, 1), n_kv, d_k)
+    _hc2 = hc.reshape(B * Tc, int(w["wk"].shape[1]))
+    q = _heads((_x2 @ w["wq"].transpose(0, 1)).reshape(B, Tlen, -1), n_q, d_k)  # (B,n_q,T,d_k)
+    k = _heads((_hc2 @ w["wk"].transpose(0, 1)).reshape(B, Tc, -1), n_kv, d_k)  # (B,n_kv,Tc,d_k)
+    v = _heads((_hc2 @ w["wv"].transpose(0, 1)).reshape(B, Tc, -1), n_kv, d_k)
     if cfg.attn_qk_norm:
         q = _rms(q, w["qn"], eps)
         k = _rms(k, w["kn"], eps)
@@ -1004,7 +1007,7 @@ def csa_forward(x, w, plan, cos, sin, return_attn_max=False):
     gate = nn_ops.sigmoid(w["gate"])                           # (1,)
     out = out_g + gate * out_l
     out = out.transpose(1, 2).reshape(B, Tlen, n_q * d_k)
-    out = out @ w["wo"].transpose(0, 1)
+    out = (out.reshape(B * Tlen, n_q * d_k) @ w["wo"].transpose(0, 1)).reshape(B, Tlen, -1)
     if return_attn_max:
         if hm_g is not None and hm_l is not None:
             head_max = np.maximum(hm_g, hm_l)

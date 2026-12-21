@@ -510,9 +510,11 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
         raise ValueError("cos/sin 最后一维必须等于 rot_dim=%d，收到 cos=%s sin=%s"
                          % (rd, tuple(cos.shape), tuple(sin.shape)))
 
-    q = (x @ wq.transpose(0, 1)).reshape(B, Tlen, n_q, d_k).transpose(1, 2)
-    k = (x @ wk.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
-    v = (x @ wv.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
+    # 2026-12-21 Round 22: 3D 先扁平 2D（2D×2D gemm_nt 与 PyTorch 逐位；3D×2D 走 sgemm 差 ~5e-7）
+    _x2 = x.reshape(B * Tlen, int(wq.shape[1]))
+    q = (_x2 @ wq.transpose(0, 1)).reshape(B, Tlen, n_q, d_k).transpose(1, 2)
+    k = (_x2 @ wk.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
+    v = (_x2 @ wv.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
 
     q = V.rmsnorm_orv(q, qn)
     k = V.rmsnorm_orv(k, kn)
@@ -554,7 +556,8 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
     if flash:
         from tgai_go.train import v3_flash_op as _FO
         o = _FO.flash_attn(q, k, v, causal=causal)
-        out = o.transpose(1, 2).reshape(B, Tlen, n_q * d_k) @ wo.transpose(0, 1)
+        _o2 = o.transpose(1, 2).reshape(B * Tlen, n_q * d_k)
+        out = (_o2 @ wo.transpose(0, 1)).reshape(B, Tlen, int(wo.shape[0]))
         return (out, hm) if return_attn_max else out
     if lowmem:
         out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal,
@@ -564,8 +567,8 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
                                                         attn_mask=am)
     else:
         out = T.functional.scaled_dot_product_attention(q, k, v, causal=causal)
-    out = out.transpose(1, 2).reshape(B, Tlen, n_q * d_k)
-    out = out @ wo.transpose(0, 1)
+    _o2 = out.transpose(1, 2).reshape(B * Tlen, n_q * d_k)
+    out = (_o2 @ wo.transpose(0, 1)).reshape(B, Tlen, int(wo.shape[0]))
     return (out, hm) if return_attn_max else out
 
 
