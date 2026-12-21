@@ -42,7 +42,36 @@ def pow(x, p):
 
 
 def sigmoid(x):
-    """1/(1+exp(-x))。"""
+    """1/(1+exp(-x))。
+
+    Round 30: CUDA 上直接走 raw kernels（accurate div = PyTorch true division）并
+    使用 PyTorch native sigmoid_backward 公式 `((grad * (1 - y)) * y)`；旧组合式
+    `x*(y**-1)` 的反向与 PyTorch 差 1 ulp（sigmoid fwd 已逐位）。
+    """
+    if getattr(x, "device", None) == "cuda":
+        import tgai_go.train as T
+        rt = T._cuda()
+        xg = x._gpu
+        ones_t = _ones_like(x)
+        ones_g = ones_t._gpu
+        ex = rt.exp(rt.scale(xg, -1.0))
+        den = rt.add(ones_g, ex)
+        yg = rt.div(ones_g, den)
+        need = bool(x.requires_grad)
+        out = T.Tensor._from_gpu(yg, requires_grad=need,
+                                 _parents=(x,) if need else ())
+        if not need:
+            return out
+
+        def bw(g, grads):
+            # PyTorch sigmoid_backward_kernel_cuda (float):
+            #   a * (1. - b) * b   (left-assoc: (a*(1-b))*b)
+            one_minus = rt.add(ones_g, rt.scale(yg, -1.0))
+            dx = rt.mul(rt.mul(g, one_minus), yg)
+            T._acc(grads, x, dx)
+
+        out._backward = bw
+        return out
     return _ones_like(x) / (_ones_like(x) + (-x).exp())
 
 

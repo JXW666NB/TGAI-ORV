@@ -1031,8 +1031,49 @@ class Tensor:
     def __rsub__(self, other):
         return _as_tensor(other) + (-self)
 
+    def _div_cuda(self, other):
+        """Round 30: PyTorch true-division matching (forward IEEE div; backward
+        da = g / b, db = -g * ((a/b) / b)), supports right-aligned broadcasting.
+        Previous __truediv__ = self * (other ** -1.0) (reciprocal multiply) differs
+        from PyTorch / by 1 ulp on ~6% elements (sigmoid/MoE gates etc.)."""
+        rt = _cuda()
+        a_shape = tuple(int(s) for s in self.shape)
+        b_shape = tuple(int(s) for s in other.shape)
+        out_shape = tuple(int(s) for s in np.broadcast_shapes(a_shape, b_shape))
+        a_g = rt.broadcast_to(self._gpu, out_shape) if a_shape != out_shape else self._gpu
+        b_g = rt.broadcast_to(other._gpu, out_shape) if b_shape != out_shape else other._gpu
+        res = rt.div(a_g, b_g)
+        need = bool(self.requires_grad or other.requires_grad)
+        out = Tensor._from_gpu(res, requires_grad=need,
+                               _parents=(self, other) if need else ())
+        if not need:
+            return out
+
+        def bw(g, grads):
+            if self.requires_grad:
+                da = rt.div(g, b_g)
+                if a_shape != out_shape:
+                    da = rt.unbroadcast(da, a_shape)
+                _acc(grads, self, da)
+            if other.requires_grad:
+                q = rt.div(res, b_g)             # (self / other) / other
+                db = rt.scale(rt.mul(g, q), -1.0)  # -grad * ((self/other)/other)
+                if b_shape != out_shape:
+                    db = rt.unbroadcast(db, b_shape)
+                _acc(grads, other, db)
+
+        out._backward = bw
+        return out
+
     def __truediv__(self, other):
+        if isinstance(other, (int, float, np.integer, np.floating)):
+            inv = np.float32(1.0 / float(other))
+            return self * float(inv)
         other = _as_tensor(other)
+        if self.device == "cuda" or getattr(other, "device", None) == "cuda":
+            if self.device != "cuda" or getattr(other, "device", None) != "cuda":
+                raise RuntimeError("div 不能混用 CPU 和 CUDA 张量")
+            return self._div_cuda(other)
         return self * (other ** -1.0)
 
     def __matmul__(self, other):
@@ -5612,10 +5653,9 @@ def _newton_schulz5_gpu(rt, x, steps=5, eps=1e-7, fast=False):
     #   `sumsq_sequential` 是**单线程顺序归约**（当年为了与 OpenBLAS 逐位一致），
     #   实测单个 [1024,4096] 矩阵就要 **101 ms**（含 read_scalar 同步），
     #   而 5 步 NS 的纯 GEMM 只要 9.3 ms —— 91% 的时间花在这里，不是算力问题。
-    #   `fast=True` 路径此后改走并行归约；2026-12-16 Round 16 又换成
-    #   `norm_l2_torch_host`（复刻 PyTorch ReduceNormKernel，既并行又与
-    #   torch.norm 逐位一致；旧 `sumsq_parallel` 会差 1 ulp）。
-    #   顺序版保留给 `fast=False`（需要与 numpy/OpenBLAS 逐位对齐的场合）。
+    #   `fast=True` 本来就已放弃逐位一致（cuBLAS 单次 ~3e-8），
+    #   所以这里同步改用两趟**并行**归约 `sumsq_parallel`。
+    #   顺序版保留给 `fast=False`（需要与 numpy 逐位对齐的场合）。
     if fast:
         # ★ 2026-12-16：与 PyTorch `torch.norm`（ReduceNormKernel）逐位一致的归约。
         #   旧 sumsq_parallel 与 torch.norm 差 1 ulp，会让 fp16 NS 归一化边界翻转。

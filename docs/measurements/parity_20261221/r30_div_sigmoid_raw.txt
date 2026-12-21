@@ -1,0 +1,3 @@
+R30DIVSIG:{"div_same": {"fwd": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}, "da": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}, "db": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}}, "div_bcast": {"fwd": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}, "da": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}, "db": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}}, "div_scalar": {"fwd": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}, "da": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}}, "sigmoid": {"fwd": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}, "bwd": {"max_abs": 0.0, "max_rel": 0.0, "eq_frac": 1.0}}}
+
+---STDERR---
