@@ -98,3 +98,6 @@
   `test_muon.py`、`test_muon_fp16_semantics.py`、`test_muon_ns_default.py`、`test_muon_ns_numerics.py`、
   `test_optim_muon.py`、`test_export_guard.py`、`test_clip_accum.py` 共 **65 passed, 3 skipped**（2.60s）。
   V100 第 4 次只读确认仍被推理 11450/11451 占用（21.75GiB used / 10.9GiB free）；未干预、未做 GPU 实验。
+- **Round42 最终验收清单**：新增 `FINAL_VALIDATION_CHECKLIST_20261221.md`（V100 空闲后的
+  复跑命令/期望数字/AMP 口径/回归清单/风险）；V100 第 5 次只读确认仍被推理 11450/11451 占用，
+  未动服务，未做 GPU 实验。
