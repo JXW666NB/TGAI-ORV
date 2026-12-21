@@ -141,3 +141,7 @@
 - **Round50 状态**：用户要求后推理已恢复（ka_loop 6460；11450/11451 5484/5696；11440/11441 5884/1564；四端口 UP，`/v1/models` tgai，冒烟 0.48s）；GPU 21757MiB used。V100 不再用于训练实验。本机全量 pytest 1303 passed/72 skipped/23 既有环境失败。Round48/49 控制变量已在 `CONTROLLED_ABLATION_ROUND48_20261221.md` 记录。
 
 - **Round49 CLI 优先级影响审计**（`CLI_PRECEDENCE_AUDIT_ROUND49_20261221.md`）：preset 与 bench 显式参数只重叠 `max_seq`（预设2048 vs CLI1024，仅 seq 校验、无数值影响）和 `qk_telemetry_every`（同为4）⇒ R43/R44 full step0、R48 消融命令数值路径不受修复影响；`--z-loss/--aux-alpha/--pad-id/qk_clip_*` 显式优先已生效。本机全量 1303 passed。
+
+- **2026-12-22 研究文献对照 + 四项扩展自审**：`RESEARCH_LITERATURE_AND_EXTENSION_AUDIT_20261222.md`。
+  文献支持 QK-Clip(Kimi K2)、aux/z-loss(ST-MoE/DeepSeek-V3)、Muon(Moonlight/K2)、QK-Norm、partial RoPE(GPT-NeoX 0.25)、MQA/GQA/SWA、AttnRes(arXiv 2603.15031)等；**无 TGAI/ORV 独立第三方论文/评测（本次搜索）**。
+  扩展结论：图像/音频/视频扩散=未验证（仅零散原语）；扩散语言模型=无内置（可 toy）；傻瓜式仅玩具级（1.5B需专用预设，5B/7B/100B 不可行，缺 TP/PP/FSDP/ZeRO）；科研=中小规模原型潜力，非前沿规模发现平台。
