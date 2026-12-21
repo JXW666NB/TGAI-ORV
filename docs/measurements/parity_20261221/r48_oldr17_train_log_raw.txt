@@ -1,0 +1,7 @@
+{"step": 0, "loss": 11.690688133239746, "lr": 0.00052, "gnorm": 4.678739983570609, "accum": 1, "micro": 1, "ce_loss": 11.66364911198616, "aux": 0.027039021253585815, "spike": false, "sec": 9.298758799999973, "tok": 4096, "tok_s": 440.48889621698885, "comm_s": null, "consumed": 4, "peak_live": 23926967296, "n_valid": 4017, "qk_max": 42.106754302978516, "qk_clipped": 0}
+:{"step": 0, "loss": 11.690688133239746, "lr": 0.00052, "gnorm": 4.678739983570609, "accum": 1, "micro": 1, "ce_loss": 11.66364911198616, "aux": 0.027039021253585815, "spike": false, "sec": 9.298758799999973, "tok": 4096, "tok_s": 440.48889621698885, "comm_s": null, "consumed": 4, "peak_live": 23926967296, "n_valid": 4017, "qk_max": 42.106754302978516, "qk_clipped": 0}
+
+[stderr] Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+  File "<string>", line 6, in <module>
+NameError: name 'json' is not defined
