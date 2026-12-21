@@ -120,3 +120,10 @@
   QKmax/aux/n_valid/pool live 与 exact 相同；时间 **313.78s vs exact 594.49s（1.89×）**，
   tok/s 626.58 vs 330.72，nvidia peak 32625 vs 32555 MiB。PyT 生产日志首步 11.6707/0.781/41.3/3131 tok/s
   （不同 seed/init，仅量级参照）。详见 `ROUND44_FULL_FAST_20261221.md`。
+
+- **Round45 满配置 2-step 尝试 → V100 主机意外重启**：`bench_v3_15b.py --mode full_off --stop-at 2`
+  （`TG_CE_FAST=1`）启动于 22:23:35，主机 `LastBootUpTime=22:24:57`（~83s 后）意外重启，SSH reset；
+  train_log 0 字节、无 result；`Kernel-Boot` 上次关机成功=false；本轮无新 WHEA 事件留存
+  （旧 12/16、11/23 WHEA 仍在）。与 R17 满配置多步 MCE 同类，硬件间歇不稳定；未重试。
+  重启后 V100 空闲（9MiB used），推理保持停止，diag 清理。满配置多步仍为硬件阻塞项；
+  step0 exact+fast 均已成功。详见 `ROUND45_FULL_2STEP_HOST_REBOOT_20261221.md`。

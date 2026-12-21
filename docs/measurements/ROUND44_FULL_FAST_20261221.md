@@ -25,6 +25,10 @@
 不能直接当数值差）。ORV 自身新旧 loss/QKmax/n_valid/aux 一致；**gnorm 1.019 vs 旧 0.8199 的差异仍
 需同 seed PyT full step0 才能定论**（旧 R17 的 RMSNorm 反向是修正前版本，R28 后首次满配置）。
 
+补充（PyT 生产日志上下文）：`_train.log` 打印 `bytes/token=4.7363`（BPB 常数 K=3.282953）；
+ORV bench 未传 `--bytes-per-token`，用默认 3.5035（只影响 BPB 日志换算，不影响 loss/梯度）。
+生产等价 BPB 需显式 `--bytes-per-token 4.7363`。PyT 日志未打印 seed，故 gnorm 0.781 只能作量级参照。
+
 ## 2. exact vs fast（同批数据/同 seed/同配置）
 
 - loss diff **1.69e-5**（rel **1.44e-6**）；CE diff 1.69e-5；aux 逐位相同；gnorm 相对差 5.8e-8；

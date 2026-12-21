@@ -1,0 +1,27 @@
+{
+ "round": 45,
+ "date": "2026-12-21",
+ "summary": "Attempted full-config B4x48 seq1024 2-step with TG_CE_FAST=1; V100 host unexpectedly rebooted at 22:24:57 (~83s after start, during step0 micro-batches); SSH connection reset; train_log.jsonl empty, no result. LastBootUpTime reset; Kernel-Boot previous shutdown success false. No new WHEA event retained (old 12/16 & 11/23 WHEA records only); hardware intermittent instability, same class as R17 full multi-step MCE. Did not retry. Post-reboot V100 free (9MiB used), inference remains stopped, own diag dirs cleaned. Full multi-step remains hardware-blocked; step0 exact+fast succeeded twice.",
+ "host_reboot": {
+  "LastBootUpTime": "2026-12-21 22:24:57",
+  "started_local": "2026-12-21 22:23:35",
+  "elapsed_s_approx": 83,
+  "kernel_boot_previous_shutdown_success": false,
+  "whea_new_event": "not found (old 2026-12-16 & 2026-11-23 records remain)"
+ },
+ "attempt": {
+  "work": "D:\\orv_work\\bench15b_full_off_r44s2",
+  "stop_at": 2,
+  "ce_fast": 1,
+  "train_log_bytes": 0,
+  "result_exists": false
+ },
+ "post_reboot": {
+  "gpu_used_mib": 9,
+  "gpu_free_mib": 32618,
+  "procs": "none (inference/training/watchdog)",
+  "disk_free_gib": 31.87,
+  "inference_stopped": true
+ },
+ "open": "full-config multi-step hardware-blocked; speed regression & same-seed PyT full step0 gnorm still open"
+}
