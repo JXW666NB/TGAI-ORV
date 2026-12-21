@@ -1,0 +1,78 @@
+# TGAI-ORV 「1.5B 生产配方等效」9 项验收矩阵（2026-12-21，Round 37）
+
+> 范围：`docs/measurements/` 全量证据 + `lab/rent/parity_remote/` 可复现脚本 + `tests/` 回归。
+> 环境：V100-PCIE-32GB（`192.168.0.99`，本文件写成时 V100 空着、推理服务停着），
+> torch 2.6.0+cu124 / ORV 1.0.36。所有数字均可由所列脚本重跑。
+> 尚未对完整生产满配置做最终验收：用户会抢卡做最终测试验收（主机曾有 WHEA MCE）。
+
+## 1. 九项完成度总表
+
+| # | 目标 | 代码/测试 | 关键证据（docs/measurements） | 状态 |
+|---|---|---|---|---|
+| 1 | QK-Clip + QKmax 遥测 | `v3_pretrain.py` qk_clip/qk_telemetry_every；`test_v3_pretrain.py` | `QKCLIP_PARITY_20261216.md`；QK-Clip 小模型逐项对拍；生产 τ=100/alpha=.5/every4 接入 | ✅ 代码+测试+小模型对拍；满配置实测未跑 |
+| 2 | MoE 辅助损失 + router z-loss | `v3_moe.py`、`moe_balance.py`（quantile/sign）、aux/z-loss；`test_moe_balance.py` | `MOE_SORTED_PAD8_ROUND31_20261221.md`、`GRAD_CKPT_AUX_ROUND34_20261221.md`、`SITU_ALIGN_20261216.md` | ✅ 代码+测试；sorted 前向 loss 逐位、aux ckpt 修复 |
+| 3 | Hetero RoPE/partial rotary、MQA、SWA128 接训练器/预设 | `v3_ops.py`/`v3_pretrain.py`/`v3_train_cli.py` preset `save_v3_1_5b`；`test_v3_pretrain.py` | `HETERO_MQA_PRESET_20261216.md`；1.5B seq1024 2-step R36 用异质 RoPE/MQA/SWA 配置 | ✅ 代码+测试+1.5B 对拍；RoPE 表 1 ulp 残差见 §2 |
+| 4 | 梯度累积 `--accum` | `v3_train_cli.py` `--accum`；`test_v3_pretrain.py` etc | `ACCUM_PARITY_20261216.md`（累积语义/对拍） | ✅ 代码+测试+小模型对拍；满 B4×48 多步未跑 |
+| 5 | Muon 等非 AdamW 优化器状态存档/续训 | `optim_muon.py`、`ckpt.py`；`test_muon_state_parity` 等 | `MUON_STATE_PARITY_20261216.md`、`MUON_EXACT_20261216.md`、`MUON_FP16_LR_20261216.md` | ✅ 存/续逐位；AdamW 逐位已于 R33 补齐（`ADAMW_EXACT_ROUND33_20261221.md`） |
+| 6 | val/BPB、QKmax 日志、6σ 尖峰告警等可观测性 | `v3_train_cli.py` 日志/告警/val BPB；`test_v3_pretrain.py` | `OBSERVABILITY_20261216.md` | ✅ 代码+测试+实测日志样例 |
+| 7 | 1.5B/16 专家/seq1024 在 V100 32GB 的显存与速度实测 | `bench_v3_15b.py` / `bench_15b` 记录 | `BENCH_V3_1_5B_V100_20261216.md` | ✅ 满配置 step0 241.75s、813 tok/s、ORV pool 23.55GiB；满配置多步被主机 WHEA MCE 打断；低负载多次实测（R29–R36） |
+| 8 | CSA 多步 + 1.5B 生产配置 ORV↔PyT 数学对拍 | 各轮修复 `v3_ops/v3_moe/v3_pretrain/cuda/__init__`；`tests/*parity*` | `CSA_MULTISTEP_PROD_20261216.md`、`ROUND26_MULTISTEP_RECHECK_20261221.md`、`RMSNORM_EXACT_ROUND28`、`ATTN_GEMM_ROUND22`、`ADAMW_EXACT_ROUND33`、`GRAD_CKPT_AUX_ROUND34`、`CE_DYNAMIC_THREADS_CHUNK512_ROUND36`、`PARITY_15B_*` | ✅ 小模型多步 + 1.5B step0/2-step（seq128/1024、sorted/ce512/grad_ckpt、strict fp32）；残余见 §2 |
+| 9 | ORV 权重→TGAI GO/生产推理导出/上线链路 | `export_v3.py` 等 | `EXPORT_V3_20261216.md` | ✅ 导出/一致性/可加载验证；**未发布 PyPI、未动推理服务** |
+
+## 2. 数学对拍现状（硬指标）
+
+### 2.1 已验证的精确对齐（阶段结论）
+- RMSNorm fwd/dx/dw 47 形状全 eq 1.0（Round28）；true division / sigmoid fwd/bwd 0/1.0（Round30）；
+- MoE sorted 结构 = PyT sorted；loss_total 逐位；`_pad_to_multiple(8)` 补齐（Round31）；
+- **CUDA AdamW 与 PyTorch foreach AdamW 的 p/m/v 3 步逐位 1.0**（wd=0.1/0；Round33）；
+- **grad_ckpt + aux 修复**：ORV ckpt vs no-ckpt grads max_abs 2.79e-4→1.23e-7，ckpt vs PyT ckpt 1.42e-7（Round34）；
+- CE：动态 `nll_loss_threads` + `reduction='sum'`；`ce_chunk=512`（含 ignore）loss 逐位、grads ~1.2e-7（Round36）；
+- 小模型 CSA 1.5B 等：`DIST_CKPT/ATTN GEMM` 等之前轮次见各文档。
+
+### 2.2 1.5B 已做的逐 step 对拍（strict fp32 NS/state，PyT sorted，B=1）
+| 试验 | seq / 关键设置 | step0 | step1 | 2 步权重 |
+|---|---|---|---|---|
+| R29/R30 | seq128，loss/gnorm | loss_rel 8.06e-8（R30: 0） | — | step0 grads max_abs 9.54e-7 |
+| R32 | seq128，2-step no-ckpt | total 逐位 | total rel 1.6e-7；gnorm 1.42e-6 | max_abs 3.59e-4，max_rel 3.23e-3（embed） |
+| R33 | seq128，2-step + exact AdamW | total 逐位 | total 逐位；gnorm 1.61e-6 | max_abs 1.81e-4，max_rel 1.63e-3（embed） |
+| R35 | seq128，2-step + grad_ckpt=1 | total 逐位 | total rel 8.18e-8；gnorm 1.70e-6 | max_abs 1.74e-4，max_rel 1.57e-3（embed） |
+| **R36** | **seq1024，ce_chunk512 + grad_ckpt1** | **total rel 8.14e-8**；gnorm 9.46e-7 | **total rel 8.26e-8**；gnorm **1.02e-7** | **max_abs 9.01e-5，max_rel 8.12e-4（embed）** |
+
+- R36 权重分类：embed 8.12e-4 max_rel；norm 2.98e-6；ffn 6.55e-4 max_rel（max_abs 6.89e-5）;
+  attn 3.57e-4；attn_res 5.65e-5。
+- **残余来源定位**：1e-7 级上游梯度差（SDPA/RoPE/归约等，第 8 项前几轮已逐项消除到该量级），
+  经优化器归一化（尤其 AdamW 对稀疏/近零梯度、touched token rows）放大到 embed 1e-3；
+  不是某个已知公式错。`embed` 差分集中在 batch 抽到的 token 行（R32/R35/R36）。
+  RoPE 表与 PyTorch CPU 表差 1 ulp 已量化（`r34_rope_negative_raw.txt`）；GPU 表虽与 CUDA torch
+  逐位但生产 PyT 在 CPU 构表，**不采用**。
+
+### 2.3 明确未闭合 / 限制（诚实记录）
+1. **`amp=fp16` autocast+GradScaler 未在 ORV 实现等价路径**（`--amp gemm/mlp` 是保守 GEMM/MLP
+   fp16，激活/梯度 fp32，不能当 PyT autocast 等价替代）。Round17/19 实测：PyT amp16 本身
+   run-to-run 非确定（prod loss_ce 11.812/11.804/11.817，极差 ~1.3e-2）⇒ **amp16 逐位不可能**；
+   严格数学验收建议以 PyT fp32 + NS fp16/state fp16 为准，AMP 作为非确定生产噪声单列。
+2. **满配置 B=4×accum48/seq1024 多步**未跑：2026-12-16 V100 主机两次 WHEA MCE 重启；
+   只得到满配置 ORV amp-off step0（241.75s / 813 tok/s / pool 23.55GiB）；最终验收需用户抢卡。
+3. **ORV chunked CE 性能**：seq1024/ce_chunk512 的 numpy 32-thread 路径 fwd+bwd 3.1–3.3s，
+   而 PyT 0.75–1.08s（另 optimizer 3.8–4.2s）；生产满配置 ORV 241.75s vs PyT 56.2s。CE 的
+   CUDA 化是下一步性能项（数值已对齐，非正确性缺口）。
+4. `fp16 NS/state` 的边界翻转：小模型 A 路径 2.5e-2 级权重差（R28/R30），不是数学错；
+   strict fp32 NS/state 是硬指标验收路径。
+5. 1.5B 只覆盖低负载 B=1（seq128/1024）、2 步；未覆盖长稳/满显存多步与数据并行。
+
+## 3. 关键可复现脚本（`lab/rent/parity_remote/`）
+
+- `parity_15b_seq1024_ckpt.py`（R36）、`parity_15b_multistep_ckpt.py`（R35）、
+  `parity_15b_multistep.py`（R32）、`parity_15b_backward.py`（R29）
+- `ce_reduction_probe.py`（R36）、`grad_ckpt_parity_probe.py`（R34）、
+  `adamw_exact_probe.py`（R33）、`moe_sorted_parity_probe.py`/`situ_expert_pad8_probe.py`（R31）
+- `csa_multistep_prod_parity.py`（6 步小模型 CSA，R28/R30）、`prod_recipe_audit.py`（R17）
+- `bench_v3_15b.py` / `bench_15b` 记录（第 7 项）
+
+## 4. 回归
+
+- 本轮（Round37）继续跑既有回归：本地/ V100 测试见 `r37_regression_raw.txt`。
+- 新增测试（本轮前已加）：`tests/test_adamw_cuda_exact.py`（2 passed）、
+  `tests/test_v3_grad_ckpt_aux.py`（1 passed）；`tests/test_chunked_ce.py` 4 passed。
+- 13 个 V3 相关文件：**77 passed, 1 failed**（`test_schedule_cfg_and_resume_check` 为早先
+  已存在的无关失败：schedule max 55 vs 60，见各轮记录）。

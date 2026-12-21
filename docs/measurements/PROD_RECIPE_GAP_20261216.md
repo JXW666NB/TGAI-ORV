@@ -1,5 +1,19 @@
 # PyTorch 生产配方 vs ORV：实际差距审计（2026-12-16，Round 17）
 
+> **Round 37 状态更新（2026-12-21）**：本文件是 Round17 快照；下列差距已在后续轮次闭合——
+> - `moe_impl=sorted`：ORV merged top-k 结构对应 sorted；`_pad_to_multiple(8)` 补齐见
+>   `MOE_SORTED_PAD8_ROUND31_20261221.md`（loss 逐位、ffn grads ~2.8e-8）；
+> - `ce_chunk=512`：CE 动态 `nll_loss_threads` + `reduction='sum'`、per-chunk sum 语义见
+>   `CE_DYNAMIC_THREADS_CHUNK512_ROUND36_20261221.md`（1.5B seq1024 2-step: total rel 8.1e-8/8.3e-8、
+>   gnorm rel 9.5e-7/1.02e-7）；
+> - `grad_ckpt=1`：`GRAD_CKPT_AUX_ROUND34_20261221.md`（aux/z-loss 上游梯度丢失修复：
+>   max_abs 2.79e-4→1.23e-7）、`PARITY_15B_MULTISTEP_CKPT_ROUND35_20261221.md`；
+> - AdamW 1-ulp：`ADAMW_EXACT_ROUND33_20261221.md`（p/m/v 3 步逐位 1.0）；
+> - 1.5B 多步：`PARITY_15B_MULTISTEP_ROUND32_20261221.md` + R33/R35/R36；
+> - **仍开放**：生产 `amp=fp16` autocast+GradScaler 等价（PyT amp16 自身 run-to-run 不确定，
+>   见 Round19）；满 B4×48 最终验收；ORV chunked CE numpy 路径较慢（R36 §4）。
+> 汇总见 `ACCEPTANCE_MATRIX_20261221.md`。
+
 本文件审计「训练 TGAI V3 1.5B（`save_v3_1_5b`）与 PyTorch 生产配方等效」的
 **真实生产设置**，并量化当前 ORV 与生产配方的剩余差距。此前 Round 4–16 的
 ORV↔PyT 对拍默认是 `moe_impl=mask`、`ce_chunk=0`、**fp32 激活**（仅优化器 fp16 NS/

@@ -1,0 +1,18 @@
+{
+ "round": 37,
+ "date": "2026-12-21",
+ "summary": "Acceptance matrix created + PROD_RECIPE_GAP status update. Local full pytest: 1288 passed, 69 skipped, 23 failed (pre-existing/environmental: CRLF in pre-existing docs/bench files, Windows path/tool FileNotFound; changed files zero CRLF). V100 targeted: 77 passed 1 unrelated failed; chunked_ce 4 passed; adamw_cuda_exact 2 passed; grad_ckpt_aux 1 passed; ckpt tests 15 passed.",
+ "local_pytest": {
+  "passed": 1288,
+  "skipped": 69,
+  "failed": 23,
+  "time_s": 70.51
+ },
+ "v100_targeted": {
+  "v3_13_files": "77 passed 1 failed",
+  "chunked_ce": "4 passed",
+  "adamw_cuda_exact": "2 passed",
+  "grad_ckpt_aux": "1 passed",
+  "ckpt_tests": "2+11+2 passed"
+ }
+}
