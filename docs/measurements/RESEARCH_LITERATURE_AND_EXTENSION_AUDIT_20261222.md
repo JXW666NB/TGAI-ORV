@@ -85,7 +85,7 @@
 | 满配置速度 | exact 594.49s/步；fast 313.78s（PyT 的 10.6× / 5.6×） | 56.22s/步（amp16） | **大差距**；exact 为 bitwise 用 numpy CE 是主因；fast 恢复一半，但仍慢 ~5.6×；ORV 无 compile、host-bound |
 | 满配置峰值显存 | 32,555（exact）/32,625（fast）MiB；pool live 18.05 GiB | ~25.92 GB | **ORV 多 ~6.6GB、几乎贴顶（余 143–213 MiB）**；无真 fp16 激活存储；grad_ckpt 必需 |
 | 混合精度 | `--amp off/gemm/mlp/both/tf32` 只 cast GEMM 输入；参数/激活/梯度 fp32；无 GradScaler 语义 | autocast fp16 + GradScaler | **无生产等价 AMP**；本会话全为 amp off；PyT amp16 本身 run-to-run 非确定 |
-| 分布式 | 仅单卡保证；host 中转 DP（2×3090 有 2× 记录）；无 TP/PP/FSDP/ZeRO/EP；dist_p2p 未真双卡验证 | FSDP2/TP/PP/CP 等 | **100B 不可训**；DP 每卡完整副本不解决显存 |
+| 分布式 | **有 `T.DUO` 整机规划/启动器 + host/NCCL DP + ZeRO-1/2 库（zero.py）**；docs 有 2×3090/4090/5090 的 DP/ZeRO-2 实测；**无 TP/PP/FSDP/ZeRO-3/EP 训练接线**；T.DUO 的 zero1/2/EP 目前只进计划/摘要，**未传给 worker**（详见 §6） | FSDP2/TP/PP/CP 等 | **100B 仍不可训**；DP 每卡完整副本不解决显存；ZeRO-1/2 只省状态/梯度 |
 | 算子/API | ~105 CUDA 内核、公开 `nn.functional` 仅 12 项；无 Conv3d/ConvTranspose/GroupNorm/upsample/FFT/SVD；`permute`/reshape 真拷贝；无 view、无高阶 AD、无 vmap、无 torch.compile | 2000+ 算子、完整 view/stride、高阶 AD、compile | 限制新架构/扩散/科研表达力 |
 | 数据/易用性 | 生产 v3_pretrain 吃 `input_ids/labels/seg_id` 的 packed npz/bin（需外部打包）；`T.fit` 内存型玩具 API；纯 Python BPE 慢；无标准 eval harness | DataLoader/tokenizers/datasets/lm-eval 生态 | “只给语料”不成立 |
 | 可观测性/确定性 | QKmax/gnorm/BPB/6σ、val/BPK、checkpoint/resume 已有；固定 seed 下 base 逐位复现 | 生态成熟 + 大量调试/评测工具 | ORV 自建可用；缺第三方评测集成 |
@@ -153,7 +153,8 @@
 3. **5B/7B 单卡 32GB 不可行**：预训练全状态（fp32 weights+grad+Adam m/v）约 16 B/param
    ⇒ 7B ≈ 112GB 仅模型状态（100B ≈ 1.6TB），还不含激活；`T.fit` 无自动 gradient checkpointing、
    无内存规划、无 offload。ORV 只在“特定 1.5B MoE + 16GB/24GB 卡”的省显存融合上做过。
-4. **100B 不可训**：ORV 没有 TP/PP/FSDP/ZeRO/EP/context parallel；DP 只是每卡一份完整副本；
+4. **100B 不可训**：ORV 没有 TP/PP/FSDP/ZeRO-3/EP/context parallel 的训练接线；DP 只是每卡一份完整副本；
+   ZeRO-1/2 库存在（ZeRO-2 在 2×4090 跑过 1.82B），但 v3_pretrain 未接 `--zero`/`--place`（见 §6）；
    1.6TB 模型状态在 32GB 卡上即使 DP 也装不下；需要 Megatron/ZeRO/FSDP 级别并行（[ZeRO](https://arxiv.org/abs/1910.02054)、
    [Megatron-LM](https://arxiv.org/abs/1909.08053)、[torchtitan](https://pypi.org/project/torchtitan/0.4.0/)）。
 5. **数据不“傻瓜”**：`T.tokens` 把所有块存在 Python list（内存 O(corpus)）；纯 Python BPE 大语料极慢；
@@ -187,7 +188,7 @@ tokenizer/streaming packing；自动规模映射（d/L/E/d_ff/heads）与显存�
   本会话就是控制变量研究的实例。
 
 **限制（阻挡“全新算法/科学发现”的）**
-- 规模：无 TP/PP/FSDP/ZeRO/EP；单卡 32GB 顶（1.5B 满配置已在边缘）；**无法验证 7B–100B 的新架构**
+- 规模：有 DP + 未完全接线的 ZeRO-1/2 库（§6）；**无 TP/PP/FSDP/ZeRO-3/EP 完整训练路径**；单卡 32GB 顶（1.5B 满配置已在边缘）；**无法验证 7B–100B 的新架构**
   （而新架构是否在规模上成立恰恰是 LLM 研究核心）。DP 只复制模型，不解决显存。
 - 精度/速度：无真 FP16 autocast/GradScaler；无 bf16 完整训练（V100 无 bf16）；full 配置慢 5.6–10.6×
   PyT；缺 torch.compile/大量算子融合；研究吞吐受限（一个 step 10 分钟）。
@@ -240,3 +241,55 @@ tokenizer/streaming packing；自动规模映射（d/L/E/d_ff/heads）与显存�
   `QUICKSTART_TRAIN.md`、`PLUGINS.md`、`PYT_COMPARE_2026-11-24.md`、`V3_PRETRAIN_1_5B.md`。
 - 联网检索：2026-12-22 通过 web search 查阅上述 arXiv/官方文档；搜索 `tgai-orv`/`TGAI V3` 未发现
   独立第三方论文/评测（搜索不保证穷尽）。所有外部链接均为公开论文/文档，不是指令。
+
+---
+
+## 6. 更正（用户追问 `T.DUO`）：它在哪里、能做什么、哪里没接上
+
+上一版自审把 ORV 写成“无 ZeRO/EP”，并把「傻瓜式」只看成 `T.preset + T.fit`，**漏掉了
+`T.DUO`**。用户指出「T.DOU 跑哪了」——先更正：正确拼写是 **`T.DUO`**（`tgai_go/train/duo.py`）。
+
+### 6.1 它确实存在且已导出
+- `import tgai_go.train as T; hasattr(T,"DUO") == True`；签名
+  `DUO(devices=None, strategy="auto", *, experts=None, n_params=None, optim=None, seq=None, d=None,
+  d_ff=None, layers=None, E=None, job=None, log_dir=None, timeout_s=None, dry_run=False, single_step_s=None)`。
+- 文档：[`BENCHMARKS_HISTORY.md` §T.DUO（第 451 行起）](BENCHMARKS_HISTORY.md)、`HELP_SYSTEM.md`；
+  测试：`tests/test_duo.py` + `test_plan.py` + `test_zero_shard.py` + `test_zero_transport.py`
+  （本轮本机实跑 **102 passed, 2.46s**，全 CPU/无 GPU）。
+- 配套：`plan.py`（拓扑/显存/通信估算与拒绝不可行方案）、`topo.py`（nvidia-smi topo/NVLink/NUMA）、
+  `zero.py`（ZeRO-1/2 库；ZeRO-2 在 2×4090 上 1.82B 实测 19.92GiB/6.24s 见 BENCHMARKS_HISTORY）、
+  `dist.py`/`dist_nccl.py`、`dist_p2p.py`。
+
+### 6.2 真正做了什么（当前接线）
+- `T.DUO()` 探测本机 GPU → `plan.build` 估算显存/通信/吞吐比 → 返回 `DuoSession`；`duo.run(cmd)`
+  **为每卡启一个 worker**（`CUDA_VISIBLE_DEVICES=<dev>` + `TGAI_DP_WORLD/RANK/JOB`），
+  监控任一 rank 非 0/OOM 就杀其余、进程组/atexit/信号清理、按 rank 日志、`dry_run`。
+- **DP 已接通**：`v3_pretrain` 在 `TGAI_DP_WORLD>1` 时自动按 env 建 `dist.DataParallel`（all_reduce 在
+  裁剪前、各 rank 吃不同样本）；`duo.run(["python","train.py"])` 对 DP 有效（前提 train.py 是
+  ORV 兼容训练脚本）。
+- **`strategy="zero1"/"zero2"/"expert_parallel"` 目前只作用于 `plan.build` 的计划/可行性/摘要**：
+  `DuoSession.run` 只注入 `TGAI_DP_WORLD/RANK/JOB` 等 env（无 `TG_ZERO`/`TGAI_PLACE`），
+  `v3_pretrain` 的 CLI **没有 `--zero`/`--place`/`--zero` 参数**，也没 import `zero.py`/`plan.py`；
+  `ZeroTrainer` 目前只有 tests/zero_worker 以及文档 snippet 使用（本仓库未发现把它接进 v3_pretrain 的调用）。
+  ⇒ **T.DUO 的 ZeRO/EP 选项是“规划器/说明层”，不是自动生效的训练执行层**；docs 的
+  “不管训练程序怎么写，加上 T.DUO() 引擎自己分配”**对 DP 成立，对 ZeRO/EP 目前夸大**。
+- **TP/PP**：`DUO` 明确 `DuoRefused`（设计阶段，未实现）；FSDP/ZeRO-3/EP 全链路未实现/未接线。
+
+### 6.3 对“傻瓜式适配”结论的修正
+- T.DUO 确实是**多卡傻瓜化的第一步**（整机探测/启动/防僵尸/OOM连坐/DP env 注入），应算入 ORV 的
+  有利条件；但它是“**启动器/规划器**”，**不是**“只给语料 → 任意 1.5B/5B/7B/100B 模型”的端到端训练 API：
+  - 仍需用户自备模型/训练脚本（或 v3_pretrain 的专用预设与 packed 数据）；
+  - `n_params/seq/d/...` 不填时无法做显存可行性校验；
+  - ZeRO/EP 计划未接入执行；即使 ZeRO-2 可用，2×32GB 也装不下 7B 全参（docs ZERO_PLAN 估算 ≈41.8GiB/卡），
+    100B 仍不可能；
+  - 无自动 tokenizer/数据 packing、无自动架构生成/规模缩放、无自动超参、无 TP/PP。
+- 因此上一版 §3.3 的结论方向不变（**“只给语料任意规模”仍不成立**），但应补上：**ORV 已有 T.DUO
+  + DP + ZeRO-1/2 原型，傻瓜式多卡基础设施并非从零**；缺的是“把 zero/place/EP 计划真正接进
+  trainer（或统一 `T.train.auto`）”以及 TP/PP/FSDP/ZeRO-3 与数据/评测/自动显存规划。
+
+### 6.4 建议下一步（如要把 T.DUO 做成真正“傻瓜式”）
+1. 把 `plan` 的 zero/place 策略写入 env/CLI 并让 `v3_pretrain` 消费（接 `ZeroTrainer`/EP 分支；先 DP→ZeRO-1→ZeRO-2 逐档验证）。
+2. 统一入口 `T.train.auto(corpus, size=..., context=..., lr=...)`：自动 tokenize/pack、选架构（dense/MoE）、
+   自动显存预算与 grad_ckpt/offload、checkpoint/resume、评测。
+3. 加 TP/PP 至少一档（或明确把 100B 排除在能力声明外）；7B 在 2×32GB 即使 ZeRO-2 也不够（ZERO_PLAN）。
+4. 用真实 2 卡机做 `T.DUO(strategy="auto"|"zero2")` 端到端对拍（当前 T.DUO 测试只有 CPU mock）。
