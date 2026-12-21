@@ -1,0 +1,214 @@
+{
+ "round": 32,
+ "date": "2026-12-21",
+ "summary": "1.5B save_v3_1_5b low-load 2-step training parity (strict fp32 NS/state, PyT moe_impl=sorted): step0 loss_total bitwise, gnorm rel 9.16e-7; step1 loss_total rel 1.61e-7, gnorm rel 1.42e-6; after 2 steps 1090 params matched, Muon/norm 1e-6..4e-5, AdamW embed/attn_res up to 7.99e-5..3.23e-3 (AdamW 1-ulp amplification on sparse/near-zero grads)",
+ "result": {
+  "steps": 2,
+  "seq": 128,
+  "batch": 1,
+  "ns_dtype": "fp32",
+  "state_dtype": "fp32",
+  "pyt_steps": [
+   {
+    "step": 0,
+    "lr": 0.00052,
+    "loss_ce": 11.805704116821289,
+    "aux": 0.027778571471571922,
+    "loss_total": 11.83348274230957,
+    "gnorm": 24.398197174072266,
+    "t_fb": 0.7500584125518799,
+    "t_opt": 3.7502481937408447
+   },
+   {
+    "step": 1,
+    "lr": 0.00052,
+    "loss_ce": 11.62388801574707,
+    "aux": 0.027687815949320793,
+    "loss_total": 11.651576042175293,
+    "gnorm": 23.126314163208008,
+    "t_fb": 0.4219026565551758,
+    "t_opt": 3.6410701274871826
+   }
+  ],
+  "orv_steps": [
+   {
+    "step": 0,
+    "lr": 0.00052,
+    "loss_total": 11.83348274230957,
+    "aux": 0.02777857333421707,
+    "loss_ce": 11.805704168975353,
+    "gnorm": 24.39817483047848,
+    "t_fb": 0.9063098430633545,
+    "t_opt": 4.234654664993286
+   },
+   {
+    "step": 1,
+    "lr": 0.00052,
+    "loss_total": 11.65157413482666,
+    "aux": 0.027687817811965942,
+    "loss_ce": 11.623886317014694,
+    "gnorm": 23.126281372860593,
+    "t_fb": 0.5625452995300293,
+    "t_opt": 4.187776803970337
+   }
+  ],
+  "weights": {
+   "n": 1090,
+   "missing": [],
+   "max_abs": 0.00035853311419487,
+   "max_rel": 0.003233813215047121,
+   "mean_eq_frac": 0.14186382485216742,
+   "worst": [
+    {
+     "name": "embed.weight",
+     "max_abs": 0.00035853311419487,
+     "max_rel": 0.003233813215047121,
+     "eq_frac": 0.223383056640625
+    },
+    {
+     "name": "layers.12.attn_res.w_mlp",
+     "max_abs": 5.1604583859443665e-06,
+     "max_rel": 7.987181743374094e-05,
+     "eq_frac": 0.15625
+    },
+    {
+     "name": "layers.13.attn_res.w_attn",
+     "max_abs": 4.405155777931213e-06,
+     "max_rel": 7.314661343116313e-05,
+     "eq_frac": 0.146484375
+    },
+    {
+     "name": "layers.15.ffn.shared_experts.w3.weight",
+     "max_abs": 3.602355718612671e-06,
+     "max_rel": 3.644182288553566e-05,
+     "eq_frac": 0.006743211012620192
+    },
+    {
+     "name": "layers.0.attn.q_proj.weight",
+     "max_abs": 3.509223461151123e-06,
+     "max_rel": 3.587550963857211e-05,
+     "eq_frac": 0.007353782653808594
+    },
+    {
+     "name": "layers.14.ffn.shared_experts.w3.weight",
+     "max_abs": 3.5585835576057434e-06,
+     "max_rel": 3.498496153042652e-05,
+     "eq_frac": 0.006990286020132212
+    },
+    {
+     "name": "layers.13.attn.csa_gate",
+     "max_abs": 9.022187441587448e-09,
+     "max_rel": 3.2617885153740644e-05,
+     "eq_frac": 0.0
+    },
+    {
+     "name": "layers.13.ffn.experts.14.w3.weight",
+     "max_abs": 2.9634684324264526e-06,
+     "max_rel": 3.0009214242454618e-05,
+     "eq_frac": 0.017237149752103366
+    },
+    {
+     "name": "layers.10.attn_res.w_mlp",
+     "max_abs": 1.6763806343078613e-06,
+     "max_rel": 2.5977513359976e-05,
+     "eq_frac": 0.1640625
+    },
+    {
+     "name": "layers.12.attn_res.w_attn",
+     "max_abs": 1.5441328287124634e-06,
+     "max_rel": 2.4312907044077292e-05,
+     "eq_frac": 0.14453125
+    },
+    {
+     "name": "layers.5.attn.k_down.weight",
+     "max_abs": 1.9297003746032715e-06,
+     "max_rel": 2.268902608193457e-05,
+     "eq_frac": 0.00225830078125
+    },
+    {
+     "name": "layers.13.ffn.shared_experts.w3.weight",
+     "max_abs": 2.2426247596740723e-06,
+     "max_rel": 2.1784942873637192e-05,
+     "eq_frac": 0.006967984713040865
+    }
+   ],
+   "cats": {
+    "embed": {
+     "n": 1,
+     "max_abs": 0.00035853311419487,
+     "max_rel": 0.003233813215047121,
+     "mean_eq_frac": 0.223383056640625
+    },
+    "norm": {
+     "n": 33,
+     "max_abs": 2.9802322387695312e-06,
+     "max_rel": 2.9774448648822727e-06,
+     "mean_eq_frac": 0.9478574810606061
+    },
+    "ffn": {
+     "n": 848,
+     "max_abs": 3.7550926208496094e-06,
+     "max_rel": 3.644182288553566e-05,
+     "mean_eq_frac": 0.04507849697450775
+    },
+    "attn": {
+     "n": 144,
+     "max_abs": 3.509223461151123e-06,
+     "max_rel": 3.587550963857211e-05,
+     "mean_eq_frac": 0.3252968986829122
+    },
+    "attn_res": {
+     "n": 64,
+     "max_abs": 5.1604583859443665e-06,
+     "max_rel": 7.987181743374094e-05,
+     "mean_eq_frac": 0.5946807861328125
+    }
+   },
+   "embed_info": {
+    "shape": [
+     96000,
+     1024
+    ],
+    "rows_diff": 96000,
+    "top_rows": [
+     15,
+     22,
+     198,
+     125,
+     220,
+     246,
+     7,
+     17
+    ],
+    "top_row_maxabs": [
+     0.00035853311419487,
+     0.00015289336442947388,
+     4.327390342950821e-05,
+     2.074427902698517e-05,
+     1.8578022718429565e-05,
+     1.6188248991966248e-05,
+     1.2712989700958133e-05,
+     1.0838732123374939e-05
+    ],
+    "touched_rows": 159,
+    "touched_row_maxabs": 0.00035853311419487,
+    "pad_row_maxabs": 2.7939677238464355e-08
+   }
+  },
+  "peak_mb": {
+   "pyt": 18858.7626953125,
+   "orv": 16.25
+  },
+  "timing": {
+   "build_pyt": 14.313454627990723,
+   "map_orv": 25.579816341400146,
+   "save_final_w": 1.98429274559021
+  }
+ },
+ "notes": [
+  "step1 PyT loss itself varies ~1e-6 run-to-run; single-run rel not a fixed penalty",
+  "embed drift concentrated on touched token rows (159); untouched/pad rows ~1e-8",
+  "PyT peak allocated 18.86GB; ORV own-pool peak not measurable via torch allocator",
+  "scripts/lab/rent/parity_remote/parity_15b_multistep.py"
+ ]
+}
