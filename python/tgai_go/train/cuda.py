@@ -1506,6 +1506,72 @@ extern "C" __global__ void log_softmax_lastdim_bwd(const float* g, const float* 
 /* 与 CPU AdamW.step 同一顺序，且每步都是 IEEE 舍入（禁止 FMA 收缩）。
    标量由主机按 numpy 2 的规则先收成 float32：例如 omb1 = float32(1 - b1)，
    不是 float32(1) - float32(b1)。wd_lr = float32(lr * wd)。原地写 p/m/v。 */
+
+/* Round 33: PyTorch torch.optim.AdamW default (foreach=True on CUDA) 逐位复刻。
+   PyTorch 序列（torch/optim/adam.py::_multi_tensor_adam）:
+     p *= (1 - lr*wd)
+     m = lerp(m, g, 1-b1)                       # self + w*(g-self), NVCC FMA
+     v = v*b2; v = fma(1-b2, g*g, v)            # addcmul pointwise_op_impl
+     denom = fma? no: sqrt(v)/sqrt(bc2) + eps
+     p = fma(step_size, m/denom, p)             # addcdiv pointwise_op_impl
+   scalars: wd_factor=f32(1-lr*wd), bc2_sqrt=f32(sqrt(1-b2^t)),
+            step_size=f32(-lr/(1-b1^t)).
+*/
+extern "C" __global__ void adamw_update_torch(
+    float* p, const float* g, float* m, float* v, int n,
+    float b1, float omb1, float b2, float omb2,
+    float wd_factor, float eps, float bc2_sqrt, float step_size, int do_wd) {
+    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    float gi = g[i];
+    float pi = p[i];
+    if (do_wd) pi = __fmul_rn(pi, wd_factor);
+    float mi = __fmaf_rn(omb1, __fsub_rn(gi, m[i]), m[i]);
+    float vi = __fmul_rn(v[i], b2);
+    vi = __fmaf_rn(omb2, __fmul_rn(gi, gi), vi);
+    m[i] = mi;
+    v[i] = vi;
+    float vsqrt = sqrtf(vi);
+    float q = __fdiv_rn(vsqrt, bc2_sqrt);
+    float denom = __fadd_rn(q, eps);
+    float quo = __fdiv_rn(mi, denom);
+    p[i] = __fmaf_rn(step_size, quo, pi);
+}
+
+extern "C" __global__ void adamw_update_multi_torch(
+    const unsigned long long* ps, const unsigned long long* gs,
+    const unsigned long long* ms, const unsigned long long* vs,
+    const int* offs, int ntensors, int total,
+    float b1, float omb1, float b2, float omb2,
+    float wd_factor, float eps, float bc2_sqrt, float step_size, int do_wd) {
+    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= total) return;
+    int lo = 0;
+    int hi = ntensors - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (offs[mid] <= i) lo = mid; else hi = mid - 1;
+    }
+    int j = i - offs[lo];
+    float* p = (float*)(unsigned long long)ps[lo];
+    const float* g = (const float*)(unsigned long long)gs[lo];
+    float* m = (float*)(unsigned long long)ms[lo];
+    float* v = (float*)(unsigned long long)vs[lo];
+    float gi = g[j];
+    float pi = p[j];
+    if (do_wd) pi = __fmul_rn(pi, wd_factor);
+    float mi = __fmaf_rn(omb1, __fsub_rn(gi, m[j]), m[j]);
+    float vi = __fmul_rn(v[j], b2);
+    vi = __fmaf_rn(omb2, __fmul_rn(gi, gi), vi);
+    m[j] = mi;
+    v[j] = vi;
+    float vsqrt = sqrtf(vi);
+    float q = __fdiv_rn(vsqrt, bc2_sqrt);
+    float denom = __fadd_rn(q, eps);
+    float quo = __fdiv_rn(mi, denom);
+    p[j] = __fmaf_rn(step_size, quo, pi);
+}
+
 extern "C" __global__ void adamw_update(
     float* p, const float* g, float* m, float* v, int n,
     float b1, float omb1, float b2, float omb2,
@@ -10825,6 +10891,67 @@ class CudaRuntime:
             (float(lr), ctypes.c_float), (float(wd_lr), ctypes.c_float),
             (float(eps), ctypes.c_float),
             (float(bc1), ctypes.c_float), (float(bc2), ctypes.c_float),
+            (1 if do_wd else 0, ctypes.c_int),
+        ])
+
+    def adamw_multi_torch(self, entries, b1, omb1, b2, omb2, wd_factor, eps,
+                          bc2_sqrt, step_size, do_wd):
+        """Round 33: PyTorch torch.optim.AdamW (foreach CUDA) bitwise-exact update."""
+        if not entries:
+            return
+        for p, g, m, v in entries:
+            self._split_forget_ptr(p)
+            self._split_forget_ptr(m)
+            self._split_forget_ptr(v)
+        key = tuple(id(x) for ent in entries for x in ent)
+        tbname = "_adamw_torch_table"
+        tb = getattr(self, tbname, None)
+        if tb is None or tb[0] != key:
+            sizes = [int(ent[0].n) for ent in entries]
+            offs = [0]
+            for n in sizes:
+                offs.append(offs[-1] + n)
+            total = offs[-1]
+            if total > 2147483647:
+                raise CudaError("fused AdamW 元素总数 %d 超过 int32" % total)
+            ps = self.h2d(np.array([int(ent[0].ptr) for ent in entries], np.uint64), dtype=np.uint64)
+            gs = self.h2d(np.array([int(ent[1].ptr) for ent in entries], np.uint64), dtype=np.uint64)
+            ms = self.h2d(np.array([int(ent[2].ptr) for ent in entries], np.uint64), dtype=np.uint64)
+            vs = self.h2d(np.array([int(ent[3].ptr) for ent in entries], np.uint64), dtype=np.uint64)
+            of = self.h2d(np.array(offs[:-1], np.int32), dtype=np.int32)
+            tb = (key, ps, gs, ms, vs, of, len(entries), total)
+            setattr(self, tbname, tb)
+        _, ps, gs, ms, vs, of, ntensors, total = tb
+        grid, block = self._ewise_grid(total)
+        self.launch("adamw_update_multi_torch", grid, block, [
+            self._ptr(ps), self._ptr(gs), self._ptr(ms), self._ptr(vs), self._ptr(of),
+            (int(ntensors), ctypes.c_int), (int(total), ctypes.c_int),
+            (float(b1), ctypes.c_float), (float(omb1), ctypes.c_float),
+            (float(b2), ctypes.c_float), (float(omb2), ctypes.c_float),
+            (float(wd_factor), ctypes.c_float), (float(eps), ctypes.c_float),
+            (float(bc2_sqrt), ctypes.c_float), (float(step_size), ctypes.c_float),
+            (1 if do_wd else 0, ctypes.c_int),
+        ])
+
+    def adamw_torch(self, p, g, m, v, b1, omb1, b2, omb2, wd_factor, eps,
+                    bc2_sqrt, step_size, do_wd):
+        """Round 33: single-tensor PyTorch AdamW companion (same kernel formula)."""
+        self._split_forget_ptr(p)
+        self._split_forget_ptr(m)
+        self._split_forget_ptr(v)
+        n = int(p.n)
+        if int(g.n) != n or int(m.n) != n or int(v.n) != n:
+            raise CudaError("adamw_torch 长度不一致: p=%d g=%d m=%d v=%d" % (n, g.n, m.n, v.n))
+        if n <= 0:
+            return
+        grid, block = self._ewise_grid(n)
+        self.launch("adamw_update_torch", grid, block, [
+            self._ptr(p), self._ptr(g), self._ptr(m), self._ptr(v),
+            (n, ctypes.c_int),
+            (float(b1), ctypes.c_float), (float(omb1), ctypes.c_float),
+            (float(b2), ctypes.c_float), (float(omb2), ctypes.c_float),
+            (float(wd_factor), ctypes.c_float), (float(eps), ctypes.c_float),
+            (float(bc2_sqrt), ctypes.c_float), (float(step_size), ctypes.c_float),
             (1 if do_wd else 0, ctypes.c_int),
         ])
 

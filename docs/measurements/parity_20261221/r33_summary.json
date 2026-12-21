@@ -1,0 +1,263 @@
+{
+ "round": 33,
+ "date": "2026-12-21",
+ "summary": "ORV CUDA AdamW now bitwise identical to torch.optim.AdamW default (foreach=True) for p/m/v over 3 steps (wd 0.1 and 0), 4 shapes: eq=1.0 max_abs=0. New kernels adamw_update_torch/adamw_update_multi_torch + AdamW.step routing; new GPU test 2 passed. 1.5B 2-step after exact AdamW: step0/step1 loss_total bitwise, gnorm rel 8.38e-7/1.61e-6, weight max_abs 3.585e-4->1.809e-4, max_rel 3.234e-3->1.631e-3; embed ~halved; residual from upstream grad diffs amplified by AdamW near-zero normalization.",
+ "adamw_exact": {
+  "wd_0.1": [
+   {
+    "step": 0,
+    "eq_frac": 1.0,
+    "max_abs": 0.0,
+    "m_eq_frac": 1.0,
+    "v_eq_frac": 1.0
+   },
+   {
+    "step": 1,
+    "eq_frac": 1.0,
+    "max_abs": 0.0,
+    "m_eq_frac": 1.0,
+    "v_eq_frac": 1.0
+   },
+   {
+    "step": 2,
+    "eq_frac": 1.0,
+    "max_abs": 0.0,
+    "m_eq_frac": 1.0,
+    "v_eq_frac": 1.0
+   }
+  ],
+  "wd_0": [
+   {
+    "step": 0,
+    "eq_frac": 1.0,
+    "max_abs": 0.0,
+    "m_eq_frac": 1.0,
+    "v_eq_frac": 1.0
+   },
+   {
+    "step": 1,
+    "eq_frac": 1.0,
+    "max_abs": 0.0,
+    "m_eq_frac": 1.0,
+    "v_eq_frac": 1.0
+   },
+   {
+    "step": 2,
+    "eq_frac": 1.0,
+    "max_abs": 0.0,
+    "m_eq_frac": 1.0,
+    "v_eq_frac": 1.0
+   }
+  ]
+ },
+ "bwd_15b_after_adamw": {
+  "steps": 2,
+  "seq": 128,
+  "batch": 1,
+  "ns_dtype": "fp32",
+  "state_dtype": "fp32",
+  "pyt_steps": [
+   {
+    "step": 0,
+    "lr": 0.00052,
+    "loss_ce": 11.805704116821289,
+    "aux": 0.02777857333421707,
+    "loss_total": 11.83348274230957,
+    "gnorm": 24.398195266723633,
+    "t_fb": 0.7500576972961426,
+    "t_opt": 3.7658743858337402
+   },
+   {
+    "step": 1,
+    "lr": 0.00052,
+    "loss_ce": 11.623887062072754,
+    "aux": 0.027687814086675644,
+    "loss_total": 11.651575088500977,
+    "gnorm": 23.126319885253906,
+    "t_fb": 0.4219021797180176,
+    "t_opt": 3.6408660411834717
+   }
+  ],
+  "orv_steps": [
+   {
+    "step": 0,
+    "lr": 0.00052,
+    "loss_total": 11.83348274230957,
+    "aux": 0.02777857333421707,
+    "loss_ce": 11.805704168975353,
+    "gnorm": 24.39817483047848,
+    "t_fb": 0.890683650970459,
+    "t_opt": 4.21902871131897
+   },
+   {
+    "step": 1,
+    "lr": 0.00052,
+    "loss_total": 11.651575088500977,
+    "aux": 0.02768781967461109,
+    "loss_ce": 11.623887268826365,
+    "gnorm": 23.126282692466486,
+    "t_fb": 0.5469112396240234,
+    "t_opt": 4.156524419784546
+   }
+  ],
+  "weights": {
+   "n": 1090,
+   "missing": [],
+   "max_abs": 0.00018087774515151978,
+   "max_rel": 0.0016314387321472168,
+   "mean_eq_frac": 0.1455615034248318,
+   "worst": [
+    {
+     "name": "embed.weight",
+     "max_abs": 0.00018087774515151978,
+     "max_rel": 0.0016314387321472168,
+     "eq_frac": 0.30999929809570315
+    },
+    {
+     "name": "layers.12.attn_res.w_mlp",
+     "max_abs": 1.3655982911586761e-05,
+     "max_rel": 0.00021136262512300164,
+     "eq_frac": 0.224609375
+    },
+    {
+     "name": "layers.15.ffn.shared_experts.w3.weight",
+     "max_abs": 7.206574082374573e-06,
+     "max_rel": 7.290238863788545e-05,
+     "eq_frac": 0.006161029522235577
+    },
+    {
+     "name": "layers.10.attn_res.w_mlp",
+     "max_abs": 4.366040229797363e-06,
+     "max_rel": 6.765699072275311e-05,
+     "eq_frac": 0.220703125
+    },
+    {
+     "name": "layers.13.attn.csa_gate",
+     "max_abs": 1.5686964616179466e-08,
+     "max_rel": 5.671226608683355e-05,
+     "eq_frac": 0.0
+    },
+    {
+     "name": "layers.13.attn_res.w_attn",
+     "max_abs": 2.9318034648895264e-06,
+     "max_rel": 4.868190808338113e-05,
+     "eq_frac": 0.1845703125
+    },
+    {
+     "name": "layers.0.attn.q_proj.weight",
+     "max_abs": 4.285946488380432e-06,
+     "max_rel": 4.3816075049107894e-05,
+     "eq_frac": 0.006848335266113281
+    },
+    {
+     "name": "layers.12.attn_res.w_attn",
+     "max_abs": 2.6151537895202637e-06,
+     "max_rel": 4.117650314583443e-05,
+     "eq_frac": 0.1943359375
+    },
+    {
+     "name": "layers.1.attn.csa_gate",
+     "max_abs": 2.3457687348127365e-08,
+     "max_rel": 3.727278090082109e-05,
+     "eq_frac": 0.0
+    },
+    {
+     "name": "layers.14.ffn.shared_experts.w3.weight",
+     "max_abs": 3.2312236726284027e-06,
+     "max_rel": 3.1766598112881184e-05,
+     "eq_frac": 0.006331223707932692
+    },
+    {
+     "name": "layers.13.ffn.shared_experts.w3.weight",
+     "max_abs": 3.2586976885795593e-06,
+     "max_rel": 3.1655104976380244e-05,
+     "eq_frac": 0.0064697265625
+    },
+    {
+     "name": "layers.14.attn_res.w_mlp",
+     "max_abs": 1.7755664885044098e-06,
+     "max_rel": 2.9872810046072118e-05,
+     "eq_frac": 0.193359375
+    }
+   ],
+   "cats": {
+    "embed": {
+     "n": 1,
+     "max_abs": 0.00018087774515151978,
+     "max_rel": 0.0016314387321472168,
+     "mean_eq_frac": 0.30999929809570315
+    },
+    "norm": {
+     "n": 33,
+     "max_abs": 1.2636184692382812e-05,
+     "max_rel": 1.2624366718227975e-05,
+     "mean_eq_frac": 0.9416429924242424
+    },
+    "ffn": {
+     "n": 848,
+     "max_abs": 7.206574082374573e-06,
+     "max_rel": 7.290238863788545e-05,
+     "mean_eq_frac": 0.04401141154229728
+    },
+    "attn": {
+     "n": 144,
+     "max_abs": 4.285946488380432e-06,
+     "max_rel": 5.671226608683355e-05,
+     "mean_eq_frac": 0.3502610347889088
+    },
+    "attn_res": {
+     "n": 64,
+     "max_abs": 1.3655982911586761e-05,
+     "max_rel": 0.00021136262512300164,
+     "mean_eq_frac": 0.6174774169921875
+    }
+   },
+   "embed_info": {
+    "shape": [
+     96000,
+     1024
+    ],
+    "rows_diff": 96000,
+    "top_rows": [
+     15,
+     198,
+     125,
+     22,
+     220,
+     168,
+     17,
+     201
+    ],
+    "top_row_maxabs": [
+     0.00018087774515151978,
+     0.00013291090726852417,
+     0.0001260712742805481,
+     0.00011623837053775787,
+     1.4260411262512207e-05,
+     1.3738870620727539e-05,
+     1.3574957847595215e-05,
+     1.2741656973958015e-05
+    ],
+    "touched_rows": 159,
+    "touched_row_maxabs": 0.00018087774515151978,
+    "pad_row_maxabs": 4.377216100692749e-08
+   }
+  },
+  "peak_mb": {
+   "pyt": 18858.7626953125,
+   "orv": 16.25
+  },
+  "timing": {
+   "build_pyt": 14.344706296920776,
+   "map_orv": 25.57981562614441,
+   "save_final_w": 1.984497308731079
+  }
+ },
+ "notes": [
+  "PyTorch default AdamW on CUDA = foreach=True (default vs True bitwise 1.0; foreach=False differs 0.24% 1 ulp)",
+  "new kernels use fma for lerp/addcmul/addcdiv per DeviceAddCmulCdiv.cuh; bc2_sqrt from double sqrt cast f32; step_size=f32(-lr/bc1)",
+  "old kernels kept for optim_polaris/opt_fp16mv; CPU path unchanged",
+  "1.5B after-AdamW run not strictly paired with before (PyT run-to-run 1e-6 noise); embed drift ~halved",
+  "13 files 77 passed 1 unrelated failed; new test_adamw_cuda_exact.py 2 passed"
+ ]
+}

@@ -5521,6 +5521,10 @@ class AdamW(_Optim):
         bc1s = _f32(bc1)
         bc2s = _f32(bc2)
         do_wd = bool(self.wd)
+        # Round 33: PyTorch AdamW (foreach) scalars
+        wd_factor = _f32(1.0 - self.lr * self.wd) if self.wd else 1.0
+        bc2_sqrt = _f32(bc2 ** 0.5)
+        step_size = _f32(-self.lr / bc1)
         # ★ fused 路径：把所有 CUDA 参数收进一个 kernel（290 -> 1）。
         #   逐元素算术与单张量内核逐条相同，所以数值逐位一致。
         #   只要有一个参数不是 CUDA/梯度类型不对，就整体退回逐参数循环（行为不变）。
@@ -5547,8 +5551,8 @@ class AdamW(_Optim):
                     break
                 ents.append((p._gpu, g._gpu, self.m[i], self.v[i]))
             if fused_ok and ents:
-                _rt.adamw_multi(ents, b1, omb1, b2, omb2, lr, wd_lr, eps,
-                                bc1s, bc2s, do_wd)
+                _rt.adamw_multi_torch(ents, b1, omb1, b2, omb2, wd_factor, eps,
+                                     bc2_sqrt, step_size, do_wd)
                 return
         for i, p in enumerate(self.params):
             if p.grad is None:
@@ -5560,9 +5564,9 @@ class AdamW(_Optim):
                 g = p.grad
                 if not isinstance(g, Tensor) or getattr(g, "device", "cpu") != "cuda":
                     raise TypeError("CUDA AdamW 需要 CUDA Tensor 梯度，收到 %s" % type(g).__name__ + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
-                _cuda().adamw(
+                _cuda().adamw_torch(
                     p._gpu, g._gpu, self.m[i], self.v[i],
-                    b1, omb1, b2, omb2, lr, wd_lr, eps, bc1s, bc2s, do_wd,
+                    b1, omb1, b2, omb2, wd_factor, eps, bc2_sqrt, step_size, do_wd,
                 )
                 continue
             g = p.grad
