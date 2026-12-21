@@ -1,0 +1,289 @@
+{
+ "round": 34,
+ "date": "2026-12-21",
+ "summary": "Fixed silent grad_ckpt + MoE aux/z-loss gradient bug: aux terms were computed on detached checkpoint forward and attached to outer loss, losing upstream gradients. Added _CKPT_AUX_CTX capture; recompute graph used in combined backward fma via (sub*g).sum()+aux_sum. ORV ckpt vs no-ckpt grads max_abs 2.7935e-4 -> 1.229e-7, gnorm rel 1.64e-5 -> 6.58e-8; ckpt vs PyT ckpt max_abs 1.416e-7, gnorm rel 1.04e-8. New test 1 passed; ckpt tests 15 passed; 13 files 77 passed 1 unrelated fail. RoPE GPU table path negative: matches CUDA PyT bitwise but production PyT builds tables on CPU; reverted.",
+ "ckpt_after": {
+  "pyt_nockpt": {
+   "loss": 6.945004940032959,
+   "gnorm": 5.384068965911865
+  },
+  "pyt_ckpt": {
+   "loss": 6.945004940032959,
+   "gnorm": 5.384068965911865
+  },
+  "orv_nockpt": {
+   "loss": 6.945004940032959,
+   "gnorm": 5.3840686677745415
+  },
+  "orv_ckpt": {
+   "loss": 6.945004940032959,
+   "gnorm": 5.384069022032388
+  },
+  "pyt_ckpt_vs_nockpt": {
+   "loss_rel": 0.0,
+   "gnorm_rel": 0.0,
+   "grads": {
+    "n": 100,
+    "max_abs": 1.341104507446289e-07,
+    "max_rel": 1.0821869182109367e-05,
+    "mean_eq": 0.10039545694986979,
+    "worst": [
+     {
+      "name": "blocks.0.attn.v_down.weight",
+      "max_abs": 1.341104507446289e-07,
+      "max_rel": 4.3183615616726456e-07,
+      "eq_frac": 0.068359375
+     },
+     {
+      "name": "blocks.0.attn.k_down.weight",
+      "max_abs": 8.940696716308594e-08,
+      "max_rel": 7.601014431202202e-07,
+      "eq_frac": 0.0361328125
+     },
+     {
+      "name": "blocks.0.attn.kv_down.weight",
+      "max_abs": 8.288770914077759e-08,
+      "max_rel": 3.8245525502134115e-07,
+      "eq_frac": 0.060546875
+     },
+     {
+      "name": "embed.weight",
+      "max_abs": 8.195638656616211e-08,
+      "max_rel": 5.918748229305493e-07,
+      "eq_frac": 0.1880645751953125
+     },
+     {
+      "name": "blocks.0.attn.o_proj.weight",
+      "max_abs": 2.421438694000244e-08,
+      "max_rel": 3.67322940064696e-07,
+      "eq_frac": 0.08056640625
+     },
+     {
+      "name": "blocks.0.attn.conv.weight",
+      "max_abs": 2.1886080503463745e-08,
+      "max_rel": 7.248617066579754e-07,
+      "eq_frac": 0.0625
+     },
+     {
+      "name": "blocks.0.ffn.experts.1.w1.weight",
+      "max_abs": 1.932494342327118e-08,
+      "max_rel": 5.37952246304485e-07,
+      "eq_frac": 0.0865478515625
+     },
+     {
+      "name": "blocks.0.ffn.experts.0.w1.weight",
+      "max_abs": 1.7695128917694092e-08,
+      "max_rel": 4.963998208040721e-07,
+      "eq_frac": 0.08636474609375
+     }
+    ]
+   }
+  },
+  "orv_ckpt_vs_nockpt": {
+   "loss_rel": 0.0,
+   "gnorm_rel": 6.579742347815888e-08,
+   "grads": {
+    "n": 100,
+    "max_abs": 1.2293457984924316e-07,
+    "max_rel": 0.0005688559031113982,
+    "mean_eq": 0.09081644694010416,
+    "worst": [
+     {
+      "name": "blocks.0.attn.v_down.weight",
+      "max_abs": 1.2293457984924316e-07,
+      "max_rel": 3.958498098199925e-07,
+      "eq_frac": 0.068359375
+     },
+     {
+      "name": "blocks.0.attn.kv_down.weight",
+      "max_abs": 8.195638656616211e-08,
+      "max_rel": 3.7815809150743007e-07,
+      "eq_frac": 0.0615234375
+     },
+     {
+      "name": "embed.weight",
+      "max_abs": 7.450580596923828e-08,
+      "max_rel": 5.380682068789611e-07,
+      "eq_frac": 0.215972900390625
+     },
+     {
+      "name": "blocks.0.attn.k_down.weight",
+      "max_abs": 4.842877388000488e-08,
+      "max_rel": 4.117217144994356e-07,
+      "eq_frac": 0.0703125
+     },
+     {
+      "name": "blocks.0.attn.o_proj.weight",
+      "max_abs": 2.60770320892334e-08,
+      "max_rel": 3.95578439338351e-07,
+      "eq_frac": 0.09033203125
+     },
+     {
+      "name": "blocks.0.attn.conv.weight",
+      "max_abs": 1.6763806343078613e-08,
+      "max_rel": 5.552132620323391e-07,
+      "eq_frac": 0.08333333333333333
+     },
+     {
+      "name": "blocks.0.ffn.experts.1.w3.weight",
+      "max_abs": 1.5366822481155396e-08,
+      "max_rel": 3.1980525250219216e-07,
+      "eq_frac": 0.100433349609375
+     },
+     {
+      "name": "blocks.0.attn.q_proj.weight",
+      "max_abs": 1.4901161193847656e-08,
+      "max_rel": 4.1578917375773017e-07,
+      "eq_frac": 0.0760498046875
+     }
+    ]
+   }
+  },
+  "orv_ckpt_vs_pyt_ckpt": {
+   "loss_rel": 0.0,
+   "gnorm_rel": 1.0423440488360002e-08,
+   "grads": {
+    "n": 92,
+    "max_abs": 1.4156103134155273e-07,
+    "max_rel": 1.8666632968233898e-05,
+    "mean_eq": 0.04142943672511889,
+    "worst": [
+     {
+      "name": "blocks.0.attn.v_down.weight",
+      "max_abs": 1.4156103134155273e-07,
+      "max_rel": 4.558270063625969e-07,
+      "eq_frac": 0.0302734375
+     },
+     {
+      "name": "blocks.0.attn.k_down.weight",
+      "max_abs": 1.2665987014770508e-07,
+      "max_rel": 1.0768105767056113e-06,
+      "eq_frac": 0.037109375
+     },
+     {
+      "name": "blocks.0.attn.kv_down.weight",
+      "max_abs": 1.2386590242385864e-07,
+      "max_rel": 5.71534258142492e-07,
+      "eq_frac": 0.037353515625
+     },
+     {
+      "name": "embed.weight",
+      "max_abs": 1.0943040251731873e-07,
+      "max_rel": 7.902875154286448e-07,
+      "eq_frac": 0.0996856689453125
+     },
+     {
+      "name": "blocks.0.attn.o_proj.weight",
+      "max_abs": 4.0978193283081055e-08,
+      "max_rel": 6.216233714440023e-07,
+      "eq_frac": 0.04931640625
+     },
+     {
+      "name": "blocks.0.ffn.experts.1.w2.weight",
+      "max_abs": 2.9802322387695312e-08,
+      "max_rel": 7.922536724436213e-07,
+      "eq_frac": 0.049530029296875
+     },
+     {
+      "name": "blocks.0.ffn.experts.0.w2.weight",
+      "max_abs": 2.514570951461792e-08,
+      "max_rel": 5.592018510469643e-07,
+      "eq_frac": 0.050994873046875
+     },
+     {
+      "name": "blocks.0.ffn.experts.1.w3.weight",
+      "max_abs": 2.468004822731018e-08,
+      "max_rel": 5.136266736371908e-07,
+      "eq_frac": 0.049835205078125
+     }
+    ]
+   }
+  },
+  "orv_nockpt_vs_pyt_nockpt": {
+   "loss_rel": 0.0,
+   "gnorm_rel": 5.5373979346333706e-08,
+   "grads": {
+    "n": 92,
+    "max_abs": 1.7881393432617188e-07,
+    "max_rel": 1.030601833917899e-05,
+    "mean_eq": 0.044218892636506454,
+    "worst": [
+     {
+      "name": "blocks.0.attn.v_down.weight",
+      "max_abs": 1.7881393432617188e-07,
+      "max_rel": 5.757815415563527e-07,
+      "eq_frac": 0.037109375
+     },
+     {
+      "name": "blocks.0.attn.kv_down.weight",
+      "max_abs": 1.5832483768463135e-07,
+      "max_rel": 7.305325198103674e-07,
+      "eq_frac": 0.039794921875
+     },
+     {
+      "name": "embed.weight",
+      "max_abs": 1.4388933777809143e-07,
+      "max_rel": 1.0391439673185232e-06,
+      "eq_frac": 0.10216522216796875
+     },
+     {
+      "name": "blocks.0.attn.k_down.weight",
+      "max_abs": 8.568167686462402e-08,
+      "max_rel": 7.284305070243136e-07,
+      "eq_frac": 0.033203125
+     },
+     {
+      "name": "blocks.0.attn.o_proj.weight",
+      "max_abs": 5.21540641784668e-08,
+      "max_rel": 7.911571060503775e-07,
+      "eq_frac": 0.04827880859375
+     },
+     {
+      "name": "blocks.0.ffn.experts.1.w2.weight",
+      "max_abs": 2.7939677238464355e-08,
+      "max_rel": 7.427376544910658e-07,
+      "eq_frac": 0.046539306640625
+     },
+     {
+      "name": "blocks.0.ffn.experts.0.w2.weight",
+      "max_abs": 2.514570951461792e-08,
+      "max_rel": 5.592017373601266e-07,
+      "eq_frac": 0.050048828125
+     },
+     {
+      "name": "blocks.0.ffn.experts.1.w3.weight",
+      "max_abs": 2.514570951461792e-08,
+      "max_rel": 5.233177375885134e-07,
+      "eq_frac": 0.050018310546875
+     }
+    ]
+   }
+  }
+ },
+ "ckpt_before": {
+  "orv_ckpt_vs_nockpt": {
+   "gnorm_rel": 1.6383693199518392e-05,
+   "grads_max_abs": 0.0002793558,
+   "max_rel": 0.005880542,
+   "mean_eq": 0.0169769
+  },
+  "orv_ckpt_vs_pyt_ckpt": {
+   "gnorm_rel": 1.6439066271634437e-05,
+   "grads_max_abs": 0.0002793111,
+   "max_rel": 0.005881085,
+   "mean_eq": 0.0080891
+  }
+ },
+ "rope_negative": {
+  "gpu_kernel_vs_cuda_table": "bitwise 1.0",
+  "gpu_kernel_vs_cpu_table": "eq 0.834-0.859 (worse than numpy 0.878-0.889)",
+  "production_pytorch_rope_build": "train_v3.py:191 model built on CPU then .to(self.dev) => CPU-computed buffers",
+  "decision": "reverted; kept numpy table"
+ },
+ "notes": [
+  "include_aux=False ORV ckpt vs nockpt max_abs 1.04e-7, gnorm bitwise => bug fully from aux/z-loss",
+  "legacy attn_res ckpt path had same error => not cat math / multi-input",
+  "ckpt helper unchanged except aux ctx capture",
+  "new test tests/test_v3_grad_ckpt_aux.py 1 passed"
+ ]
+}

@@ -510,7 +510,8 @@ def _attention_qk_norm(x, wq, wk, wv, wo, qn, kn, cos, sin, rot_dim,
         raise ValueError("cos/sin 最后一维必须等于 rot_dim=%d，收到 cos=%s sin=%s"
                          % (rd, tuple(cos.shape), tuple(sin.shape)))
 
-    # 2026-12-21 Round 22: 3D 先扁平 2D（2D×2D gemm_nt 与 PyTorch 逐位；3D×2D 走 sgemm 差 ~5e-7）
+    # 2026-12-21 Round 22: 先把 3D x 扁平为 2D 再乘；2D×2D 走 gemm_nt（与 PyTorch 逐位），
+    # 3D×2D 会落到 _matmul_cuda_nd→sgemm（差 ~5e-7，实测 d1024 前向残差主因）。
     _x2 = x.reshape(B * Tlen, int(wq.shape[1]))
     q = (_x2 @ wq.transpose(0, 1)).reshape(B, Tlen, n_q, d_k).transpose(1, 2)
     k = (_x2 @ wk.transpose(0, 1)).reshape(B, Tlen, n_kv, d_k).transpose(1, 2)
@@ -769,6 +770,9 @@ def _mlp_part(h, i, L, cfg, opts, state=None):
     return mo.reshape(1, seq, d)
 
 
+_CKPT_AUX_CTX = None           # Round 34: aux-loss capture across checkpoint recompute
+
+
 def _checkpoint_layer(fn, x):
     """梯度重算：`fn(x)` 前向不建图，反向时用原始 `x` 重跑再反传。
 
@@ -799,11 +803,24 @@ def _checkpoint_layer(fn, x):
     Tn = T.Tensor
     if not isinstance(x, Tn) or not x.requires_grad:
         return fn(x)
-    out = fn(x.detach())                     # 不建图，中间量随即释放
+    global _CKPT_AUX_CTX
+    _saved_ctx = _CKPT_AUX_CTX
+    _CKPT_AUX_CTX = {"mode": "fwd_detach", "capture": None}
+    try:
+        out = fn(x.detach())                 # 不建图，中间量随即释放
+    finally:
+        _CKPT_AUX_CTX = _saved_ctx
     res = Tn._from_gpu(out._gpu, requires_grad=True, _parents=(x,))
 
     def bw(g, grads):
-        sub = fn(x)                          # 用原始输入重跑，建图
+        global _CKPT_AUX_CTX
+        _cap = []
+        _saved_ctx = _CKPT_AUX_CTX
+        _CKPT_AUX_CTX = {"mode": "recompute", "capture": _cap}
+        try:
+            sub = fn(x)                      # 用原始输入重跑，建图
+        finally:
+            _CKPT_AUX_CTX = _saved_ctx
         # ★ 在 x 处切断：临时把 x 变成叶子，嵌套反传只算到 x 为止，
         #   绝不越过 x 去拆外层图（否则并列调用时后 k−1 个块的梯度全丢）。
         saved_parents, saved_backward = x._parents, x._backward
@@ -811,7 +828,19 @@ def _checkpoint_layer(fn, x):
         x._backward = None
         x.grad = None
         try:
-            sub.backward(g)                  # 子图反传（写本段自己的参数 + x.grad）
+            if _cap:
+                # Round 34: MoE aux/z-loss terms were computed on the detached forward pass;
+                # include their recomputed graph in this checkpoint backward (otherwise their
+                # gradient through upstream activations is silently lost: gnorm -1.6e-5,
+                # grads max_abs 2.8e-4 on layer0 attn).
+                _aux_sum = _cap[0]
+                for _t in _cap[1:]:
+                    _aux_sum = _aux_sum + _t
+                _gt = g if isinstance(g, Tn) else Tn._from_gpu(g, requires_grad=False)
+                _comb = (sub * _gt).sum() + _aux_sum
+                _comb.backward()
+            else:
+                sub.backward(g)              # 子图反传（写本段自己的参数 + x.grad）
         finally:
             # 必须恢复：外层遍历还要靠它把梯度继续传给 x 的上游。
             x._parents, x._backward = saved_parents, saved_backward
@@ -840,18 +869,39 @@ def _checkpoint_layer_multi(fn, xs):
     for x in xs:
         if not isinstance(x, Tn) or not x.requires_grad:
             return fn(*xs)
-    out = fn(*[x.detach() for x in xs])
+    global _CKPT_AUX_CTX
+    _saved_ctx = _CKPT_AUX_CTX
+    _CKPT_AUX_CTX = {"mode": "fwd_detach", "capture": None}
+    try:
+        out = fn(*[x.detach() for x in xs])
+    finally:
+        _CKPT_AUX_CTX = _saved_ctx
     res = Tn._from_gpu(out._gpu, requires_grad=True, _parents=tuple(xs))
 
     def bw(g, grads):
-        sub = fn(*xs)
+        global _CKPT_AUX_CTX
+        _cap = []
+        _saved_ctx = _CKPT_AUX_CTX
+        _CKPT_AUX_CTX = {"mode": "recompute", "capture": _cap}
+        try:
+            sub = fn(*xs)
+        finally:
+            _CKPT_AUX_CTX = _saved_ctx
         saved = [(x._parents, x._backward) for x in xs]
         for x in xs:
             x._parents = ()
             x._backward = None
             x.grad = None
         try:
-            sub.backward(g)
+            if _cap:
+                _aux_sum = _cap[0]
+                for _t in _cap[1:]:
+                    _aux_sum = _aux_sum + _t
+                _gt = g if isinstance(g, Tn) else Tn._from_gpu(g, requires_grad=False)
+                _comb = (sub * _gt).sum() + _aux_sum
+                _comb.backward()
+            else:
+                sub.backward(g)
         finally:
             for x, (p, b) in zip(xs, saved):
                 x._parents, x._backward = p, b

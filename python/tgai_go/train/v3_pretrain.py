@@ -1433,8 +1433,17 @@ def forward_loss(P, cfg, kinds, cos, sin, ids, labels, seg,
             _E = int(L["router"].shape[0])
             _N = int(hn.shape[0])
             _lg = (hn @ L["router"].transpose(0, 1)) if _aux_z else None
-            aux_terms.extend(MB.aux_terms(_lg, _s, eids, _E, int(top_k), _N,
-                                          z_coef=_aux_z, aux_coef=_aux_a))
+            _nt = MB.aux_terms(_lg, _s, eids, _E, int(top_k), _N,
+                               z_coef=_aux_z, aux_coef=_aux_a)
+            # Round 34: checkpoint path must not add forward-detached aux terms to the
+            # outer loss graph (their gradient is recomputed inside the checkpoint bw).
+            _actx = getattr(CLI, "_CKPT_AUX_CTX", None)
+            if _actx is not None and _actx.get("mode") == "fwd_detach":
+                aux_terms.extend([_t.detach() for _t in _nt])
+            elif _actx is not None and _actx.get("mode") == "recompute":
+                _actx["capture"].extend(_nt)
+            else:
+                aux_terms.extend(_nt)
         return mo.reshape(B, Tlen, d)
 
     _ar_legacy = os.environ.get("TG_ATTNRES_CKPT_LEGACY", "").strip().lower() in ("1", "true", "on", "yes")
