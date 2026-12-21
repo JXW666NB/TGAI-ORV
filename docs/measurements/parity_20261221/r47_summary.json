@@ -1,0 +1,15 @@
+{
+ "round": 47,
+ "date": "2026-12-21",
+ "summary": "Final local full pytest 1301 passed / 72 skipped / 23 pre-existing env fails (60.6s). V100 targeted 43 passed; 13-file 77p/1 known fail. Final acceptance audit written; all 9 items code/tests/docs; critical zero-row RMSNorm NaN fixed; full config step0 exact+fast ok; full multi-step blocked by host reboot; AMP/speed/gnorm-same-seed open. Inference stopped, V100 idle.",
+ "local_pytest": {
+  "passed": 1301,
+  "skipped": 72,
+  "failed": 23,
+  "time_s": 60.63
+ },
+ "v100": {
+  "targeted": "43 passed",
+  "v3_13": "77 passed, 1 known unrelated fail"
+ }
+}
