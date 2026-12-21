@@ -1,0 +1,7 @@
+Round 39 traceability audit (CPU-only; V100 occupied by inference services 11450/11451)
+doc refs 15 missing []
+script refs 22: 8 source modules (not scripts): ckpt.py export_v3.py moe_balance.py optim_muon.py v3_moe.py v3_ops.py v3_pretrain.py v3_train_cli.py; all actual scripts/tests exist
+compile ok: __init__.py cuda.py v3_pretrain.py v3_moe.py v3_train_cli.py
+git status: clean (HEAD c1be9f5)
+CPU pytest: test_adamw_parity.py + test_optimizer_parity.py + test_chunked_ce.py -> 8 passed, 1 skipped in 3.26s
+V100: inference servers PIDs 9856 (port 11450, 8046MiB) and 10964 (port 11451, 13694MiB), started 2026-12-21 20:51:22; total used 21.75GiB, free 10.9GiB; not touched.

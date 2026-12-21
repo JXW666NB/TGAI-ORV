@@ -76,3 +76,19 @@
   `tests/test_v3_grad_ckpt_aux.py`（1 passed）；`tests/test_chunked_ce.py` 4 passed。
 - 13 个 V3 相关文件：**77 passed, 1 failed**（`test_schedule_cfg_and_resume_check` 为早先
   已存在的无关失败：schedule max 55 vs 60，见各轮记录）。
+
+## 5. Round 38/39 追加（2026-12-21）
+
+- **Round38**：新增可选 `TG_CE_FAST=1` CUDA CE 路径（默认 off，R36 精确 numpy 路径不变）。
+  V=96000 单算子：N=512 fast loss_rel 3.18e-7 / grad 5.96e-8 / fwd+bwd 0.00341s（numpy 0.7746s，×227）；
+  N=1024 fast loss_rel 9.56e-7 / grad 5.96e-8 / 0.00499s（numpy 1.5228s，×305）。
+  详见 `CE_FAST_OPTION_ROUND38_20261221.md`。fast 仅用于吞吐演练，不用于 strict math 验收。
+- **V100 占用**：2026-12-21 20:51:22 起两个推理服务（`run_tgaigo_server.py`，端口 11450/11451，
+  PID 9856/10964）占用 GPU 21.75 GiB / free 10.9 GiB；本代理未干预。1.5B fast 端到端复测
+  因此未完成（PyT optimizer step0 OOM，`r38_15b_fast_oom_raw.txt`）；等待用户授权窗口。
+- **Round39 可追溯性审计**：验收矩阵中 15 个 `.md` 引用全部存在；22 个 `.py` 名称中 8 个是
+  源码模块（`ckpt.py`/`v3_moe.py` 等，不是脚本路径），其余脚本/测试均存在；
+  5 个核心源码 `py_compile` 通过；`git status` clean；CPU 回归
+  `test_adamw_parity.py + test_optimizer_parity.py + test_chunked_ce.py`: **8 passed, 1 skipped**。
+  审计记录：`parity_20261221/r39_audit_raw.txt`、`r39_summary.json`。
+
