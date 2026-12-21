@@ -212,9 +212,24 @@ def moe_dispatch_orv(x, eids_np, gate, W1, W2, W3, beta1=4.0, beta2=25.0):
         end = int(bounds[e])
         if end > start:
             rows = xs[start:end]                      # 只取该专家的 token
-            # ★ `W1[e]` 本身就是张量（对三维张量取整数下标），不要再包 T.tensor ——
-            #   包了会对张量调 np.ascontiguousarray，报 "setting an array element with a sequence"
-            parts.append(V.situ_glu_orv(rows, W1[e], W2[e], W3[e], beta1, beta2))
+            # ★ Round 31: PyTorch MoEv3 sorted/mask 两路都先 `_pad_to_multiple(seg, 8)`
+            #   （用最后一行重复补齐，算完再 `[:_n]`）。cuBLAS 的 GEMM 会按 M 维度
+            #   选 kernel，m=63 等未对齐尺寸与补齐到 64 后的结果会差 1–2 ulp（实测
+            #   0.0→2.09e-7）。为与 PyTorch 逐位一致，这里做同样的补齐/截断；
+            #   补齐行不进入 loss，梯度只经前 m 行回传，语义相同。
+            m = end - start
+            r = m % 8
+            if r:
+                import numpy as _np
+                from tgai_go.train import indexing as _idx2
+                pad_idx = _np.concatenate([_np.arange(m, dtype=_np.int64),
+                                           _np.full(8 - r, m - 1, dtype=_np.int64)])
+                rows_p = _idx2.index_select(rows, 0, pad_idx)
+                y = V.situ_glu_orv(rows_p, W1[e], W2[e], W3[e], beta1, beta2)
+                y = _idx2.index_select(y, 0, _np.arange(m, dtype=_np.int64))
+            else:
+                y = V.situ_glu_orv(rows, W1[e], W2[e], W3[e], beta1, beta2)
+            parts.append(y)
         start = end
     if not parts:
         return x * 0.0
