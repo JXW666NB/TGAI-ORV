@@ -137,3 +137,5 @@
   - 追加旧 R17 `c3ce7ae` 对照（同一 B4 accum1 命令/数据/seed）：旧 gnorm 4.67874 vs 当前 4.67917（rel 9.1e-5，基本一致）⇒ 当前代码没有把 gnorm 变大，R17 满配置 0.8199 vs 当前 1.019 非当前代码回退；速度回退主要定位到 exact CE：旧 9.30s vs 当前 exact 17.60s(ns32)/15.47s(fp16)，当前 fast 10.12s≈旧 1.09×（旧代码用 pre-R24 CUDA CE；当前 fast 可恢复）。详见 §4。
 
   - **R49 aux-off 闭环**：修 CLI/preset 优先级后 `--z-loss 0 --aux-alpha 0` 生效：gnorm **4.67873876**，与旧 R17 代码 4.67873998 相对差 2.6e-7，而 base 4.67916658；⇒ R17 full gnorm 0.8199 是 R34 修复前 aux/z-loss 上游梯度丢失所致，当前 1.019 含恢复后的 aux 梯度，**不是回退**；CLI override 修复 `_explicit_cli_dests` + `test_preset_cli_override.py` 2 passed。详见 `CONTROLLED_ABLATION_ROUND48_20261221.md` §5。
+
+- **Round50 状态**：用户要求后推理已恢复（ka_loop 6460；11450/11451 5484/5696；11440/11441 5884/1564；四端口 UP，`/v1/models` tgai，冒烟 0.48s）；GPU 21757MiB used。V100 不再用于训练实验。本机全量 pytest 1303 passed/72 skipped/23 既有环境失败。Round48/49 控制变量已在 `CONTROLLED_ABLATION_ROUND48_20261221.md` 记录。

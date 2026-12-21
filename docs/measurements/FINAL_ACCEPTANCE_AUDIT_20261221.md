@@ -35,3 +35,26 @@
   3. **速度**：exact 594s 比旧 241.75s 慢 2.46×（未 profile）；仍比 PyT 生产 56s 慢 ~10.6×（fast ~5.6×）。
   4. **gnorm 1.019 vs 旧 0.8199 / PyT log 0.781** 需同 seed PyT full step0 才能定论。
   5. 推理开机自启项未改；重启会把推理重新拉起（已再次停止）。
+
+## 4. Round 48–50 追加（控制变量消融 + CLI 修复 + 推理恢复）
+
+### 4.1 控制变量实验（Round 48/49，提交 ad708af/d2791c5/a126989）
+- B4 accum1 seq1024 真实数据、同代码/同 batch/seed42：base 两次**逐位一致**（确定性）。
+- **速度回退定位到 exact numpy CE**：旧 R17 `c3ce7ae` 9.30s vs 当前 exact 15.47–17.60s；当前 fast
+  10.12s ≈ 旧 1.09×；fast loss rel 1.31e-6、gnorm 逐位不变。NS fp16 比 fp32 快；vecnorm 开关不影响 gnorm。
+- **gnorm 0.8199 vs 1.019 闭环**：修 CLI 优先级后 `--z-loss 0 --aux-alpha 0` 生效：gnorm 4.67873876，
+  与旧 R17 代码 4.67873998 相对差 2.6e-7，而 base 4.67916658 ⇒ 旧 R17 缺 aux/z-loss 上游梯度（R34 修复前），
+  当前值包含修复后的 aux 梯度，**不是回退**（旧 full 未重跑，避免主机重启）。
+- **CLI 优先级 bug 修复**：`_explicit_cli_dests`，显式 `--z-loss/--aux-alpha/--pad-id` 不再被 preset 覆盖；
+  `tests/test_preset_cli_override.py` 2 passed；V100 同测 2 passed；备份 `v3_pretrain.py.bak_r49_cli_override`。
+
+### 4.2 推理恢复（用户指令「V100重启了，你就恢复啊」）
+- 用户指令后已用 `D:\tgai_orv\ka_loop.py --ensure` 恢复：ka_loop PID 6460；
+  run_tgaigo_server 11450/11451 = 5484/5696；tgai_lb 11440/11441 = 5884/1564。
+- 4 端口 LISTEN，`/v1/models` 均 `tgai`；短问答冒烟 11450/11440 均 0.48s 返回 32 tokens；
+  GPU 21757 MiB used / 10870 MiB free。**推理已恢复运行，V100 不再用于训练实验**。
+- 此前 Round 46 的「推理保持停止、V100 空闲」为当时状态；以本条为准。
+
+### 4.3 回归（Round 50）
+- 本机全量 pytest：**1303 passed, 72 skipped, 23 failed**（57.97s；23 项仍为既有环境问题）。
+- 证据：`r50_local_pytest_raw.txt`。
