@@ -1,0 +1,7 @@
+{
+ "round": 41,
+ "date": "2026-12-21",
+ "summary": "CPU acceptance regression for items 1/4/5/6/9: 10 test files 65 passed, 3 skipped. V100 still occupied by inference services 11450/11451 (PIDs 9856/10964, 21.75GiB used) for a 4th consecutive check; no GPU work. Goal active; final full-config validation and AMP equivalence remain open.",
+ "cpu_tests": "65 passed, 3 skipped",
+ "v100": "occupied by inference 11450/11451, 21.75GiB used / 10.9GiB free"
+}

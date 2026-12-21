@@ -94,3 +94,7 @@
 - **Round40 CPU 回归**：新增 `tests/test_ce_reduction_cpu.py`（CPU `cross_entropy` 的
   `reduction='mean'|'sum'` × ignore × 3 shape：**13 passed**），覆盖 R36 新增的 PyTorch 风格
   reduction API 的 CPU 路径；V100 仍被推理 11450/11451 占用（只读确认，未动）。
+- **Round41 CPU 验收回归**：`test_qk_clip.py`、`test_accum.py`、`test_observability.py`、
+  `test_muon.py`、`test_muon_fp16_semantics.py`、`test_muon_ns_default.py`、`test_muon_ns_numerics.py`、
+  `test_optim_muon.py`、`test_export_guard.py`、`test_clip_accum.py` 共 **65 passed, 3 skipped**（2.60s）。
+  V100 第 4 次只读确认仍被推理 11450/11451 占用（21.75GiB used / 10.9GiB free）；未干预、未做 GPU 实验。
