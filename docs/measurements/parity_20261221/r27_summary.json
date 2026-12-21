@@ -1,0 +1,156 @@
+{
+ "round": 27,
+ "date": "2026-12-21",
+ "summary": "RMSNorm backward aligned to PyTorch vector_norm-RMSNorm autograd formula: dx 4.1-5.9e-8 (was 1.5-2.2e-7), dw 7.7e-8-1.13e-7 (was 2.7-5.0e-7); strict fp32 6-step weights max_rel 1.785e-5 -> 1.438e-5; fp16 boundary flips still dominate",
+ "rmsnorm_backward_after": [
+  {
+   "rows": 128,
+   "d": 1024,
+   "dx": {
+    "max_abs": 1.1920928955078125e-07,
+    "max_rel": 4.134167497227281e-08,
+    "eq": 0.9754486083984375
+   },
+   "dw": {
+    "max_abs": 1.1920928955078125e-06,
+    "max_rel": 1.1309469272191564e-07,
+    "eq": 0.26953125
+   }
+  },
+  {
+   "rows": 2048,
+   "d": 64,
+   "dx": {
+    "max_abs": 1.1920928955078125e-07,
+    "max_rel": 5.023052906949488e-08,
+    "eq": 0.9307022094726562
+   },
+   "dw": {
+    "max_abs": 3.814697265625e-06,
+    "max_rel": 7.732563034323903e-08,
+    "eq": 0.265625
+   }
+  },
+  {
+   "rows": 128,
+   "d": 256,
+   "dx": {
+    "max_abs": 1.1920928955078125e-07,
+    "max_rel": 5.8695068361203084e-08,
+    "eq": 0.957855224609375
+   },
+   "dw": {
+    "max_abs": 1.1920928955078125e-06,
+    "max_rel": 1.1003899658135197e-07,
+    "eq": 0.26953125
+   }
+  },
+  {
+   "rows": 128,
+   "d": 128,
+   "dx": {
+    "max_abs": 1.1920928955078125e-07,
+    "max_rel": 5.5429680401175574e-08,
+    "eq": 0.94464111328125
+   },
+   "dw": {
+    "max_abs": 1.1920928955078125e-06,
+    "max_rel": 1.13043753913189e-07,
+    "eq": 0.25
+   }
+  }
+ ],
+ "csa_multistep_after_bwd": {
+  "A_fp16": {
+   "steps": [
+    {
+     "step": 0,
+     "loss_rel": 3.3692530244212e-08,
+     "gnorm_rel": 5.5373979346333706e-08
+    },
+    {
+     "step": 1,
+     "loss_rel": 1.5366366445583493e-06,
+     "gnorm_rel": 9.342992167385276e-05
+    },
+    {
+     "step": 2,
+     "loss_rel": 4.278355354379308e-06,
+     "gnorm_rel": 0.00015674025537108386
+    },
+    {
+     "step": 3,
+     "loss_rel": 1.008731824026804e-05,
+     "gnorm_rel": 0.001327845223232428
+    },
+    {
+     "step": 4,
+     "loss_rel": 4.989878865560309e-05,
+     "gnorm_rel": 0.0023078011018031305
+    },
+    {
+     "step": 5,
+     "loss_rel": 1.3575046755341057e-05,
+     "gnorm_rel": 0.0034892456168416513
+    }
+   ],
+   "weights": {
+    "max_abs": 0.0025729723274707794,
+    "max_rel": 0.0245098527520895
+   },
+   "muon_state_max_abs": 0.0016937255859375
+  },
+  "B_fp32": {
+   "steps": [
+    {
+     "step": 0,
+     "loss_rel": 3.3692530244212e-08,
+     "gnorm_rel": 5.5373979346333706e-08
+    },
+    {
+     "step": 1,
+     "loss_rel": 2.302300312990888e-08,
+     "gnorm_rel": 1.4625045517091628e-07
+    },
+    {
+     "step": 2,
+     "loss_rel": 9.901168799980528e-08,
+     "gnorm_rel": 2.6086842150209156e-07
+    },
+    {
+     "step": 3,
+     "loss_rel": 3.7258137142392164e-08,
+     "gnorm_rel": 3.4429321267831874e-08
+    },
+    {
+     "step": 4,
+     "loss_rel": 8.73195835172808e-08,
+     "gnorm_rel": 2.610608832716798e-07
+    },
+    {
+     "step": 5,
+     "loss_rel": 9.639960943090011e-08,
+     "gnorm_rel": 2.1508857996289858e-06
+    }
+   ],
+   "weights": {
+    "max_abs": 1.5115365386009216e-06,
+    "max_rel": 1.4383133020601235e-05
+   },
+   "muon_state_max_abs": 1.3560056686401367e-06
+  }
+ },
+ "code_changes": [
+  "cuda.py: rmsnorm_vecnorm_bwd_dx + rmsnorm_vecnorm_bwd_dw + _CudaAPI.rmsnorm_vecnorm_bwd",
+  "v3_ops.py: rmsnorm_orv_fused backward uses rmsnorm_vecnorm_bwd when vecnorm enabled & d%4==0"
+ ],
+ "tests": {
+  "cmd": "pytest -q 13 files",
+  "result": "77 passed, 1 failed (schedule cfg, unrelated)"
+ },
+ "limitations": [
+  "sum reductions still differ from PyTorch by <=1 ulp: dx eq 93-98%, dw eq 25-27%; exact PyTorch AddOps reduce config not fully replicated",
+  "fp16 NS boundary flips still dominate A_fp16; gnorm/weights got worse this run",
+  "hidden residual ~9.4e-7 / qk 9.07e-7 remains"
+ ]
+}

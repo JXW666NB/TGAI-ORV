@@ -690,7 +690,10 @@ def rmsnorm_orv_fused(x, weight, eps=1e-6):
         return out
 
     def bw(g, grads):
-        dx, dw = rt.rmsnorm_bwd(g, x._gpu, weight._gpu, seq, d, e)
+        if _vn and d % 4 == 0 and seq > 0:
+            dx, dw = rt.rmsnorm_vecnorm_bwd(g, x._gpu, weight._gpu, seq, d, e)
+        else:
+            dx, dw = rt.rmsnorm_bwd(g, x._gpu, weight._gpu, seq, d, e)
         if x.requires_grad:
             T._acc(grads, x, dx)
         if weight.requires_grad:

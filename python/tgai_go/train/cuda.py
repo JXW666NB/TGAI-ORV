@@ -4080,11 +4080,141 @@ extern "C" __global__ void rmsnorm_vecnorm_fwd(float* out, const float* x, const
 '''
 
 
+_RMSNORM_VECNORM_BWD_KERNELS = r'''
+/* Round 27: RMSNorm backward matching PyTorch vector_norm-RMSNorm autograd.
+   dx: g1=dy*w; dot=sum_d(g1*x) via AddOps warp plan (float4 if d>128, scalar 4-acc otherwise;
+       plain __fadd_rn, no FMA); warp shfl tree 1..16;
+       gu=dot*(-0.5*rms^3); gnn=gu/d; gn=gnn*(2n); dx=g1*rms + (gn*x)/n.
+   dw: sum_rows dy*(x*rms) with PyTorch sum(dim=0)-like plan: warp per output column,
+       lane accumulates rows stride 32 in 4 accumulators, warp tree; deterministic.
+   rstd computed with the same vector_norm FMA warp plan as forward. */
+extern "C" __global__ void rmsnorm_vecnorm_bwd_dx(const float* dy, const float* x, const float* w,
+                                                   float* dx, float* rstd, int seq, int d, float eps) {
+    const int lane = (int)threadIdx.x;
+    const int row = (int)(blockIdx.x * blockDim.y + threadIdx.y);
+    if (row >= seq) return;
+    const float* r = x + (long long)row * d;
+    const float* g = dy + (long long)row * d;
+    float* o = dx + (long long)row * d;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    if (d > 128) {
+        const int dim0 = d >> 2;
+        for (int idx = lane; idx < dim0; idx += 32) {
+            const int j = 4 * idx;
+            float g1 = __fmul_rn(g[j], w[j]); a0 = __fadd_rn(a0, __fmul_rn(g1, r[j]));
+            g1 = __fmul_rn(g[j+1], w[j+1]); a1 = __fadd_rn(a1, __fmul_rn(g1, r[j+1]));
+            g1 = __fmul_rn(g[j+2], w[j+2]); a2 = __fadd_rn(a2, __fmul_rn(g1, r[j+2]));
+            g1 = __fmul_rn(g[j+3], w[j+3]); a3 = __fadd_rn(a3, __fmul_rn(g1, r[j+3]));
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            int j = lane + i * 32;
+            if (j < d) {
+                float g1 = __fmul_rn(g[j], w[j]);
+                float p = __fmul_rn(g1, r[j]);
+                if (i == 0) a0 = __fadd_rn(a0, p);
+                else if (i == 1) a1 = __fadd_rn(a1, p);
+                else if (i == 2) a2 = __fadd_rn(a2, p);
+                else a3 = __fadd_rn(a3, p);
+            }
+        }
+    }
+    float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+    if (d > 128) {
+        const int dim0 = d >> 2;
+        for (int idx = lane; idx < dim0; idx += 32) {
+            const int j = 4 * idx;
+            b0 = __fmaf_rn(r[j], r[j], b0); b1 = __fmaf_rn(r[j+1], r[j+1], b1);
+            b2 = __fmaf_rn(r[j+2], r[j+2], b2); b3 = __fmaf_rn(r[j+3], r[j+3], b3);
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            int j = lane + i * 32;
+            if (j < d) {
+                float q = r[j];
+                if (i == 0) b0 = __fmaf_rn(q, q, b0);
+                else if (i == 1) b1 = __fmaf_rn(q, q, b1);
+                else if (i == 2) b2 = __fmaf_rn(q, q, b2);
+                else b3 = __fmaf_rn(q, q, b3);
+            }
+        }
+    }
+    float nn = __fadd_rn(__fadd_rn(__fadd_rn(b0, b1), b2), b3);
+    float dot = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    for (int off = 1; off < 32; off <<= 1) {
+        float o1 = __shfl_down_sync(0xffffffffu, nn, off); nn = __fadd_rn(nn, o1);
+        float o2 = __shfl_down_sync(0xffffffffu, dot, off); dot = __fadd_rn(dot, o2);
+    }
+    float n = 0.f, rms = 0.f, gn = 0.f;
+    if (lane == 0) {
+        n = __fsqrt_rn(nn);
+        rms = rsqrtf(__fadd_rn(__fdiv_rn(__fmul_rn(n, n), (float)d), eps));
+        rstd[row] = rms;
+        float t = __fmul_rn(-0.5f, rms);
+        t = __fmul_rn(t, rms);
+        t = __fmul_rn(t, rms);
+        t = __fmul_rn(t, dot);
+        float gnn = __fdiv_rn(t, (float)d);
+        gn = __fmul_rn(gnn, __fmul_rn(2.0f, n));
+    }
+    n = __shfl_sync(0xffffffffu, n, 0);
+    rms = __shfl_sync(0xffffffffu, rms, 0);
+    gn = __shfl_sync(0xffffffffu, gn, 0);
+    for (int i = lane; i < d; i += 32) {
+        float g1 = __fmul_rn(g[i], w[i]);
+        float dxn = __fdiv_rn(__fmul_rn(gn, r[i]), n);
+        o[i] = __fadd_rn(__fmul_rn(g1, rms), dxn);
+    }
+}
+
+extern "C" __global__ void rmsnorm_vecnorm_bwd_dw(const float* dy, const float* x, const float* rstd,
+                                                   float* dw, int seq, int d) {
+    const int lane = (int)threadIdx.x;
+    const int col = (int)(blockIdx.x * blockDim.y + threadIdx.y);
+    if (col >= d) return;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    int idx = 0;
+    while (idx + 96 < seq) {
+        for (int i = 0; i < 4; ++i) {
+            int row = idx + i * 32 + lane;
+            if (row < seq) {
+                float t = __fmul_rn(dy[(long long)row * d + col],
+                                    __fmul_rn(x[(long long)row * d + col], rstd[row]));
+                if (i == 0) a0 = __fadd_rn(a0, t);
+                else if (i == 1) a1 = __fadd_rn(a1, t);
+                else if (i == 2) a2 = __fadd_rn(a2, t);
+                else a3 = __fadd_rn(a3, t);
+            }
+        }
+        idx += 128;
+    }
+    for (int i = 0; i < 4; ++i) {
+        int row = idx + i * 32 + lane;
+        if (row < seq) {
+            float t = __fmul_rn(dy[(long long)row * d + col],
+                                __fmul_rn(x[(long long)row * d + col], rstd[row]));
+            if (i == 0) a0 = __fadd_rn(a0, t);
+            else if (i == 1) a1 = __fadd_rn(a1, t);
+            else if (i == 2) a2 = __fadd_rn(a2, t);
+            else a3 = __fadd_rn(a3, t);
+        }
+    }
+    float v = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    for (int off = 1; off < 32; off <<= 1) {
+        float other = __shfl_down_sync(0xffffffffu, v, off);
+        v = __fadd_rn(v, other);
+    }
+    if (lane == 0) dw[col] = v;
+}
+'''
+
+
 def _device_source():
     return (_CE_AND_HELPERS + "\n" + _M2_KERNELS + "\n" + _M3_KERNELS + "\n"
             + _M5_KERNELS + "\n" + _MOE_KERNELS + "\n" + _CAT_KERNELS + "\n"
             + _FP16_KERNELS + "\n" + _FUSED_KERNELS + "\n" + _VEC4_KERNELS
-            + "\n" + _RMSNORM_VECNORM_KERNELS)
+            + "\n" + _RMSNORM_VECNORM_KERNELS
+            + "\n" + _RMSNORM_VECNORM_BWD_KERNELS)
 
 
 # Adafactor 扁平内核里每个线程处理几个元素。**必须等于 CUDA 源码里的 `ADA_PER`**
@@ -10054,6 +10184,36 @@ class CudaRuntime:
                 (seq, ctypes.c_int), (d, ctypes.c_int), (float(eps), ctypes.c_float),
             ])
         return out
+
+    def rmsnorm_vecnorm_bwd(self, dy, x, w, seq, d, eps):
+        """Round 27: RMSNorm backward matching PyTorch vector_norm-RMSNorm autograd.
+        Returns (dx, dw); requires d % 4 == 0 (caller falls back otherwise)."""
+        seq, d = int(seq), int(d)
+        dx = self.empty(x.shape, dtype=np.float32)
+        dw = self.zeros(w.shape, dtype=np.float32)
+        if seq and d:
+            rstd = self._rms_rstd_scratch(seq)
+            bh = 1 << (seq.bit_length() - 1)
+            if bh > 16:
+                bh = 16
+            if bh < 1:
+                bh = 1
+            grid = ((seq + bh - 1) // bh, 1, 1)
+            self.launch("rmsnorm_vecnorm_bwd_dx", grid, (32, bh, 1), [
+                self._ptr(dy), self._ptr(x), self._ptr(w), self._ptr(dx), self._ptr(rstd),
+                (seq, ctypes.c_int), (d, ctypes.c_int), (float(eps), ctypes.c_float),
+            ])
+            bhc = 1 << (d.bit_length() - 1)
+            if bhc > 16:
+                bhc = 16
+            if bhc < 1:
+                bhc = 1
+            grid2 = ((d + bhc - 1) // bhc, 1, 1)
+            self.launch("rmsnorm_vecnorm_bwd_dw", grid2, (32, bhc, 1), [
+                self._ptr(dy), self._ptr(x), self._ptr(rstd), self._ptr(dw),
+                (seq, ctypes.c_int), (d, ctypes.c_int),
+            ])
+        return dx, dw
 
     def rmsnorm_bwd_det(self, dy, x, w, seq, d, eps, dw_out):
         """确定性 rmsnorm 反向：返回 dx，把 dw 写进 dw_out（按列升序累加，可复现）。"""
