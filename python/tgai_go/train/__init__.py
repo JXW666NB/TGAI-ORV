@@ -3872,6 +3872,44 @@ def _log_softmax_cuda(x, axis):
     return out
 
 
+def _cross_entropy_cuda_numpy(logits, target):
+    """小/中规模 CUDA CE：CPU numpy fp32 公式，对齐 PyTorch F.cross_entropy。
+
+    2026-12-21 Round 23：全模型 loss 残差主因是原 CUDA CE（exp32_bits/log32_bits +
+    串行均值）与 PyTorch CE 差 ~1.5e-6 rel。改用 fp32 numpy 公式（m=max; ex=exp(x-m);
+    s=sum(ex); lse=m+log(s); loss=mean(lse - x[t])）：
+      * d1024 全模型 loss_rel 1.52e-6 → 3.82e-8（实测）；
+      * 1.5B 低负载 loss_ce 与 PyTorch 逐位相同；loss_total_rel 4.56e-9；
+      * 梯度用同一 ex/s 的 (p-onehot)/N，与 PyTorch CE 同公式。
+    只用于 N*V <= 32M（d1024/1.5B 低负载对拍）；更大规模仍走旧 CUDA 快路（待后续对齐）。
+    """
+    rt = _cuda()
+    lg = np.asarray(rt.d2h(logits._gpu), np.float32)
+    tg = np.asarray(target, np.int64).reshape(-1)
+    n, v = int(lg.shape[0]), int(lg.shape[1])
+    rows = np.arange(n)
+    m = lg.max(axis=1, keepdims=True)                       # (n,1)
+    ex = np.exp((lg - m).astype(np.float32)).astype(np.float32)
+    s = ex.sum(axis=1, keepdims=True, dtype=np.float32)     # (n,1)
+    lse = (m + np.log(s)).reshape(-1)                       # (n,)
+    terms = (lse - lg[rows, tg]).astype(np.float32)
+    val = np.mean(terms, dtype=np.float32)
+    out = Tensor(np.asarray(val, np.float32), requires_grad=logits.requires_grad,
+                 _parents=(logits,), device=logits.device)
+
+    def bw(g, grads):
+        if not logits.requires_grad:
+            return
+        scale = float(np.asarray(g).reshape(-1)[0])
+        p = (ex / s).astype(np.float32)
+        p[rows, tg] = (p[rows, tg] - np.float32(1.0)).astype(np.float32)
+        dl = (p * np.float32(scale / float(n))).astype(np.float32)
+        _acc(grads, logits, rt.h2d(np.ascontiguousarray(dl)))
+
+    out._backward = bw
+    return out
+
+
 def _cross_entropy_cuda(logits, target, ignore_index):
     """GPU 上的 mean CE。语义与 ce_fwd/ce_bwd 一致，不含 ignore_index。"""
     tgt = _as_index_array(target).reshape(-1)
@@ -3882,6 +3920,9 @@ def _cross_entropy_cuda(logits, target, ignore_index):
         return _cross_entropy_cuda_ignore(logits, tgt, ignore_index)
     if np.any((tgt < 0) | (tgt >= v)):
         raise ValueError("cross_entropy 目标越界，合法范围是 [0, %d)" % v + HINT_CE + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
+    # 2026-12-21 Round 23: <=32M 元素走 fp32 numpy CE（对齐 PyTorch；见 _cross_entropy_cuda_numpy）
+    if int(n) * int(v) <= 32000000:
+        return _cross_entropy_cuda_numpy(logits, tgt)
     rt = _cuda()
     tgt_buf = rt.h2d(tgt, dtype=np.int32, cache_slot="ce_tgt")
     loss_buf = rt.ce_fwd(logits._gpu, tgt_buf, n, v)

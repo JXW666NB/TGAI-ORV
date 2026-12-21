@@ -1,0 +1,143 @@
+{
+ "round": 23,
+ "date": "2026-12-21",
+ "summary": "Full-model loss residual root cause = CUDA CE; numpy fp32 CE fixed; d1024 loss_rel 1.5247e-6 -> 3.817e-8; 1.5B loss_ce bitwise equal; loss_total_rel 4.565e-9",
+ "ce_probe_after": {
+  "1.0": {
+   "orv": 7.349383354187012,
+   "pyt": 7.349383354187012,
+   "rel": 0.0
+  },
+  "5.0": {
+   "orv": 16.504154205322266,
+   "pyt": 16.504152297973633,
+   "rel": 1.1556780368820778e-07
+  },
+  "10.0": {
+   "orv": 30.468069076538086,
+   "pyt": 30.468069076538086,
+   "rel": 0.0
+  }
+ },
+ "bounds_before_fix": {
+  "pyt_total": 7.056791512994096,
+  "base": {
+   "total": 7.056802272796631,
+   "rel": 1.5247442857513367e-06,
+   "aux": 0.0007774520199745893
+  },
+  "rope_pyt_tables": {
+   "total": 7.056802272796631,
+   "rel": 1.5247442857513367e-06,
+   "aux": 0.0007774519617669284
+  },
+  "rope_pyt+sdpa+softmax_torch": {
+   "total": 7.056802272796631,
+   "rel": 1.5247442857513367e-06,
+   "aux": 0.0007774520199745893
+  },
+  "ce_torch_only": {
+   "total": 7.05679178237915,
+   "rel": 3.8173871824255004e-08,
+   "aux": 0.0007774520199745893
+  },
+  "ce_numpy32_only": {
+   "total": 7.056791305541992,
+   "rel": 2.939751062697598e-08,
+   "aux": 0.0007774520199745893
+  }
+ },
+ "d1024_ablation_after_ce": {
+  "B_base": {
+   "loss_rel": 3.817387440371647e-08,
+   "qk_max_rel": 6.46114131086506e-07,
+   "loss_abs": 2.6938505470752716e-07
+  },
+  "B_no_attnres": {
+   "loss_rel": 1.3485105456735164e-08,
+   "qk_max_rel": 7.698713488935027e-07,
+   "loss_abs": 9.685754776000977e-08
+  },
+  "B_no_hetero": {
+   "loss_rel": 1.2720160685733457e-07,
+   "qk_max_rel": 6.575891120519373e-07,
+   "loss_abs": 8.974457159638405e-07
+  }
+ },
+ "fwd_15b_after_ce": {
+  "loss_ce_rel": 0.0,
+  "loss_total_rel": 4.5647347235432e-09,
+  "aux_rel": 6.705330945967304e-08,
+  "qk": {
+   "max_abs": 4.76837158203125e-05,
+   "max_rel": 1.4173970157571603e-06
+  }
+ },
+ "fwd_15b_values": {
+  "pyt_fp32": {
+   "loss_ce": 11.805704116821289,
+   "loss_total": 11.833482688292861,
+   "aux": 0.027778571471571922,
+   "sec": 0.39063501358032227,
+   "peak_alloc_mb": 6077.2021484375
+  },
+  "orv_fp32": {
+   "loss_ce": 11.805704116821289,
+   "loss_total": 11.83348274230957,
+   "aux": 0.02777857333421707,
+   "sec": 0.9063100814819336
+  }
+ },
+ "layer_residual_before_ce_fix": [
+  {
+   "layer": 0,
+   "h_attn": 0.0,
+   "a": 3.53137e-07,
+   "newp": 3.48979e-07,
+   "h_mlp": 3.48979e-07,
+   "m": 6.49853e-07,
+   "xnew": 6.45795e-07
+  },
+  {
+   "layer": 1,
+   "h_attn": 6.45795e-07,
+   "a": 5.42159e-07,
+   "newp": 6.46127e-07,
+   "h_mlp": 6.47078e-07,
+   "m": 1.018982e-06,
+   "xnew": 8.55032e-07
+  },
+  {
+   "layer": 2,
+   "h_attn": 7.54797e-07,
+   "a": 5.88396e-07,
+   "newp": 8.51687e-07,
+   "h_mlp": 7.56426e-07,
+   "m": 1.165749e-06,
+   "xnew": 9.64768e-07
+  },
+  {
+   "layer": 3,
+   "h_attn": 8.30328e-07,
+   "a": 6.58389e-07,
+   "newp": 9.63567e-07,
+   "h_mlp": 9.1316e-07,
+   "m": 1.366017e-06,
+   "xnew": 1.073131e-06
+  }
+ ],
+ "code_changes": [
+  "python/tgai_go/train/__init__.py: _cross_entropy_cuda_numpy + dispatch N*V<=32M"
+ ],
+ "tests": {
+  "cmd": "pytest -q tests/test_chunked_ce.py tests/test_v3_pretrain.py",
+  "result": "27 passed, 1 failed (test_schedule_cfg_and_resume_check — _sched_cfg extra keys; unrelated)"
+ },
+ "limitations": [
+  "N*V<=32M only; full B4*1024*96000=393M still old CUDA CE",
+  "ignore_index path still old CUDA CE",
+  "CE backward new formula not yet cross-checked with PyTorch backward",
+  "qk_max_rel still 1.417e-6",
+  "1.5B low-load forward only; WHEA full-load risk"
+ ]
+}
