@@ -4266,7 +4266,8 @@ extern "C" __global__ void rmsnorm_vecnorm_bwd_dx(const float* dy, const float* 
     if (active) {
         for (int i = lane; i < d; i += bw) {
             float g1 = __fmul_rn(g[i], w[i]);
-            float dxn = __fmul_rn(gn, __fdiv_rn(r[i], n));
+            /* Round 43: zero-norm rows (pad embedding=0) -> n==0, gn=gnn*2n=0; avoid 0/0 NaN in r/n. */
+            float dxn = (n > 0.0f) ? __fmul_rn(gn, __fdiv_rn(r[i], n)) : 0.0f;
             o[i] = __fadd_rn(__fmul_rn(g1, rms), dxn);
         }
     }

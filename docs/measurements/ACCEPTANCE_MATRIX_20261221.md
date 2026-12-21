@@ -101,3 +101,16 @@
 - **Round42 最终验收清单**：新增 `FINAL_VALIDATION_CHECKLIST_20261221.md`（V100 空闲后的
   复跑命令/期望数字/AMP 口径/回归清单/风险）；V100 第 5 次只读确认仍被推理 11450/11451 占用，
   未动服务，未做 GPU 实验。
+## 6. Round 43（用户授权停推理后，V100 最终验证）
+
+- 用户授权后已停止推理（ka_loop 6864、11450/11451、11440/11441），V100 空闲（10 MiB used）。
+- **修复真实数据 pad 行 NaN**：pad id 256 嵌入行=0 → RMSNorm vector_norm 反向 `r[i]/n` n=0 → 0/0 NaN；
+  `cuda.py rmsnorm_vecnorm_bwd_dx` 加 n>0 分支；`tests/test_rmsnorm_zero_row.py` 3 passed。
+  详见 `RMSNORM_ZERO_PAD_ROUND43_20261221.md`。
+- **满配置 B4×48/seq1024 step0 成功**（exact，amp off，ce_chunk512，grad_ckpt，NS/state fp16）：
+  loss 11.700330，gnorm 1.01943，QKmax 41.331，n_valid 4085，**594.49s**，330.7 tok/s，
+  pool live 18.047GiB，nvidia peak 32555MiB；本轮无 MCE。
+  旧 R17：241.75s/813.3 tok/s/gnorm 0.8199/pool 23.55GiB（速度回退与 gnorm 差待 profile / PyT 对拍）。
+- **seq1024 2-step 复核**：exact step1 total 逐位、gnorm rel 8.2e-7；2 步权重 max_rel 1.645e-3
+  （PyT run-to-run 变化 8e-4~1.7e-3）；`TG_CE_FAST=1` 端到端成功：loss total rel 1.95e-6/1.74e-6，
+  ORV fwd+bwd 1.31/1.17s（exact 3.28/3.14s，PyT 1.09/0.73s），权重 max_rel 6.34e-4。
