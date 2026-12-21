@@ -1,0 +1,31 @@
+{
+ "round": 46,
+ "date": "2026-12-21",
+ "summary": "After V100 reboot at 22:24:57, inference auto-restarted at 22:26:04 via ka_loop (PID 7776; servers 11450/11451 PID 2340/9604, LBs 11440/11441 PID 11100/9716). Stopped again per user instruction (ka_loop first, then servers/LBs); GPU now 10MiB used / 32617 free, no inference processes. V100 post-fix regression: 9 files 43 passed (rmsnorm zero-row/v3 rmsnorm/chunked_ce/adamw_cuda_exact/v3_grad_ckpt_aux/ckpt_parallel_calls/grad_ckpt_layers/checkpoint_grad/ce_reduction_cpu); 13-file suite 77 passed 1 known unrelated fail (schedule cfg). vecnorm on/off gnorm attribution OOMed due auto-restarted inference; not completed. Boot auto-start mechanism not modified.",
+ "tests_v100": {
+  "targeted_9_files": "43 passed",
+  "13_files": "77 passed, 1 known unrelated failed"
+ },
+ "autostart": {
+  "ka_loop_pid": 7776,
+  "servers": [
+   2340,
+   9604
+  ],
+  "lbs": [
+   11100,
+   9716
+  ],
+  "started": "2026-12-21 22:26:04"
+ },
+ "after_stop": {
+  "gpu_used_mib": 10,
+  "gpu_free_mib": 32617
+ },
+ "open": [
+  "full-config multi-step hardware unstable",
+  "speed profile",
+  "same-seed PyT full step0 gnorm",
+  "AMP policy"
+ ]
+}

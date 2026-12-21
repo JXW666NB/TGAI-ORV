@@ -127,3 +127,7 @@
   （旧 12/16、11/23 WHEA 仍在）。与 R17 满配置多步 MCE 同类，硬件间歇不稳定；未重试。
   重启后 V100 空闲（9MiB used），推理保持停止，diag 清理。满配置多步仍为硬件阻塞项；
   step0 exact+fast 均已成功。详见 `ROUND45_FULL_2STEP_HOST_REBOOT_20261221.md`。
+
+- **Round46**：V100 重启后 `ka_loop` 于 22:26:04 自动拉起推理（再次占用 21.75GiB）；已按用户要求再次停止，GPU 10MiB free。
+  zero-row 修复后 V100 回归：9 文件 43 passed；13 文件 77 passed/1 known unrelated failed。
+  详见 `ROUND46_FINAL_TESTS_AND_AUTOSTART_20261221.md`。
