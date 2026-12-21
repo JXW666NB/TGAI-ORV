@@ -1241,7 +1241,13 @@ def _chunked_ce(xh, target, head, chunk):
     if chunk <= 0 or chunk >= rows or nvalid <= 0:
         logits = xh @ head.transpose(0, 1)
         return T.functional.cross_entropy(logits, target, ignore_index=IGNORE_INDEX)
-    inv = 1.0 / float(nvalid)
+    # ★ Round 36: PyTorch model_v3.py ce_chunk 分支逐字语义：
+    #     for chunk: tot = tot + F.cross_entropy(logits_chunk, labels_chunk,
+    #                                             ignore_index=-100, reduction='sum')
+    #     loss = tot / max(1, nvalid)
+    #   旧实现用每块 mean * (nc/nvalid) 再相加（每块先除再乘，舍入顺序不同）；
+    #   改为 per-chunk sum（PyTorch nll sum kernel，按 nthreads(nframe) 串行线程累加），
+    #   所有 chunk sum 依次 fp32 相加，最后做一次 true division。
     loss = None
     for s in range(0, rows, chunk):
         e = min(rows, s + chunk)
@@ -1251,27 +1257,16 @@ def _chunked_ce(xh, target, head, chunk):
             continue
         xc = xh[s:e]
 
-        # ★ `head.transpose(0, 1)` 必须**在块内**、且每块各自一份：
-        #   放到块外共用同一个转置视图节点时，两个块的反向会共用同一条
-        #   (headT → head) 边 —— 实测第 2 个块的反向把第 1 个块的 head 梯度**覆盖**掉，
-        #   gnorm 变成 15.3866 → 10.759（≈ 15.3866/√2，正好是"少一半"的特征）。
         def _one(xin, tc=tc):
             return T.functional.cross_entropy(
-                xin @ head.transpose(0, 1), tc, ignore_index=IGNORE_INDEX)
+                xin @ head.transpose(0, 1), tc, ignore_index=IGNORE_INDEX, reduction='sum')
 
-        # ★★ 2026-11-21：这里**可以**用 `_checkpoint_layer` —— 但前提是那个多次并列调用的
-        #   梯度 bug 已修（见 `v3_train_cli._checkpoint_layer` 的 2026-11-21 段）。
-        #   修之前的实测（留档，别再踩）：
-        #       chunk=128（4 块，不重算）gnorm 逐位相同；chunk=256 d=1.49e-06
-        #       套上 `_checkpoint_layer` 就变 gnorm ≈ base/√k（2 块 15.3866→10.7590，
-        #       4 块 →7.28，8 块 →5.12）= k 个块只有 1 个的梯度活下来。
-        #   修好后（同一套测量）：chunk=64/128/256 的 gnorm d ≤ 5.7e-06、loss d ≤ 6.7e-06。
-        part = CLI._checkpoint_layer(_one, xc) * (float(nc) * inv)
+        part = CLI._checkpoint_layer(_one, xc)
         loss = part if loss is None else loss + part
     if loss is None:                       # 理论上到不了（nvalid>0 已判过）
         logits = xh @ head.transpose(0, 1)
         return T.functional.cross_entropy(logits, target, ignore_index=IGNORE_INDEX)
-    return loss
+    return loss / float(max(1, nvalid))
 
 
 def _overlap_order(P, params):

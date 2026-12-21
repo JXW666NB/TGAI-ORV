@@ -3350,17 +3350,19 @@ class _Functional:
         return total
 
     @staticmethod
-    def cross_entropy(logits: Tensor, target, ignore_index=-100):
+    def cross_entropy(logits: Tensor, target, ignore_index=-100, reduction='mean'):
 
         if isinstance(target, Tensor):
             target = target.to_numpy()
-        """logits [N,V]，target [N]（int）。返回标量 loss（mean）。"""
+        """logits [N,V]，target [N]（int）。reduction: 'mean'（默认，PyTorch F.cross_entropy）|'sum'。"""
+        if reduction not in ("mean", "sum"):
+            raise ValueError("cross_entropy reduction 仅支持 'mean'|'sum'，收到 %r" % (reduction,))
         if getattr(logits, "device", "cpu") == "cuda":
-            return _cross_entropy_cuda(logits, target, ignore_index)
-        return _Functional._cross_entropy_cpu(logits, target, ignore_index)
+            return _cross_entropy_cuda(logits, target, ignore_index, reduction=reduction)
+        return _Functional._cross_entropy_cpu(logits, target, ignore_index, reduction=reduction)
 
     @staticmethod
-    def _cross_entropy_cpu(logits, target, ignore_index=-100):
+    def _cross_entropy_cpu(logits, target, ignore_index=-100, reduction='mean'):
         n, v = logits.shape
         tgt = _as_index_array(target).reshape(-1)
         if np.any(tgt == ignore_index):
@@ -3369,9 +3371,14 @@ class _Functional:
             # ★ 先把 ignore 位置换成合法索引 0，否则 lp[arange, -100] 会越界
             safe = np.where(mask, tgt, 0)
             picked = lp[np.arange(n), safe]
-            return (picked * Tensor(mask.astype(np.float32))).sum() * (
-                -1.0 / _builtin_max(1, mask.sum()))
-        return _cross_entropy_fused(logits, tgt)
+            ssum = (picked * Tensor(mask.astype(np.float32))).sum() * -1.0
+            if reduction == 'sum':
+                return ssum
+            return ssum * (1.0 / _builtin_max(1, int(mask.sum())))
+        mean_val = _cross_entropy_fused(logits, tgt)
+        if reduction == 'sum':
+            return mean_val * n
+        return mean_val
 
 
 functional = _Functional()
@@ -3913,7 +3920,7 @@ def _log_softmax_cuda(x, axis):
     return out
 
 
-def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256):
+def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256, reduction='mean'):
     """CUDA cross-entropy：分块 numpy fp32 + PyTorch 2.6 NLL 的 32 线程归约顺序。
 
     2026-12-21 Round 24（参考 PyTorch v2.6.0 源码）：
@@ -3934,7 +3941,17 @@ def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256):
     if n == 0:
         return Tensor(np.asarray(0.0, np.float32), requires_grad=logits.requires_grad,
                       _parents=(logits,), device=logits.device)
-    chunk = 32 if int(chunk) < 32 else (int(chunk) // 32) * 32   # 32 的倍数（不用 max：ORV 的 max 是张量 API）
+    # Round 36: nll_loss_threads(nframe) = clamp(1 << round(log2(nframe/16)), 32, 1024)
+    import math as _math
+    _x = float(n) / 16.0
+    _e = int(_math.floor(_math.log2(_x) + 0.5)) if _x > 0 else 0
+    nt = 1073741824 if _e >= 30 else (1 << (_e if _e > 0 else 0))
+    nt = 32 if nt < 32 else (1024 if nt > 1024 else nt)
+    chunk = int(chunk)
+    if chunk < nt:
+        chunk = nt
+    else:
+        chunk = (chunk // nt) * nt
     valid = (tgt != ignore_index)
     nvalid = int(valid.sum())
     if nvalid == 0:
@@ -3945,7 +3962,7 @@ def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256):
             return
         out._backward = bw_noop
         return out
-    acc = np.zeros(32, np.float32)
+    acc = np.zeros(nt, np.float32)
     for s0 in range(0, n, chunk):
         s1 = n if s0 + chunk > n else s0 + chunk; r = s1 - s0
         lg = np.asarray(rt.d2h(rt.sub_view(logits._gpu, (r, v), s0 * v)), np.float32)
@@ -3957,15 +3974,18 @@ def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256):
         safe = np.where(mk, tg, 0)
         terms = (lse - lg[rows, safe]).astype(np.float32)
         terms = np.where(mk, terms, np.float32(0.0)).astype(np.float32)
-        k = (r + 31) // 32
-        mat = np.zeros((k, 32), np.float32)
+        k = (r + nt - 1) // nt
+        mat = np.zeros((k, nt), np.float32)
         mat.reshape(-1)[:r] = terms
         for j in range(k):
             acc = (acc + mat[j]).astype(np.float32)
     total = np.float32(0.0)
-    for i in range(32):
+    for i in range(nt):
         total = np.float32(total + acc[i])
-    val = np.float32(total / np.float32(nvalid))
+    if reduction == 'sum':
+        val = total
+    else:
+        val = np.float32(total / np.float32(nvalid))
     out = Tensor(np.asarray(val, np.float32), requires_grad=logits.requires_grad,
                  _parents=(logits,), device=logits.device)
 
@@ -3990,7 +4010,10 @@ def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256):
             vi = np.flatnonzero(mk)
             p[vi, tg[vi]] = (p[vi, tg[vi]] - np.float32(1.0)).astype(np.float32)
             p[~mk] = np.float32(0.0)
-            dl = (p * np.float32(scale / float(nvalid))).astype(np.float32)
+            if reduction == 'sum':
+                dl = (p * np.float32(scale)).astype(np.float32)
+            else:
+                dl = (p * np.float32(scale / float(nvalid))).astype(np.float32)
             rt.copy_h2d_into(rt.sub_view(dl_gpu, (r, v), s0 * v), dl)
         _acc(grads, logits, dl_gpu)
 
@@ -3998,17 +4021,19 @@ def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256):
     return out
 
 
-def _cross_entropy_cuda(logits, target, ignore_index):
+def _cross_entropy_cuda(logits, target, ignore_index, reduction='mean'):
     """GPU 上的 mean CE。语义与 ce_fwd/ce_bwd 一致，不含 ignore_index。"""
     tgt = _as_index_array(target).reshape(-1)
     n, v = logits.shape
     if tgt.shape != (n,):
         raise ValueError("cross_entropy 目标长度 %s != N=%d" % (tgt.shape, n) + "。修法：检查上面给出的形状：左边最后一维要等于右边倒数第二维；需要广播时先 reshape")
+    if reduction not in ('mean', 'sum'):
+        raise ValueError("cross_entropy reduction 仅支持 'mean'|'sum'")
     if np.any(tgt == ignore_index):
-        return _cross_entropy_cuda_numpy(logits, tgt, ignore_index)
+        return _cross_entropy_cuda_numpy(logits, tgt, ignore_index, reduction=reduction)
     if np.any((tgt < 0) | (tgt >= v)):
         raise ValueError("cross_entropy 目标越界，合法范围是 [0, %d)" % v + HINT_CE + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
-    return _cross_entropy_cuda_numpy(logits, tgt, -100)
+    return _cross_entropy_cuda_numpy(logits, tgt, -100, reduction=reduction)
 
 
 _CE_SEL_CACHE = {}
