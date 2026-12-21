@@ -1,0 +1,215 @@
+{
+ "round": 35,
+ "date": "2026-12-21",
+ "summary": "1.5B save_v3_1_5b low-load 2-step parity with production grad_ckpt=1 and PyT sorted (strict fp32 NS/state): step0 loss_total bitwise; step1 total rel 8.18e-8, aux bitwise; gnorm rel 9.16e-7 / 1.70e-6; 2-step weights max_abs 1.736e-4/max_rel 1.566e-3 (similar to no-ckpt Round33), embed drift 1.566e-3 from AdamW-amplified upstream grads; validates Round34 aux-ckpt fix at 1.5B production path. PyT peak 18.88GB (grad_ckpt on, low-load).",
+ "result": {
+  "steps": 2,
+  "seq": 128,
+  "batch": 1,
+  "ns_dtype": "fp32",
+  "state_dtype": "fp32",
+  "grad_ckpt": true,
+  "pyt_steps": [
+   {
+    "step": 0,
+    "lr": 0.00052,
+    "loss_ce": 11.805704116821289,
+    "aux": 0.027778571471571922,
+    "loss_total": 11.83348274230957,
+    "gnorm": 24.398197174072266,
+    "t_fb": 1.0469532012939453,
+    "t_opt": 3.7502481937408447
+   },
+   {
+    "step": 1,
+    "lr": 0.00052,
+    "loss_ce": 11.623887062072754,
+    "aux": 0.027687815949320793,
+    "loss_total": 11.651575088500977,
+    "gnorm": 23.126317977905273,
+    "t_fb": 0.6875452995300293,
+    "t_opt": 3.6252400875091553
+   }
+  ],
+  "orv_steps": [
+   {
+    "step": 0,
+    "lr": 0.00052,
+    "loss_total": 11.83348274230957,
+    "aux": 0.02777857333421707,
+    "loss_ce": 11.805704168975353,
+    "gnorm": 24.39817483047848,
+    "t_fb": 0.8906838893890381,
+    "t_opt": 4.2346532344818115
+   },
+   {
+    "step": 1,
+    "lr": 0.00052,
+    "loss_total": 11.65157413482666,
+    "aux": 0.027687815949320793,
+    "loss_ce": 11.62388631887734,
+    "gnorm": 23.126278733648572,
+    "t_fb": 0.7031729221343994,
+    "t_opt": 4.21902871131897
+   }
+  ],
+  "weights": {
+   "n": 1090,
+   "missing": [],
+   "max_abs": 0.00017363391816616058,
+   "max_rel": 0.0015661026118323207,
+   "mean_eq_frac": 0.14777329729933145,
+   "worst": [
+    {
+     "name": "embed.weight",
+     "max_abs": 0.00017363391816616058,
+     "max_rel": 0.0015661026118323207,
+     "eq_frac": 0.32512624104817706
+    },
+    {
+     "name": "layers.10.attn_res.w_mlp",
+     "max_abs": 4.002824425697327e-06,
+     "max_rel": 6.202852819114923e-05,
+     "eq_frac": 0.2109375
+    },
+    {
+     "name": "layers.4.attn_res.w_attn",
+     "max_abs": 3.915280103683472e-06,
+     "max_rel": 6.065014167688787e-05,
+     "eq_frac": 0.2236328125
+    },
+    {
+     "name": "layers.15.ffn.shared_experts.w3.weight",
+     "max_abs": 4.691188223659992e-06,
+     "max_rel": 4.74565131298732e-05,
+     "eq_frac": 0.006661635178786058
+    },
+    {
+     "name": "layers.13.attn_res.w_attn",
+     "max_abs": 2.635642886161804e-06,
+     "max_rel": 4.3764237489085644e-05,
+     "eq_frac": 0.193359375
+    },
+    {
+     "name": "layers.14.attn_res.w_mlp",
+     "max_abs": 2.2978056222200394e-06,
+     "max_rel": 3.865916369250044e-05,
+     "eq_frac": 0.2158203125
+    },
+    {
+     "name": "layers.13.attn.csa_gate",
+     "max_abs": 1.0622898116707802e-08,
+     "max_rel": 3.8404316001106054e-05,
+     "eq_frac": 0.0
+    },
+    {
+     "name": "layers.0.attn.q_proj.weight",
+     "max_abs": 2.7138739824295044e-06,
+     "max_rel": 2.7744477847591043e-05,
+     "eq_frac": 0.007401466369628906
+    },
+    {
+     "name": "layers.12.attn_res.w_attn",
+     "max_abs": 1.621432602405548e-06,
+     "max_rel": 2.5530018319841474e-05,
+     "eq_frac": 0.1875
+    },
+    {
+     "name": "layers.6.attn.k_down.weight",
+     "max_abs": 1.991167664527893e-06,
+     "max_rel": 2.227253389719408e-05,
+     "eq_frac": 0.00238037109375
+    },
+    {
+     "name": "layers.3.attn_res.w_attn",
+     "max_abs": 1.5641562640666962e-06,
+     "max_rel": 2.12633894989267e-05,
+     "eq_frac": 0.23046875
+    },
+    {
+     "name": "layers.14.ffn.shared_experts.w3.weight",
+     "max_abs": 2.0137522369623184e-06,
+     "max_rel": 1.979750049940776e-05,
+     "eq_frac": 0.006830655611478365
+    }
+   ],
+   "cats": {
+    "embed": {
+     "n": 1,
+     "max_abs": 0.00017363391816616058,
+     "max_rel": 0.0015661026118323207,
+     "mean_eq_frac": 0.32512624104817706
+    },
+    "norm": {
+     "n": 33,
+     "max_abs": 1.4662742614746094e-05,
+     "max_rel": 1.4649029253632762e-05,
+     "mean_eq_frac": 0.9440991950757576
+    },
+    "ffn": {
+     "n": 848,
+     "max_abs": 4.691188223659992e-06,
+     "max_rel": 4.74565131298732e-05,
+     "mean_eq_frac": 0.04467079705181596
+    },
+    "attn": {
+     "n": 144,
+     "max_abs": 2.7138739824295044e-06,
+     "max_rel": 3.8404316001106054e-05,
+     "mean_eq_frac": 0.3589798874325223
+    },
+    "attn_res": {
+     "n": 64,
+     "max_abs": 4.002824425697327e-06,
+     "max_rel": 6.202852819114923e-05,
+     "mean_eq_frac": 0.6252899169921875
+    }
+   },
+   "embed_info": {
+    "shape": [
+     96000,
+     1024
+    ],
+    "rows_diff": 96000,
+    "top_rows": [
+     22,
+     125,
+     15,
+     74,
+     241,
+     118,
+     168,
+     246
+    ],
+    "top_row_maxabs": [
+     0.00017363391816616058,
+     6.776675581932068e-05,
+     5.3355470299720764e-05,
+     2.2448599338531494e-05,
+     1.749582588672638e-05,
+     1.5059486031532288e-05,
+     9.32253897190094e-06,
+     8.607283234596252e-06
+    ],
+    "touched_rows": 159,
+    "touched_row_maxabs": 0.00017363391816616058,
+    "pad_row_maxabs": 5.3085386753082275e-08
+   }
+  },
+  "peak_mb": {
+   "pyt": 18882.9189453125,
+   "orv": 16.25
+  },
+  "timing": {
+   "build_pyt": 14.43845510482788,
+   "map_orv": 25.56417441368103,
+   "save_final_w": 1.984499216079712
+  }
+ },
+ "notes": [
+  "PyT gradient_checkpointing=True; ORV cfg grad_ckpt=True grad_ckpt_layers=0",
+  "step0 total bitwise; step1 loss_ce rel ~6.4e-8, aux bitwise",
+  "no extra ckpt error after Round34 fix; remaining embed drift from upstream grad diffs",
+  "peak pyt 18.88GB similar to no-ckpt (optimizer state dominates at seq128); ORV own-pool peak not measured"
+ ]
+}
