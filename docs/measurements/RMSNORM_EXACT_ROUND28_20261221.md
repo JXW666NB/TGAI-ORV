@@ -147,6 +147,10 @@ forward 与 dx 都按 `(bw,bh)` 启动；partial rows 用 `active` 掩码保证 
 - 1.5B 低负载前向（`r28_15b_fwd_after_raw.txt`）：ORV loss_ce 仍 11.805704116821289、PyT
   11.805703163146973 → loss_ce_rel 8.078e-8、loss_total_rel 8.50e-8、aux_rel 0.0；
   qk max_rel 1.19e-6（本轮一次；前次 9.07e-7，同样有波动）。
+- 逐层 hidden residual（`r28_layer_residual_raw.txt`，Round 25 后同一探针）：loss 7.056791305541992；
+  layer0 a 2.669e-7 / m 5.528e-7 / xnew 5.495e-7；layer3 a 5.784e-7 / m 1.2105e-6 /
+  xnew 9.432e-7 —— 与 Round 25 基本一致。RMSNorm 前向已逐位，hidden 残差不在 RMSNorm，
+  仍在 attention 内部（softmax/SDPA ~2.2e-7 等）与其它算子。
 
 ## 7. 限制 / 下一步
 

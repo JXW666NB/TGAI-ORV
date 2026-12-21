@@ -372,5 +372,30 @@
  "notes": [
   "A_fp16 still boundary-flip dominated (weights max_rel 2.37e-2, gnorm 5.47e-3); not strict-pass",
   "d1024 ablation forward has run-to-run variation from other ops (B_base loss_rel 2.94e-8..9.70e-8, qk 4.7e-7..7.6e-7); RMSNorm output diff measured 0.0 in-run; 1.5B loss_rel unchanged 8.5e-8, qk 1.19e-6 (run variable)"
- ]
+ ],
+ "layer_residual_after": {
+  "orv_loss_total": 7.056791305541992,
+  "layers": [
+   {
+    "a": 2.66872e-07,
+    "m": 5.52814e-07,
+    "xnew": 5.49528e-07
+   },
+   {
+    "a": 4.48937e-07,
+    "m": 8.86945e-07,
+    "xnew": 7.40172e-07
+   },
+   {
+    "a": 5.21e-07,
+    "m": 1.023559e-06,
+    "xnew": 8.41746e-07
+   },
+   {
+    "a": 5.78449e-07,
+    "m": 1.210522e-06,
+    "xnew": 9.43171e-07
+   }
+  ]
+ }
 }
