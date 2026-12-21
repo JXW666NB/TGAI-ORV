@@ -237,7 +237,23 @@ PRESET_V3_1_5B = {
 PRESETS = {"save_v3_1_5b": PRESET_V3_1_5B}
 
 
-def apply_preset(a, name):
+def _explicit_cli_dests(parser, argv):
+    """Return dest names explicitly present in argv (so preset cannot override them)."""
+    explicit = set()
+    amap = {}
+    for act in getattr(parser, "_actions", []):
+        for opt in getattr(act, "option_strings", []):
+            amap[opt] = act.dest
+    for tok in (argv if argv is not None else []):
+        if not isinstance(tok, str) or not tok.startswith("-"):
+            continue
+        key = tok.split("=", 1)[0]
+        if key in amap:
+            explicit.add(amap[key])
+    return explicit
+
+
+def apply_preset(a, name, explicit=None):
     """把预设字段写到 argparse 结果上（只改模型架构/配置；数据/优化器/步数仍由 CLI 控制）。"""
     key = str(name or "").strip().lower()
     if not key:
@@ -246,6 +262,8 @@ def apply_preset(a, name):
         raise SystemExit("未知 --preset %r（支持：%s）"
                          % (name, ", ".join(sorted(PRESETS))))
     for k, v in PRESETS[key].items():
+        if explicit is not None and k in explicit:
+            continue          # 显式 CLI 参数优先于 preset（如 --z-loss 0/--aux-alpha 0/--pad-id）
         setattr(a, k, v)
     return a
 
@@ -2077,9 +2095,15 @@ def _expand_cfg(a):
 
 
 def main(argv=None):
-    a = build_arg_parser().parse_args(argv)
+    if argv is None:
+        import sys as _sys
+        argv = list(_sys.argv[1:])
+    else:
+        argv = list(argv)
+    _ap = build_arg_parser()
+    a = _ap.parse_args(argv)
     if getattr(a, "preset", ""):
-        apply_preset(a, a.preset)
+        apply_preset(a, a.preset, explicit=_explicit_cli_dests(_ap, argv))
     if int(a.steps) < 1:
         raise SystemExit("--steps 必须 >= 1")
     accum = int(a.accum)

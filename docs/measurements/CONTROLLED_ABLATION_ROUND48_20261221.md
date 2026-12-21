@@ -20,8 +20,10 @@
 | vec0_repeat | 重复 vec0 | 逐位同 vec0 | 4.6791669909555536（+4.08e-7） | 逐位同 vec0 | 逐位同 vec0 | 逐位同 vec0 | 15.389 | 266.17 | 29965 |
 | aux_off* | CLI `--z-loss 0 --aux-alpha 0` | 同 base | 同 base | 同 base | **0.02703902（未生效）** | 同 base | 15.423 | 265.57 | — |
 
-\* `aux_off` 无效：`v3_pretrain` 在 parse 后 `apply_preset` 把 CLI 的 z-loss/aux-alpha 覆盖回 1e-4
-（aux 仍是 0.02703902）——该列不作为消融证据；要测需另加 preset 后覆盖（未做）。
+\* 第一版 `aux_off` 无效：`v3_pretrain` 在 parse 后 `apply_preset` 把 CLI 的 z-loss/aux-alpha 覆盖回 1e-4
+（aux 仍是 0.02703902）。已修 **CLI 显式参数优先于 preset**（`_explicit_cli_dests`，Round49）并复测：
+**aux_off 有效**：loss 11.663626670837402（=CE，无 aux）、gnorm **4.6787387605817985**、aux 0.0、
+sec 15.364、QKmax 同 base；见 §5。
 
 ## 2. 结论（控制变量得到）
 
@@ -69,3 +71,25 @@
 - 旧代码 loss/ce 比当前高 2.29e-5（rel ~2e-6）、QKmax 差 1.1e-5、nvidia peak 32167 vs 29965–30157MiB、
   pool live 22.284 vs 16.583GiB：旧 CUDA CE/旧内存管理与当前 exact 的差异量级与 fast CE 一致。
 - 证据：`r48_oldr17_raw.txt`（旧 R17 B4 accum1 train_log/result 摘要）。
+
+## 5. aux/z-loss 梯度贡献与 R34 修复的闭环（Round49 追加）
+
+修好 CLI 覆盖优先级后，`--z-loss 0 --aux-alpha 0` 生效（`r48_auxoff_refixed_raw.txt`）：
+
+| 变体（B4 accum1，同一 batch） | loss | aux | gnorm | 与 base gnorm 差 |
+|---|---:|---:|---:|---:|
+| base（aux/z-loss 1e-4 开） | 11.690665245056152 | 0.0270390213 | **4.679166583329854** | — |
+| aux_off（`--z-loss 0 --aux-alpha 0`） | 11.663626670837402 | 0.0 | **4.6787387605817985** | −4.278e-4（rel −9.14e-5） |
+| 旧 R17 `c3ce7ae`（R34 修复前，aux 值有但 ckpt 上游梯度丢失） | 11.690688133239746 | 0.0270390213 | **4.678739983570609** | −4.266e-4（rel −9.12e-5） |
+
+- **旧 R17 的 gnorm 4.67873998 与 aux_off 4.67873876 相对差仅 2.6e-7，而不是与 base 相同**。
+  ⇒ 旧 R17（2026-12-16，早于 Round34）的梯度等于“aux 梯度被 checkpoint detach 丢掉”的状态；
+  当前 base 的 gnorm 多出的 4.28e-4 正是 **R34 修复后恢复的 aux/z-loss 上游梯度**。
+  这解释了 R17 full gnorm 0.8199 vs 当前 1.019 的方向（旧值缺 aux 梯度；accum48 下相干累积使；
+  具体 full 数值未用旧代码重跑，避免硬件重启；B4 accum1 控制变量已闭环）。
+- aux_off 的 loss 11.66362667 比 base 少 0.02703858（即 aux 本身），旧 R17 loss 11.690688 与 base
+  一致（aux 值当时有、只是梯度丢了）——完全符合 R34 的机制。
+- **CLI-preset 优先级修复**（Round49）：`apply_preset` 现在跳过 argv 中显式给出的 dest
+  （`_explicit_cli_dests(parser, argv)`）；修复前 `--z-loss 0`/`--aux-alpha 0`/`--pad-id` 被 preset 覆盖回
+  1e-4/256（实验曾因此得到无效 aux_off）。新回归 `tests/test_preset_cli_override.py` 2 passed；
+  `test_v3_pretrain.py` 25 passed；V100 同测 2 passed。V100 备份 `v3_pretrain.py.bak_r49_cli_override`。

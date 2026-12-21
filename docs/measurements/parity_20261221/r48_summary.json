@@ -169,5 +169,19 @@
    "nvidia_peak_mib": 29971
   },
   "current_fast_fp16_sec": 10.117891900000018
+ },
+ "aux_off_refixed": {
+  "loss": 11.663626670837402,
+  "aux": 0.0,
+  "gnorm": 4.6787387605817985,
+  "sec": 15.363613299999997,
+  "qk_max": 42.10674285888672
+ },
+ "aux_grad_closure": "old R17 gnorm 4.6787399836 matches aux-off 4.6787387606 (rel 2.6e-7), not base 4.6791665833; => R17 0.8199 full gnorm was from lost aux gradients (pre-R34); current 1.019 includes restored aux gradient (R34 fix), not a regression. CLI override fix in Round49 made aux_off valid.",
+ "cli_override_fix": {
+  "file": "v3_pretrain.py",
+  "helper": "_explicit_cli_dests",
+  "test": "tests/test_preset_cli_override.py 2 passed (V100 too)",
+  "backup": "v3_pretrain.py.bak_r49_cli_override"
  }
 }

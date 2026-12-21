@@ -1,0 +1,1 @@
+{"step": 0, "loss": 11.663626670837402, "lr": 2.6e-07, "gnorm": 4.6787387605817985, "accum": 1, "micro": 1, "ce_loss": 11.663626670837402, "aux": 0.0, "spike": false, "sec": 15.363613299999997, "tok": 4096, "tok_s": 266.6039505172914, "comm_s": null, "consumed": 4, "peak_live": 17805414912, "n_valid": 4017, "qk_max": 42.10674285888672, "qk_clipped": 0}
