@@ -114,3 +114,9 @@
 - **seq1024 2-step 复核**：exact step1 total 逐位、gnorm rel 8.2e-7；2 步权重 max_rel 1.645e-3
   （PyT run-to-run 变化 8e-4~1.7e-3）；`TG_CE_FAST=1` 端到端成功：loss total rel 1.95e-6/1.74e-6，
   ORV fwd+bwd 1.31/1.17s（exact 3.28/3.14s，PyT 1.09/0.73s），权重 max_rel 6.34e-4。
+
+- **Round44 满配置 fast CE 端到端**（zero-row 修复后）：`TG_CE_FAST=1` B4×48/seq1024 step0 status ok：
+  loss 11.70034726（exact 11.70033038，rel 1.44e-6）、gnorm 1.019430689（exact 1.019430748，rel 5.8e-8）、
+  QKmax/aux/n_valid/pool live 与 exact 相同；时间 **313.78s vs exact 594.49s（1.89×）**，
+  tok/s 626.58 vs 330.72，nvidia peak 32625 vs 32555 MiB。PyT 生产日志首步 11.6707/0.781/41.3/3131 tok/s
+  （不同 seed/init，仅量级参照）。详见 `ROUND44_FULL_FAST_20261221.md`。

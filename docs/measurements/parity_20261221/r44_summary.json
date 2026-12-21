@@ -1,0 +1,47 @@
+{
+ "round": 44,
+ "date": "2026-12-21",
+ "summary": "Full-config B4x48 seq1024 step0 with TG_CE_FAST=1 after zero-row fix: status ok, loss 11.70034726 (exact 11.70033038, rel 1.44e-6), gnorm 1.019430689 (exact 1.019430748, rel 5.8e-8), QKmax 41.331/n_valid 4085/pool live 18.047GiB identical; step 313.78s vs exact 594.49s (1.89x), tok/s 626.58 vs 330.72, nvidia peak 32625 vs 32555 MiB. PyT production log step1: loss 11.6707 gnorm 0.781 QKmax 41.3 lr 2.6e-7 3131 tok/s (different seed/init; reference only). Old R17: 241.75s/813.3 tok/s/gnorm 0.8199. Speed regression and gnorm vs same-seed PyT full step0 still open. Inference remains stopped; V100 idle.",
+ "full_fast": {
+  "status": "ok",
+  "loss": 11.700347264607748,
+  "ce": 11.673303121817298,
+  "aux": 0.02704414279044916,
+  "gnorm": 1.0194306890360596,
+  "qk_max": 41.33116912841797,
+  "qk_clipped": 0,
+  "n_valid": 4085,
+  "step_s": 313.7804945000007,
+  "tok_s": 626.5781444231854,
+  "pool_live_gib": 18.047,
+  "nvidia_peak_mib": 32625
+ },
+ "full_exact": {
+  "loss": 11.700330376625061,
+  "gnorm": 1.0194307475046183,
+  "step_s": 594.4877064000002,
+  "tok_s": 330.7183611761899,
+  "nvidia_peak_mib": 32555,
+  "pool_live_gib": 18.047
+ },
+ "pyt_prod_log_step1": {
+  "loss": "11.6707",
+  "gnorm": 0.781,
+  "qkmax": 41.3,
+  "lr": 2.6e-07,
+  "tok_s": 3131,
+  "note": "different seed/init; not direct numerical compare"
+ },
+ "old_R17": {
+  "step_s": 241.75,
+  "tok_s": 813.3,
+  "gnorm": 0.8199,
+  "pool_live_gib": 23.55
+ },
+ "open": [
+  "same-seed PyT full step0 gnorm comparison",
+  "speed profile (exact 594s vs old 242s; fast 314s)",
+  "full multi-step (peak margin 143-213MiB)",
+  "AMP fp16 equivalence/acceptance policy"
+ ]
+}
