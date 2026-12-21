@@ -3872,39 +3872,86 @@ def _log_softmax_cuda(x, axis):
     return out
 
 
-def _cross_entropy_cuda_numpy(logits, target):
-    """小/中规模 CUDA CE：CPU numpy fp32 公式，对齐 PyTorch F.cross_entropy。
+def _cross_entropy_cuda_numpy(logits, target, ignore_index=-100, chunk=256):
+    """CUDA cross-entropy：分块 numpy fp32 + PyTorch 2.6 NLL 的 32 线程归约顺序。
 
-    2026-12-21 Round 23：全模型 loss 残差主因是原 CUDA CE（exp32_bits/log32_bits +
-    串行均值）与 PyTorch CE 差 ~1.5e-6 rel。改用 fp32 numpy 公式（m=max; ex=exp(x-m);
-    s=sum(ex); lse=m+log(s); loss=mean(lse - x[t])）：
-      * d1024 全模型 loss_rel 1.52e-6 → 3.82e-8（实测）；
-      * 1.5B 低负载 loss_ce 与 PyTorch 逐位相同；loss_total_rel 4.56e-9；
-      * 梯度用同一 ex/s 的 (p-onehot)/N，与 PyTorch CE 同公式。
-    只用于 N*V <= 32M（d1024/1.5B 低负载对拍）；更大规模仍走旧 CUDA 快路（待后续对齐）。
+    2026-12-21 Round 24（参考 PyTorch v2.6.0 源码）：
+      * aten/src/ATen/native/LossNLL.cpp：cross_entropy_loss = log_softmax(dim=1) + nll_loss_nd(mean)
+      * aten/src/ATen/native/cuda/Loss.cu::nll_loss_forward_reduce_cuda_kernel_2d：
+          NLL_LOSS_THREADS=32；thread tid 按 i=tid,tid+32,... 累加 sh_inputs[tid] -= input[i,t]；
+          thread 0 按 0..31 顺序求和，output = output_acc / total_weight_acc；
+          ignore_index 的行跳过（total_weight 只计有效行）。
+      * 反向：nll_loss_backward_reduce_cuda_kernel_2d 给 grad=-grad_output/total_weight；
+        log_softmax 反向 → (softmax - onehot)/N_valid。
+    为保持 32 线程的累加顺序，chunk 取 32 的倍数（默认 256），每 chunk 内按
+    K=chunk/32 次、每次 32 个值依次累加（等价于 tid 的 strided 顺序）；忽略行贡献 0。
+    分块 D2H/H2D 使用 rt.sub_view + copy_h2d_into，不把整块 logits 搬到主机。
     """
     rt = _cuda()
-    lg = np.asarray(rt.d2h(logits._gpu), np.float32)
-    tg = np.asarray(target, np.int64).reshape(-1)
-    n, v = int(lg.shape[0]), int(lg.shape[1])
-    rows = np.arange(n)
-    m = lg.max(axis=1, keepdims=True)                       # (n,1)
-    ex = np.exp((lg - m).astype(np.float32)).astype(np.float32)
-    s = ex.sum(axis=1, keepdims=True, dtype=np.float32)     # (n,1)
-    lse = (m + np.log(s)).reshape(-1)                       # (n,)
-    terms = (lse - lg[rows, tg]).astype(np.float32)
-    val = np.mean(terms, dtype=np.float32)
+    n, v = int(logits.shape[0]), int(logits.shape[1])
+    tgt = np.asarray(target, np.int64).reshape(-1)
+    if n == 0:
+        return Tensor(np.asarray(0.0, np.float32), requires_grad=logits.requires_grad,
+                      _parents=(logits,), device=logits.device)
+    chunk = 32 if int(chunk) < 32 else (int(chunk) // 32) * 32   # 32 的倍数（不用 max：ORV 的 max 是张量 API）
+    valid = (tgt != ignore_index)
+    nvalid = int(valid.sum())
+    if nvalid == 0:
+        out = Tensor(np.asarray(0.0, np.float32), requires_grad=logits.requires_grad,
+                     _parents=(logits,), device=logits.device)
+
+        def bw_noop(g, grads):
+            return
+        out._backward = bw_noop
+        return out
+    acc = np.zeros(32, np.float32)
+    for s0 in range(0, n, chunk):
+        s1 = n if s0 + chunk > n else s0 + chunk; r = s1 - s0
+        lg = np.asarray(rt.d2h(rt.sub_view(logits._gpu, (r, v), s0 * v)), np.float32)
+        m = lg.max(axis=1, keepdims=True)
+        ex = np.exp((lg - m).astype(np.float32)).astype(np.float32)
+        s = ex.sum(axis=1, keepdims=True, dtype=np.float32)
+        lse = (m + np.log(s)).reshape(-1)
+        rows = np.arange(r); mk = valid[s0:s1]; tg = tgt[s0:s1]
+        safe = np.where(mk, tg, 0)
+        terms = (lse - lg[rows, safe]).astype(np.float32)
+        terms = np.where(mk, terms, np.float32(0.0)).astype(np.float32)
+        k = (r + 31) // 32
+        mat = np.zeros((k, 32), np.float32)
+        mat.reshape(-1)[:r] = terms
+        for j in range(k):
+            acc = (acc + mat[j]).astype(np.float32)
+    total = np.float32(0.0)
+    for i in range(32):
+        total = np.float32(total + acc[i])
+    val = np.float32(total / np.float32(nvalid))
     out = Tensor(np.asarray(val, np.float32), requires_grad=logits.requires_grad,
                  _parents=(logits,), device=logits.device)
 
     def bw(g, grads):
         if not logits.requires_grad:
             return
-        scale = float(np.asarray(g).reshape(-1)[0])
-        p = (ex / s).astype(np.float32)
-        p[rows, tg] = (p[rows, tg] - np.float32(1.0)).astype(np.float32)
-        dl = (p * np.float32(scale / float(n))).astype(np.float32)
-        _acc(grads, logits, rt.h2d(np.ascontiguousarray(dl)))
+        try:
+            scale = float(rt.read_scalar(g))
+        except Exception:
+            scale = float(np.asarray(g).reshape(-1)[0])
+        if scale == 0.0:
+            return
+        dl_gpu = rt.empty((n, v), dtype=np.float32)
+        for s0 in range(0, n, chunk):
+            s1 = n if s0 + chunk > n else s0 + chunk; r = s1 - s0
+            lg = np.asarray(rt.d2h(rt.sub_view(logits._gpu, (r, v), s0 * v)), np.float32)
+            m = lg.max(axis=1, keepdims=True)
+            ex = np.exp((lg - m).astype(np.float32)).astype(np.float32)
+            s = ex.sum(axis=1, keepdims=True, dtype=np.float32)
+            p = (ex / s).astype(np.float32)
+            rows = np.arange(r); mk = valid[s0:s1]; tg = tgt[s0:s1]
+            vi = np.flatnonzero(mk)
+            p[vi, tg[vi]] = (p[vi, tg[vi]] - np.float32(1.0)).astype(np.float32)
+            p[~mk] = np.float32(0.0)
+            dl = (p * np.float32(scale / float(nvalid))).astype(np.float32)
+            rt.copy_h2d_into(rt.sub_view(dl_gpu, (r, v), s0 * v), dl)
+        _acc(grads, logits, dl_gpu)
 
     out._backward = bw
     return out
@@ -3917,39 +3964,10 @@ def _cross_entropy_cuda(logits, target, ignore_index):
     if tgt.shape != (n,):
         raise ValueError("cross_entropy 目标长度 %s != N=%d" % (tgt.shape, n) + "。修法：检查上面给出的形状：左边最后一维要等于右边倒数第二维；需要广播时先 reshape")
     if np.any(tgt == ignore_index):
-        return _cross_entropy_cuda_ignore(logits, tgt, ignore_index)
+        return _cross_entropy_cuda_numpy(logits, tgt, ignore_index)
     if np.any((tgt < 0) | (tgt >= v)):
         raise ValueError("cross_entropy 目标越界，合法范围是 [0, %d)" % v + HINT_CE + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
-    # 2026-12-21 Round 23: <=32M 元素走 fp32 numpy CE（对齐 PyTorch；见 _cross_entropy_cuda_numpy）
-    if int(n) * int(v) <= 32000000:
-        return _cross_entropy_cuda_numpy(logits, tgt)
-    rt = _cuda()
-    tgt_buf = rt.h2d(tgt, dtype=np.int32, cache_slot="ce_tgt")
-    loss_buf = rt.ce_fwd(logits._gpu, tgt_buf, n, v)
-    out = Tensor._from_gpu(loss_buf, requires_grad=logits.requires_grad, _parents=(logits,))
-
-    def bw(g, grads):
-        if not logits.requires_grad:
-            return
-        # 根梯度几乎总是主机填好的 1。先读已知值，再发射 ce_bwd，
-        # 这样就算真要回读，也不会把 ce_bwd 自己等进去。
-        scale = rt.read_scalar(g)
-        gpu = logits._gpu
-        # 大词表才原地写。llama_parity 会在 backward 之后读 logits，小张量必须保住原值。
-        # 视图也不能原地：那会改掉被 reshape 共享的上游激活。
-        owned = getattr(gpu, "_base", None) is None and getattr(gpu, "_token", None) is not None
-        if owned and n * v >= (1 << 20):
-            dl = rt.ce_bwd(gpu, tgt_buf, n, v, out=gpu)
-            if scale != 1.0:
-                dl = rt.scale_inplace(dl, scale)
-        else:
-            dl = rt.ce_bwd(gpu, tgt_buf, n, v)
-            if scale != 1.0:
-                dl = rt.scale(dl, scale)
-        _acc(grads, logits, dl)
-
-    out._backward = bw
-    return out
+    return _cross_entropy_cuda_numpy(logits, tgt, -100)
 
 
 _CE_SEL_CACHE = {}

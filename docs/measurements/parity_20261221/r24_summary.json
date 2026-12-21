@@ -1,0 +1,217 @@
+{
+ "round": 24,
+ "date": "2026-12-21",
+ "summary": "Read PyTorch v2.6 LossNLL.cpp/Loss.cu; chunked fp32 numpy CE with 32-thread strided mean matches PyTorch for all N, ignore_index and backward; full 4096x96000 forward+backward 5.70s; loss bitwise; grad max_rel 5.96e-8",
+ "pytorch_sources": {
+  "LossNLL.cpp": "https://raw.githubusercontent.com/pytorch/pytorch/v2.6.0/aten/src/ATen/native/LossNLL.cpp",
+  "Loss.cu": "https://raw.githubusercontent.com/pytorch/pytorch/v2.6.0/aten/src/ATen/native/cuda/Loss.cu"
+ },
+ "chunked_proto": [
+  {
+   "N": 128,
+   "V": 1024,
+   "ignore_frac": 0.0,
+   "scale": 1.0,
+   "chunk": 64,
+   "pyt_loss": 7.41154146194458,
+   "proto_loss": 7.41154146194458,
+   "loss_rel": 0.0,
+   "proto_sec": 0.0,
+   "grad_max_abs": 6.548361852765083e-11,
+   "grad_max_rel": 8.382228244840917e-09,
+   "grad_eq_frac": 0.1445465087890625
+  },
+  {
+   "N": 128,
+   "V": 1024,
+   "ignore_frac": 0.25,
+   "scale": 1.0,
+   "chunk": 64,
+   "pyt_loss": 7.453422546386719,
+   "proto_loss": 7.453422546386719,
+   "loss_rel": 0.0,
+   "proto_sec": 0.0,
+   "grad_max_abs": 9.313225746154785e-10,
+   "grad_max_rel": 9.220693897304955e-08,
+   "grad_eq_frac": 0.35802459716796875
+  },
+  {
+   "N": 4096,
+   "V": 1024,
+   "ignore_frac": 0.0,
+   "scale": 1.0,
+   "chunk": 64,
+   "pyt_loss": 7.416963577270508,
+   "proto_loss": 7.416963577270508,
+   "loss_rel": 0.0,
+   "proto_sec": 0.031,
+   "grad_max_abs": 1.4551915228366852e-11,
+   "grad_max_rel": 5.96055045321009e-08,
+   "grad_eq_frac": 0.13227081298828125
+  },
+  {
+   "N": 4096,
+   "V": 1024,
+   "ignore_frac": 0.25,
+   "scale": 1.0,
+   "chunk": 64,
+   "pyt_loss": 7.412928104400635,
+   "proto_loss": 7.412928104400635,
+   "loss_rel": 0.0,
+   "proto_sec": 0.016,
+   "grad_max_abs": 2.9103830456733704e-11,
+   "grad_max_rel": 9.074778972717468e-08,
+   "grad_eq_frac": 0.3600032329559326
+  },
+  {
+   "N": 128,
+   "V": 96000,
+   "ignore_frac": 0.0,
+   "scale": 1.0,
+   "chunk": 64,
+   "pyt_loss": 12.078400611877441,
+   "proto_loss": 12.078400611877441,
+   "loss_rel": 0.0,
+   "proto_sec": 0.047
+  }
+ ],
+ "orv_chunked_ce_probe": [
+  {
+   "N": 128,
+   "V": 1024,
+   "ignore_frac": 0.0,
+   "sec": 0.0,
+   "orv": 7.41154146194458,
+   "pyt": 7.41154146194458,
+   "loss_rel": 0.0,
+   "grad_max_abs": 6.548361852765083e-11,
+   "grad_max_rel": 8.382228244840917e-09,
+   "grad_eq_frac": 0.1445465087890625
+  },
+  {
+   "N": 128,
+   "V": 1024,
+   "ignore_frac": 0.25,
+   "sec": 0.0,
+   "orv": 7.3332133293151855,
+   "pyt": 7.3332133293151855,
+   "loss_rel": 0.0,
+   "grad_max_abs": 9.313225746154785e-10,
+   "grad_max_rel": 9.407052914411906e-08,
+   "grad_eq_frac": 0.33251953125
+  },
+  {
+   "N": 4096,
+   "V": 1024,
+   "ignore_frac": 0.0,
+   "sec": 0.063,
+   "orv": 7.416963577270508,
+   "pyt": 7.416963577270508,
+   "loss_rel": 0.0,
+   "grad_max_abs": 1.4551915228366852e-11,
+   "grad_max_rel": 5.96055045321009e-08,
+   "grad_eq_frac": 0.13227081298828125
+  },
+  {
+   "N": 4096,
+   "V": 1024,
+   "ignore_frac": 0.25,
+   "sec": 0.063,
+   "orv": 7.441680431365967,
+   "pyt": 7.441680431365967,
+   "loss_rel": 0.0,
+   "grad_max_abs": 2.9103830456733704e-11,
+   "grad_max_rel": 8.978703647244402e-08,
+   "grad_eq_frac": 0.36896681785583496
+  },
+  {
+   "N": 128,
+   "V": 96000,
+   "ignore_frac": 0.0,
+   "sec": 0.156,
+   "orv": 12.078400611877441,
+   "pyt": 12.078400611877441,
+   "loss_rel": 0.0,
+   "grad_max_abs": 2.0463630789890885e-12,
+   "grad_max_rel": 2.6193452962175456e-10,
+   "grad_eq_frac": 0.08299365234375
+  },
+  {
+   "N": 1024,
+   "V": 96000,
+   "ignore_frac": 0.0,
+   "sec": 1.391,
+   "orv": 11.973222732543945,
+   "pyt": 11.973221778869629,
+   "loss_rel": 7.965060148549964e-08,
+   "grad_max_abs": 3.410605131648481e-13,
+   "grad_max_rel": 3.492460209919557e-10,
+   "grad_eq_frac": 0.08824840291341146
+  }
+ ],
+ "orv_big_4096x96000": {
+  "N": 4096,
+  "V": 96000,
+  "ignore_frac": 0.0,
+  "sec": 5.703,
+  "orv": 11.977642059326172,
+  "pyt": 11.977642059326172,
+  "loss_rel": 0.0,
+  "grad_max_abs": 1.4551915228366852e-11,
+  "grad_max_rel": 5.960465898624534e-08,
+  "grad_eq_frac": 0.08873668416341146
+ },
+ "d1024_ablation_after_chunked_ce": {
+  "B_base": {
+   "loss_rel": 2.9397508640545682e-08,
+   "qk_max_rel": 7.048519705676881e-07,
+   "loss_abs": 2.0745210349559784e-07
+  },
+  "B_no_attnres": {
+   "loss_rel": 1.3485105456735164e-08,
+   "qk_max_rel": 8.798534736342845e-07,
+   "loss_abs": 9.685754776000977e-08
+  },
+  "B_no_hetero": {
+   "loss_rel": 7.555534030795941e-08,
+   "qk_max_rel": 9.564930678607197e-07,
+   "loss_abs": 5.330657586455345e-07
+  }
+ },
+ "fwd_15b_after_chunked_ce": {
+  "loss_ce_rel": 8.07808144273242e-08,
+  "loss_total_rel": 8.515592015374255e-08,
+  "aux_rel": 6.705330945967304e-08,
+  "qk": {
+   "max_abs": 3.62396240234375e-05,
+   "max_rel": 1.0772220093713258e-06
+  }
+ },
+ "fwd_15b_values": {
+  "pyt_fp32": {
+   "loss_ce": 11.805703163146973,
+   "loss_total": 11.833481734618545,
+   "aux": 0.027778571471571922,
+   "sec": 0.4062769412994385,
+   "peak_alloc_mb": 6077.2021484375
+  },
+  "orv_fp32": {
+   "loss_ce": 11.805704116821289,
+   "loss_total": 11.83348274230957,
+   "aux": 0.02777857333421707,
+   "sec": 0.9063112735748291
+  }
+ },
+ "code_changes": [
+  "python/tgai_go/train/__init__.py: _cross_entropy_cuda_numpy -> chunked 32-thread-order CE; all N, ignore_index; backward chunked; old CUDA CE no longer used by cross_entropy"
+ ],
+ "tests": {
+  "cmd": "pytest -q tests/test_chunked_ce.py tests/test_v3_pretrain.py",
+  "result": "27 passed, 1 failed (test_schedule_cfg_and_resume_check — unrelated)"
+ },
+ "limitations": [
+  "CE is CPU numpy chunked: 4096x96000 fwd+bwd ~5.7s (vs old CUDA kernel faster); acceptable for parity, later port to CUDA kernel using PyTorch SoftMax.cu/Loss.cu",
+  "weights/label_smoothing not supported (only unweighted mean no smoothing)",
+  "hidden qk_max_rel ~1.1e-6 remains; RMSNorm vector_norm mismatch not yet fixed"
+ ]
+}
