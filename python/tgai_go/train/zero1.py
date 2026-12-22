@@ -14,7 +14,7 @@ it uses the same collective contract as dist.DataParallel (grad mean = sum/world
 """
 import numpy as np
 
-__all__ = ["zero1_adam_step"]
+__all__ = ["zero1_adam_step", "run_multiprocess_zero1_selftest"]
 
 
 def _flat(arrs):
@@ -89,3 +89,65 @@ def zero1_adam_step(params, grads, lr, group, state=None, step=None,
     flat_new = np.concatenate([np.asarray(c, np.float32) for c in chunks])[:total]
     new_params = _split(flat_new, shapes)
     return new_params, {"m": m, "v": v, "step": st, "chunk": chunk, "total": total}
+
+
+def _mp_zero1_worker(rank, world, queues, barrier, out_q, data):
+    try:
+        from .process_group import MultiProcessGroup
+        gp = MultiProcessGroup(rank, world, queues, barrier)
+        params, gs = data
+        new_params, state = zero1_adam_step(params, gs[rank], 0.01, gp)
+        gp.barrier()
+        out_q.put((rank, {"ok": True,
+                          "params": [np.asarray(p).tolist() for p in new_params],
+                          "m": state["m"].tolist(), "v": state["v"].tolist(),
+                          "step": state["step"], "chunk": state["chunk"],
+                          "total": state["total"]}))
+    except BaseException as exc:                     # noqa: BLE001
+        out_q.put((rank, {"ok": False, "err": "%s: %s" % (type(exc).__name__, str(exc)[:200])}))
+
+
+def run_multiprocess_zero1_selftest(world_size=2, timeout=60.0):
+    """Spawn CPU processes; run one zero1_adam_step over MultiProcessGroup.
+
+    Deterministic data (seed 78): params [(5,), (2,3)], per-rank grads = base + rank noise.
+    Returns rank-ordered (params list, m, v, step, chunk, total).
+    """
+    import multiprocessing as mp
+    world_size = int(world_size)
+    if world_size < 1:
+        raise ValueError("world_size 必须 >= 1")
+    rng = np.random.default_rng(78)
+    shapes = [(5,), (2, 3)]
+    params = [rng.normal(0, .5, s).astype(np.float32) for s in shapes]
+    base = [rng.normal(0, .5, s).astype(np.float32) for s in shapes]
+    gs = [[base[i] + rng.normal(0, .1, s).astype(np.float32) for i, s in enumerate(shapes)]
+          for _ in range(world_size)]
+    data = (params, gs)
+    ctx = mp.get_context("spawn")
+    queues = [ctx.Queue() for _ in range(world_size)]
+    barrier = ctx.Barrier(world_size)
+    out_q = ctx.Queue()
+    ps = [ctx.Process(target=_mp_zero1_worker,
+                      args=(r, world_size, queues, barrier, out_q, data))
+          for r in range(world_size)]
+    for p in ps:
+        p.start()
+    for p in ps:
+        p.join(timeout)
+    alive = [p for p in ps if p.is_alive()]
+    if alive:
+        for p in alive:
+            p.terminate()
+        for p in alive:
+            p.join(5)
+        raise RuntimeError("ZeRO-1 multiprocess selftest 超时（%ss）" % timeout)
+    out = {}
+    for _ in range(world_size):
+        try:
+            r, v = out_q.get(timeout=5)
+        except Exception as exc:                     # noqa: BLE001
+            raise RuntimeError("ZeRO-1 multiprocess selftest 未收到结果: %r；exitcodes=%s"
+                               % (exc, [p.exitcode for p in ps]))
+        out[int(r)] = v
+    return [out[r] for r in range(world_size)]

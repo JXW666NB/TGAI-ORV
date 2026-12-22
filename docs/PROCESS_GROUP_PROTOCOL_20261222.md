@@ -94,3 +94,12 @@ TP 只覆盖单个 linear 的数学，不含 sequence parallel / vocab parallel 
   `(0,) vs (4,)` 形状错）；现加第二次 barrier，确保所有 rank 复制完再进入下一轮。
 - **边界**：numpy/线程组数学参考；未接 ORV autograd/GPU/NCCL；未做梯度分区/参数分片（仅优化器状态分片，
   参数仍全量复制，相当于 ZeRO-1 的 optimizer-state sharding 子集）；无通信重叠。
+
+## R71 追加：ZeRO-1 Adam 的真实 2 进程 same-math
+
+- `run_multiprocess_zero1_selftest(world_size=2)`：spawn 2 个 CPU 进程，在 `MultiProcessGroup`
+  上跑 `zero1_adam_step`（seed 78：params [(5,),(2,3)]，各 rank 本地梯度 = base + rank 噪声）。
+- `tests/test_zero1_adam_mp.py` **1 passed**（0.67s）：各 rank 更新后参数 = 完整 Adam 参考
+  （≤1e-6）；m/v shard 拼接（trim padding）== 全量 m/v；step=1、chunk=6、total=11；
+  每 rank m/v 长度 6（1/world）。
+- **边界**：CPU + host 内存多进程参考；未接 ORV autograd/GPU/NCCL；参数仍全量、无梯度分区/通信重叠。
