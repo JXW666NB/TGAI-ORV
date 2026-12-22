@@ -27,6 +27,11 @@ _ESZ = {DT_FP32: 4, DT_FP16: 2, DT_INT8: 1, DT_BF16: 2}
 SEC_TOK, SEC_NAM, SEC_WGT, SEC_ARC, SEC_TRAIN, SEC_OPT, SEC_HASH = range(1, 8)
 SECNAME = {SEC_TOK: "TOK", SEC_NAM: "NAM", SEC_WGT: "WGT", SEC_ARC: "ARC",
            SEC_TRAIN: "TRAIN", SEC_OPT: "OPT", SEC_HASH: "HASH"}
+#: 2026-12-22: optional general-object sections (see docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md)
+SEC_OBJ = 8      # safe object graph: JSON manifest + basic containers / tensor references (no pickle)
+SEC_PICKLE = 9   # arbitrary Python object graph: pickle bytes; only read with allow_objects=True
+SECNAME.update({SEC_OBJ: "OBJ", SEC_PICKLE: "PKL"})
+_BASE_SECTIONS = frozenset(range(1, 8))
 ALIGN = 64
 _HDR = struct.Struct("<16I4I6Q4I")     # 64 + 16 + 48 + 16 = 144? -> 见 _pack_header 校验
 _SEC = struct.Struct("<IIQQII")        # type/flags/off/len/align/crc32 = 32B
@@ -161,7 +166,8 @@ def _dec(buf, dtype, shape):
     return v.reshape(shape)
 
 
-def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_hash=False):
+def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_hash=False,
+              extra_sections=None):
     """写 TG4。`tensors`: {name: ndarray}；`cfg`: 架构字段（见 _pack_header）。
 
     布局（确定性）：
@@ -194,6 +200,15 @@ def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_has
             sz = int(np.prod(res["shape"])) * _ESZ[res["dtype"]]
             hb += hashlib.sha256(bytes(wgt[res["off"]:res["off"] + sz])).digest()
         payloads.append((SEC_HASH, bytes(hb)))
+    if extra_sections:
+        seen = {t for t, _ in payloads}
+        for typ, data in extra_sections:
+            if typ in _BASE_SECTIONS:
+                raise ValueError("extra_sections 不能用基础 section 类型 %r" % (typ,))
+            if typ in seen:
+                raise ValueError("extra_sections 类型 %r 重复" % (typ,))
+            seen.add(typ)
+            payloads.append((int(typ), bytes(data)))
 
     out = bytearray(HEADER_BYTES + _SEC.size * len(payloads))
     _pad_to(out)
@@ -260,6 +275,16 @@ class TG4(object):
         off, ln = self.sections[sec]
         return json.loads(self._m[off:off + ln].decode("utf-8"))
 
+    def has_section(self, sec):
+        return sec in self.sections
+
+    def raw_section(self, sec):
+        """Return raw bytes of an optional section (None if absent). No parsing/unpickling."""
+        if sec not in self.sections:
+            return None
+        off, ln = self.sections[sec]
+        return self._m[off:off + ln]
+
     def tokenizer(self):
         """解析 `TOK` 分区 → `(tokens, merges, specials)`。
 
@@ -297,7 +322,7 @@ class TG4(object):
         self.close()
 
 def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=False,
-                     tok=None):
+                     tok=None, extra_sections=None):
     """**流式**写 TG4：items 是 (name, ndarray) 的迭代器，写一个释放一个。
 
     为什么需要：3B 模型 983 个张量合计 fp32 约 12 GB，而 write_tg4 要求全部同时在内存
@@ -341,6 +366,15 @@ def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=Fal
             payloads.append((SEC_TRAIN, json.dumps(train, ensure_ascii=False).encode("utf-8")))
         if per_tensor_hash:
             payloads.append((SEC_HASH, b"".join(hashes[m["name"]] for m in meta)))
+        if extra_sections:
+            seen = {t for t, _ in payloads}
+            for typ, data in extra_sections:
+                if typ in _BASE_SECTIONS:
+                    raise ValueError("extra_sections 不能用基础 section 类型 %r" % (typ,))
+                if typ in seen:
+                    raise ValueError("extra_sections 类型 %r 重复" % (typ,))
+                seen.add(typ)
+                payloads.append((int(typ), bytes(data)))
         entries = [(SEC_WGT, 0, WGT_START, wgt_len, ALIGN, 0)]
         pos = HEADER_BYTES + wgt_len
         for typ, data in payloads:

@@ -19,6 +19,10 @@
 - 发现 PyT 参考 `train_v3.py --amp fp32` 分支缺 `aux` 赋值（`UnboundLocalError`）；仅在 5090 参考副本修复后跑通 fp32 对照（生产走 fp16 不受影响）。
 - 报告：`docs/measurements/ROUND52_RTX5090_MAINLINE_20261222.md`。**1.0.38 尚未发布**（1.0.37 已含此 bug，是否发布待定）。
 
+### `.TG` 双模化（通用对象 + 推理容器）设计/起步
+- 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
+- 代码起步：`tg4.py` section 表新增 `SEC_OBJ=8`（安全对象图，规划）与 `SEC_PICKLE=9`（任意对象，必须显式 allow_objects），`write_tg4`/`write_tg4_stream` 支持 `extra_sections=`，`TG4.raw_section/has_section`；旧 TG4 文件仍按原路径读取。测试 `tests/test_tg4_extra_sections.py` 本机 4 passed。**通用对象 codec / `tg_save/tg_load` 尚未实现**，下一步落地。
+
 ## [1.0.37] - 2026-12-22
 
 **许可切换为 MITNC-1.0（MIT + NO CLAUDE）** + **满配置 V3-1.5B 训练速度修复** + **AI 编程 skill 加入 Claude 禁用指令**。
