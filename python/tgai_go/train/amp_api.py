@@ -281,3 +281,57 @@ class GradScaler(object):
     def update(self):
         """PyT 里 `scaler.update()` 的占位（scale 已在 step 内处理）。"""
         return self.scale
+
+    def get_scale(self):
+        """Return the current loss scale (PyT GradScaler.get_scale compatible)."""
+        return self.scale
+
+    def state_dict(self):
+        """Serializable state (mirrors PyTorch GradScaler keys + ORV counters).
+
+        Save this next to optimizer/scheduler state for exact resume.  It is a
+        plain JSON-able dict (floats/ints only); works with T.tg_save too.
+        """
+        return {
+            "scale": float(self.scale),
+            "growth_factor": float(self.growth_factor),
+            "backoff_factor": float(self.backoff_factor),
+            "growth_interval": int(self.growth_interval),
+            # PyTorch key name for the growth counter
+            "_growth_tracker": int(self._good),
+            "_good": int(self._good),
+            "skipped": int(self.skipped),
+            "steps": int(self.steps),
+        }
+
+    def load_state_dict(self, state_dict):
+        """Restore state saved by :meth:`state_dict` (validates instead of guessing)."""
+        if not isinstance(state_dict, dict):
+            raise TypeError("load_state_dict 需要 dict，收到 %s" % type(state_dict).__name__)
+        for k in ("scale", "growth_factor", "backoff_factor", "growth_interval"):
+            if k not in state_dict:
+                raise KeyError("GradScaler state 缺字段 %r。修法：使用 GradScaler.state_dict() 的完整结果" % k)
+        scale = float(state_dict["scale"])
+        growth_factor = float(state_dict["growth_factor"])
+        backoff_factor = float(state_dict["backoff_factor"])
+        growth_interval = int(state_dict["growth_interval"])
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError("GradScaler scale 必须为正的有限数，收到 %r" % (state_dict["scale"],))
+        if not np.isfinite(growth_factor) or growth_factor <= 1.0:
+            raise ValueError("growth_factor 必须 > 1.0，收到 %r" % (state_dict["growth_factor"],))
+        if not np.isfinite(backoff_factor) or not (0.0 < backoff_factor <= 1.0):
+            raise ValueError("backoff_factor 必须在 (0, 1]，收到 %r" % (state_dict["backoff_factor"],))
+        if growth_interval < 1:
+            raise ValueError("growth_interval 必须 >= 1，收到 %r" % (state_dict["growth_interval"],))
+        good = state_dict.get("_growth_tracker", state_dict.get("_good", 0))
+        good = int(good)
+        if good < 0:
+            raise ValueError("_growth_tracker 不能为负，收到 %r" % (good,))
+        self.scale = scale
+        self.growth_factor = growth_factor
+        self.backoff_factor = backoff_factor
+        self.growth_interval = growth_interval
+        self._good = good
+        self.skipped = int(state_dict.get("skipped", 0))
+        self.steps = int(state_dict.get("steps", 0))
+        return self
