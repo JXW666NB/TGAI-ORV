@@ -74,6 +74,11 @@ PAR 配置、ORV autocast、反向 `use16` 刚被捕获后（修复前）实测 
 
 ## 3. 速度（BIG：V=4096,D=1024,L=4,NH=16,KV=8,DH=64,FF=4096,B=4,S=256 → 1024 token，71.3M 参数）
 
+> ⚠ **修正（R96，见 §10）**：本节数字是在**默认 exact-CE（numpy 主机路径）**下测的 —— cProfile 显示
+> `_cross_entropy_cuda_numpy` 前向 ~22ms + 反向 ~52ms ≈ **74ms/步**，主导了 0.0809s。
+> 真实训练用 `TG_CE_FAST=1`：重测为 ORV ac **0.0219s** / ORV fp32 **0.0460s**（**2.10×**），
+> 比 torch ac 0.0266s 快 1.21×。**本节旧数字仅作 exact-CE 配置记录，结论以 §10 为准。**
+
 warm=1，3 次计时；ORV 用 `rt.sync()`，torch 用 `torch.cuda.synchronize()`；下表 **min of 3**（秒）。
 
 | 路径 | 总 step min | avg | 相对本框架 fp32 |
@@ -158,8 +163,9 @@ GradScaler 可用”，并在 V100 上对拍了精度/速度/显存。**
 - **bf16 CUDA 未接**；CPU 的 fp16/bf16 autocast 仍是 numpy host 参考（R87–R92）。
 - **无激活 fp16 存储 / 无显存节省**（本轮实测 +9.9%）；`amp_mlp.MLP_FP16` 的 MLP 激活 fp16 路径
   没和 autocast 组合测。
-- **速度只有 1.28×**（torch ac 2.13×），ORV 整体仍比 torch fp32 慢 ~1.9×；下一步应看 attention /
-  逐元素 / Python dispatch（或让低精 GEMM 覆盖更多形状）。
+- ~~**速度只有 1.28×**（torch ac 2.13×），ORV 整体仍比 torch fp32 慢 ~1.9×~~ → **作废，见 §10（R96）**：
+  `TG_CE_FAST=1` 下 ORV ac **0.0219s** vs ORV fp32 0.0460s（**2.10×**），比 torch ac 0.0266s 快 1.21×；
+  ORV fp32 0.0460s vs torch fp32 0.0505s 基本持平。§10 同时给出 fast-CE 下重算的精度表。
 - **未接 V3 训练**（V3 主线的 `amp` 仍是 GEMM-cast / MLP_FP16 两条旧路径）。
 - 测试用 random 权重、tiny Qwen25；seq ≤256。没有做 V3 满配 / 长上下文 / 真实模型权重。
 
@@ -203,3 +209,67 @@ fp32 master），attention/lm_head 等 `x@W.T` 走 autocast fp16 GEMM（attentio
 **边界**：组合仍需用户显式 `amp_mlp.enable(True)` + `cfg["MLP_FP16"]=True`（未做成一键 `T.amp()` 模式）；
 `amp_mlp` 的内部 256× 缩放与 `T.GradScaler` 的 loss scale 是两套独立机制，未测二者叠加；
 MLP_FP16 只覆盖 Qwen25 的 FFN 块，其他模型块不自动获得激活 fp16 存储。
+
+## 10. 修正（R96）：R94 速度数字被默认 exact-CE 路径污染 → `TG_CE_FAST=1` 重测
+
+### 10.1 发现
+
+对 BIG 的 ORV ac step 做 cProfile（`v100_r96_profile.py`；3 步共 0.345s，含 profile 开销）：
+- `_cross_entropy_cuda_numpy` cumtime 0.067s/3 = **22ms/步**（前向 numpy 分块 log_softmax）；
+- 其 backward `bw`（`__init__.py:4099`）cumtime 0.157s/3 = **52ms/步**（numpy 算 dl 再 H2D）；
+- 合计 **~74ms/步**，而整步才 0.081s。GEMM 相关（`_gemm_f16_raw` 等）只有 ~5ms 量级。
+- 原因：`_cross_entropy_cuda` 默认走 **exact numpy 路径**（`TG_CE_FAST` 默认关；见 `__init__.py`
+  R38 注释 "optional fast CE (default off = exact numpy path)"）。V3 真实训练用 `TG_CE_FAST=1`（R51/R52）。
+
+微基准（`v100_r96_gemm_micro.py`，V100，min of 5，带 sync）：ORV fp16 GEMM 已与 torch half 同速、
+ORV fp32 与 torch fp32 同速 → **GEMM 不是瓶颈**：
+
+| (M,K,N) | ORV fp32 | ORV f16nt | 加速 | torch fp32 | torch half | f16 rel |
+|---|---:|---:|---:|---:|---:|---:|
+| (1024,1024,4096) | 0.898ms | 0.171ms | **5.26×** | 0.901ms | 0.171ms | 2.90e-4 |
+| (1024,4096,1024) | 0.818ms | 0.159ms | 5.14× | 0.821ms | 0.164ms | 2.58e-4 |
+| (1024,1024,1024) | 0.247ms | 0.063ms | 3.93× | 0.253ms | 0.070ms | 3.33e-4 |
+| (1024,1024,512) | 0.135ms | 0.049ms | 2.75× | 0.141ms | 0.057ms | 3.23e-4 |
+| (256,512,512) | 0.058ms | 0.043ms | 1.34× | 0.061ms | 0.060ms | 2.99e-4 |
+| (1024,256,64) | 0.038ms | 0.026ms | 1.48× | 0.042ms | 0.041ms | 2.85e-4 |
+
+### 10.2 `TG_CE_FAST=1` 重测（同配置同 seed，warm=1，3 步）
+
+| 路径 | BIG step min | avg | 相对 ORV fp32 |
+|---|---:|---:|---:|
+| ORV fp32 | **0.0460** | 0.0462 | 1.00× |
+| **ORV autocast fp16** | **0.0219** | 0.0220 | **2.10×** |
+| torch fp32 | 0.0505 | 0.0508 | — |
+| torch autocast fp16 | 0.0266 | 0.0267 | —（相对 torch fp32 1.90×） |
+| ORV autocast + MLP_FP16 | 0.0219 | 0.0221 | 2.10× |
+
+- **ORV ac 0.0219s 比 torch ac 0.0266s 快 1.21×**；ORV fp32 0.0460s vs torch fp32 0.0505s 基本持平（略快）。
+- 分段（`TG_CE_FAST=1`，BIG，min of 3；`v100_r96_cefast_probe.py`）：
+
+| 路径 | fwd | bwd | opt(AdamW) | 合计 |
+|---|---:|---:|---:|---:|
+| ORV fp32 | 0.0171 | 0.0299 | 0.0027 | 0.0497 |
+| ORV ac | 0.0082 | 0.0105 | 0.0027 | 0.0214 |
+| torch fp32 | 0.0157 | 0.0281 | 0.0069 | 0.0507 |
+| torch ac | 0.0072 | 0.0113 | 0.0069 | 0.0254 |
+
+- PAR 小配置（256 token）：ORV fp32 0.00721 → ac 0.00823；torch fp32 0.00756 → ac 0.00887
+  （小形状 ac 仍略慢于 fp32 —— 固定开销，同 torch 方向）。
+- 3 步 loss（fast CE）：ORV fp32 7.408962→6.396578→6.279780；ORV ac 7.409259→6.395272→6.278599；
+  torch fp32 7.408943→6.396578→6.279772；torch ac 7.408913→6.395523→6.283449；
+  ORV ac+MLP_FP16 7.408982→6.395706→6.282565。
+- 精度（fast CE 下重算）：ORV fp32 vs torch fp32 logits 6.732e-7 / grad max 5.418e-6；
+  **ORV ac vs fp32：logits 6.614e-4、grad max 9.276e-3**（attn 1.760e-3 / mlp 4.474e-3 / other 9.276e-3）；
+  torch ac vs torch fp32：logits 8.820e-4、grad max 1.516e-2。
+  ORV ac+MLP_FP16：logits 6.555e-4、grad 1.422e-3 / 1.430e-3 / 1.179e-3。
+  （loss：orv32 7.021997929 / orv_ac 7.021990299 / torch32 7.021995068 / torch_ac 7.022018433。）
+- peak_live 不变：fp32 1894.5MB / ac 2082.7MB / ac+MLP_FP16 1873.5MB。
+
+### 10.3 结论改动
+
+- R94 §3/§7 的 **1.28×**、**"ORV 慢 torch fp32 1.9×"**、**"torch ac 2.13× 更快"** 均作废 → 以本节为准：
+  **ORV ac 2.10× vs ORV fp32，且比 torch ac 快 1.21×**（BIG 配置，`TG_CE_FAST=1`）。
+- 默认 exact-CE 仍是逐位对 PyT 的路径（本轮不改默认）；做性能对比/实测必须 `TG_CE_FAST=1`。
+  若要把默认切到 fast，需要用户决定（它 loss/grad 与 exact 的 rel ~1e-7~4e-7，见 R51）。
+- 复现：`v100_r96_profile.py`、`v100_r96_gemm_micro.py`、`v100_r96_cefast_probe.py`、
+  `v100_r96_run_cefast.py`；日志 `r94_out/{gemm_micro,profile_ac,*_cefast}.log`。
