@@ -161,3 +161,52 @@ def test_scaler_load_state_dict_validates():
             T.GradScaler().load_state_dict(copy.deepcopy(bad))
     # failed loads must not mutate the target
     assert T.GradScaler().scale == 2.0 ** 16
+
+
+def test_scaler_nan_neginf_and_overflow_all_skip():
+    for bad_val in (np.nan, -np.inf, np.inf):
+        s = T.GradScaler(init_scale=16.0, backoff_factor=0.5)
+        p = _P(np.array([bad_val, 1.0], np.float32))
+        opt = _Opt([p])
+        assert s.step(opt) is False
+        assert opt.done == 0 and s.skipped == 1
+        assert s.scale == 8.0 and s._good == 0
+        # 跳过后梯度被清零，下一步正常梯度可以继续
+        assert p.grad is None
+
+
+def test_scaler_repeated_skips_back_off_and_recover():
+    s = T.GradScaler(init_scale=8.0, backoff_factor=0.5, growth_factor=2.0, growth_interval=2)
+    for k in range(3):
+        opt = _Opt([_P(np.array([np.inf, 1.0], np.float32))])
+        assert s.step(opt) is False
+        assert s.scale == 8.0 * (0.5 ** (k + 1))
+    assert s.skipped == 3 and s.steps == 0
+    for _ in range(2):
+        opt = _Opt([_P(np.array([2.0], np.float32))])
+        assert s.step(opt) is True
+    assert s.scale == 8.0 * (0.5 ** 3) * 2.0 and s.steps == 2 and s._good == 0
+
+
+def test_clip_grad_norm_amp_unscales_and_clips():
+    s = T.GradScaler(init_scale=8.0)
+    p = _P(np.array([3.0 * 8.0, 4.0 * 8.0], np.float32))
+    ok, norm = T.clip_grad_norm_amp([p], 2.0, s)
+    assert ok is True
+    assert abs(norm - 5.0) < 1e-5, norm          # unscaled grads norm = sqrt(3^2+4^2)
+    g = np.asarray(p.grad, np.float32)
+    assert abs(float(np.linalg.norm(g)) - 2.0) < 1e-5
+    np.testing.assert_allclose(g, np.array([3.0, 4.0], np.float32) * (2.0 / 5.0), rtol=1e-5)
+    # no clip when norm <= max_norm
+    p2 = _P(np.array([3.0 * 8.0, 4.0 * 8.0], np.float32))
+    ok2, norm2 = T.clip_grad_norm_amp([p2], 10.0, T.GradScaler(init_scale=8.0))
+    assert ok2 is True and abs(norm2 - 5.0) < 1e-5
+    np.testing.assert_allclose(np.asarray(p2.grad), [3.0, 4.0], rtol=1e-5)
+
+
+def test_clip_grad_norm_amp_nonfinite_skips_clip_and_backs_off():
+    s = T.GradScaler(init_scale=16.0, backoff_factor=0.5)
+    p = _P(np.array([np.nan, 2.0], np.float32))
+    ok, norm = T.clip_grad_norm_amp([p], 1.0, s)
+    assert ok is False and np.isnan(norm)
+    assert s.scale == 8.0 and s.skipped == 1 and s._good == 0

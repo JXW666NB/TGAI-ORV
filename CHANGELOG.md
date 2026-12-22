@@ -58,6 +58,7 @@
 - **M2 group-limited MoE routing helper**：`T.group_limited_topk(logits,top_k,n_groups,topk_groups,score="max"|"top2sum"|"mean")`（`moe_routing.py`；返回 idx + 组外 -inf 的 masked_logits；平局小下标；`top_k ≤ topk_groups*(E/n_groups)` 校验）；`tests/test_moe_group_limited_routing.py` **6 passed**（torch 参考）。**纯 numpy 索引 helper；未接 T.nn.MoE；仅 CPU。**
 - **M1 GGUF Q8_0 量化**：`tg_export_gguf(..., dtype="q8_0")`（norm/bias F32，其余 2D 权重 Q8_0 blocks：f16 scale + int8；file_type=7）；tiny llama GGUF F32 93,792→F16 48,736→**Q8_0 27,616 bytes**；V100 `llama-tokenize` RC=0、`llama-cli` RC=0 正常生成/退出；`tests/test_tg_gguf_export.py` **5 passed**（Q8_0 roundtrip 反量化误差校验）。仅 tiny llama；Qwen2/3 q8 未实加载；无 Q4 等其它量化。
 - **M1 GGUF Qwen2/Qwen3 F16 与 Q8_0 V100 实加载**：qwen2 f16 49,536/q8_0 28,416 bytes、qwen3 f16 49,152/q8_0 28,032 bytes；4 组均 `llama-tokenize` RC=0、`llama-cli` RC=0 正常生成/退出（ROUND64 R81）。仍 tiny 随机权重 + ASCII 词表；Q8_0 为唯一量化。
+- **M3 GradScaler / AMP 裁剪边界**：`T.GradScaler.is_finite(params)`（只读）与 `T.clip_grad_norm_amp(params,max_norm,scaler)`（先 unscale 再 L2 裁剪；非有限梯度返回 `ok=False`，回退 scale 并跳过裁剪/步）；`tests/test_amp_api.py` 新增 NaN/-inf/+inf 跳过、连续 skip 回退与恢复、unscale+clip 正确性测试；`test_amp_api.py`+`test_amp_scaler.py` 22 passed。**仅 CPU amp_api 路径；仍未实现 PyT 逐算子 autocast/全模型 AMP 对照。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。

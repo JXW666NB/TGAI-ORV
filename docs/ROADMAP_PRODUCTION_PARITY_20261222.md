@@ -73,6 +73,7 @@
 - 目标：与 `torch.autocast` 等价的行为（GEMM/conv 等降精，norm/softmax/sum/CE 等保留 fp32；权重/优化器状态 fp32 master；激活可按 dtype 存放→省显存），加 PyT 式 `GradScaler`：动态 loss scale、overflow 检测、skip step、scale 更新、scheduler/state_dict 保存、resume。
 - 先写契约/自动生成 micro-parity tests（与 PyT amp fp16 对照：前向/反向误差、overflow 分支、dtype 规则）；再集成 `v3_pretrain`，跑 5090 上同初值：质量与 fp32 路径的差在容差内、峰值显存显著下降、速度相对 plain-fp32 提升；与 PyT amp16 比速度/显存。
 - 当前 R51 的 `amp` 仅 GEMM cast，**不算**真 AMP；文档不得混称。是否保留它作为 `amp=gemm`，另设 `amp=autocast`。
+- **R82 进展（M3 基础设施）**：`T.GradScaler`(amp_api) 增加只读 `is_finite(params)`；新增 `T.clip_grad_norm_amp(params,max_norm,scaler)`（先 unscale 再 L2 裁剪；非有限梯度返回 `ok=False` 且回退 scale/不计 step）。`tests/test_amp_api.py` 补 NaN/-inf/+inf 跳过、连续 skip 回退与恢复、裁剪正确性测试（CPU；22 passed 含 amp_scaler）。**仍非 PyT 逐算子 autocast：GEMM-cast amp + MLP_FP16 激活低精是现有两条路径；逐算子 autocast、全模型显存/速度对照、v3_pretrain 集成仍待做。**
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

@@ -6537,6 +6537,7 @@ amp_off = _amp_api.amp_off
 amp_state = _amp_api.amp_state
 amp_invalidate = _amp_api.amp_invalidate
 GradScaler = _amp_api.GradScaler
+clip_grad_norm_amp = _amp_api.clip_grad_norm_amp
 
 # ═══════════════════════════════════════════════════════════
 # 库内自省（0.9.97）：T.help() —— 这个库到底提供了什么

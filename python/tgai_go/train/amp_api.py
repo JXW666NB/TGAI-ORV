@@ -36,7 +36,8 @@ import numpy as np
 
 from . import _as_tensor
 
-__all__ = ["amp", "amp_on", "amp_off", "amp_state", "amp_invalidate", "GradScaler"]
+__all__ = ["amp", "amp_on", "amp_off", "amp_state", "amp_invalidate", "GradScaler",
+           "clip_grad_norm_amp"]
 
 
 def _rt():
@@ -286,6 +287,17 @@ class GradScaler(object):
         """Return the current loss scale (PyT GradScaler.get_scale compatible)."""
         return self.scale
 
+    def is_finite(self, params):
+        """Read-only finite check (no unscale / no grad rewrite); True if all grads finite."""
+        for p in params:
+            g = getattr(p, "grad", None)
+            if g is None:
+                continue
+            arr = g.to_numpy() if hasattr(g, "to_numpy") else g
+            if not np.all(np.isfinite(np.asarray(arr, np.float32))):
+                return False
+        return True
+
     def state_dict(self):
         """Serializable state (mirrors PyTorch GradScaler keys + ORV counters).
 
@@ -335,3 +347,55 @@ class GradScaler(object):
         self.skipped = int(state_dict.get("skipped", 0))
         self.steps = int(state_dict.get("steps", 0))
         return self
+
+
+def clip_grad_norm_amp(params, max_norm, scaler):
+    """AMP-aware gradient clipping: unscale first, then L2 clip. Returns (ok, norm).
+
+    PyT convention: ``scaler.unscale_(opt)`` must happen before ``clip_grad_norm_``
+    (clipping scaled grads would compute the wrong norm / clip wrong).
+    ``ok=False`` means a non-finite gradient was found: grads were unscaled in
+    place but NOT clipped and ``scaler`` scale was backed off (skip step).
+    When ``ok=True`` grads are unscaled + clipped in place and the pre-clip norm
+    of the unscaled grads is returned.
+    """
+    params = list(params)
+    bad = scaler.unscale_(params)
+    if bad:
+        scaler.scale *= scaler.backoff_factor
+        scaler._good = 0
+        scaler.skipped += 1
+        return False, float("nan")
+    from .nn_ops import clip_grad_norm_ as _clip
+    total = 0.0
+    max_norm = float(max_norm) if max_norm is not None else None
+    if max_norm is not None and max_norm > 0:
+        try:
+            from . import _as_tensor  # noqa: F401
+            import numpy as _np
+            # compute global norm over unscaled grads (float64 accumulate)
+            sq = 0.0
+            for p in params:
+                g = getattr(p, "grad", None)
+                if g is None:
+                    continue
+                arr = np.asarray(g.to_numpy() if hasattr(g, "to_numpy") else g, np.float64)
+                sq += float(np.sum(arr * arr))
+            total = float(np.sqrt(sq))
+            if total > max_norm:
+                scale = max_norm / (total + 1e-6)
+                for p in params:
+                    g = getattr(p, "grad", None)
+                    if g is None:
+                        continue
+                    try:
+                        if hasattr(g, "_gpu") and g._gpu is not None:
+                            from . import _cuda as _get_cuda
+                            _get_cuda().scale_inplace(g._gpu, float(scale))
+                            continue
+                    except Exception:
+                        pass
+                    p.grad = np.asarray(g, np.float32) * np.float32(scale)
+        except Exception:
+            raise
+    return True, total
