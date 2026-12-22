@@ -70,3 +70,16 @@ dense llama 小模型：D=32, L=2, NH=4, KV=2, head_dim=8, FF=64, vocab=64, max_
   ≤ amax/127、相对 Frobenius <1%）；F32/F16 路径无变化。
 - 边界：仅 tiny llama；Qwen2/3 Q8_0 未实加载；未做 Q4 等其它量化；Q8_0 的 scale/取整实现按
   llama.cpp block 布局手写，已通过 llama.cpp 实加载。
+
+## R81 追加：Qwen2/Qwen3 的 F16 与 Q8_0 GGUF V100 实加载
+
+| arch | dtype | bytes | llama-tokenize | llama-cli (`-p abc -n 4 --no-conversation --single-turn`) |
+|---|---|---:|---|---|
+| qwen2 (QKV bias) | f16 | 49,536 | RC=0 | RC=0、Exiting、无 error/assert |
+| qwen2 | q8_0 | 28,416 | RC=0 | RC=0、Exiting、无 error/assert |
+| qwen3 (q/k norm) | f16 | 49,152 | RC=0 | RC=0、Exiting、无 error/assert |
+| qwen3 | q8_0 | 28,032 | RC=0 | RC=0、Exiting、无 error/assert |
+
+Qwen2/Qwen3 先前只验证 F32；本轮补齐 F16 混合（norm/bias F32）与 Q8_0（norm/bias 可按 F32；
+qwen2 bias 全部保留 F32）。仍只验证 tiny 随机权重 + ASCII 64 token 词表（无 merges），
+未做 Q4 等其它量化、未测真实 Qwen 词表。
