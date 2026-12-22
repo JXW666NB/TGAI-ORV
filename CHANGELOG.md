@@ -42,6 +42,7 @@
 - **M4：张量并行 column/row linear same-math 参考**（`parallel_linear.py`）：`column_parallel_linear/backward`、`row_parallel_linear/backward`（numpy + ProcessGroup；W 按 out/in 维切分；all_reduce sum；bias replicated）；`tests/test_parallel_linear.py` **7 passed**（world=1/2/4，输出/grad_x/grad_W/grad_b 对完整线性 ≤1e-5 rel）。**未接 ORV autograd；线程模拟，非多进程/多卡/NCCL 实测。**
 - **M1：TG4→GGUF v3 写出**（`tg_export_gguf`，dense Llama/Qwen2/Qwen3，**F32 only**）：llama.cpp tensor 名映射、weights 来自 load_tg（RoPE 反置换后）、tokens/merges/special ids/token_type 基本元数据；MoE/未知 tensor 明确拒绝。用现有 `GGUFReader` roundtrip：21 tensors dims/数据逐元素一致 + metadata/config 正确（`tests/test_tg_gguf_export.py` 2 passed）。**未用 llama.cpp 实加载验证；无 F16/量化/pre-tokenizer；Qwen2/Qwen3 GGUF 未端到端测。**
 - **M1 GGUF 真实 llama.cpp 验证（V100）**：补 `tokenizer.ggml.pre`（llama→"default"、qwen2/3→"qwen2"）；`llama-tokenize.exe` RC=0（a/b/c→4/5/6；pre warning 消失）；`llama-cli.exe` 成功加载并生成 4 token（`--no-conversation --single-turn`）。证据 `docs/measurements/ROUND64_GGUF_LLAMACPP_20261222.md`。剩余：ASCII 测试词表缺 newline token、llama-tokenize n_ctx_train 报 0（未定位）、Qwen2/3 GGUF 与 merges 未实加载；F32 only。
+- **GGUF Qwen2/Qwen3 实加载（V100）**：tiny Qwen2（QKV bias, 27 tensors）/ Qwen3（q_norm+k_norm, 25 tensors）GGUF 均 `llama-tokenize` RC=0、`llama-cli` 正常加载生成 4 token；`tests/test_tg_gguf_export.py` 3 passed（新增 qwen2 bias metadata + pre 断言）。真实 Qwen 词表/merges 仍未实加载；F32 only。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。

@@ -42,17 +42,25 @@ def _dense_tensors():
     return t
 
 
-def _make_tg(tmp_path, names=None):
+def _make_tg(tmp_path, names=None, qwen2=False):
     tensors = _dense_tensors()
+    if qwen2:
+        rng = np.random.default_rng(99)
+        for i in range(2):
+            p = "blocks.%d." % i
+            tensors[p + "attn.q_proj.bias"] = rng.normal(0, .01, (32,)).astype(np.float32)
+            tensors[p + "attn.k_proj.bias"] = rng.normal(0, .01, (16,)).astype(np.float32)
+            tensors[p + "attn.v_proj.bias"] = rng.normal(0, .01, (16,)).astype(np.float32)
     if names:
         tensors.update(names)
     wr = E.TGWriter(n_layers=2, d_model=32, n_heads=4, d_ff=64, vocab=len(TOKENS),
                     max_seq=128, n_experts=1, n_activated=1, rope_theta=500000.0,
-                    n_kv_heads=2, weight_dtype=tg4.DT_FP32, arch=1)
+                    n_kv_heads=2, weight_dtype=tg4.DT_FP32, arch=3 if qwen2 else 1)
     wr.set_tokenizer(TOKENS, merges=[], special_ids=[0, 2, 3, 1])
     tok = wr._tokenizer_bytes()
     cfg = dict(n_layers=2, d_model=32, n_heads=4, head_dim=8, d_ff=64, vocab=len(TOKENS),
-               max_seq=128, n_kv_heads=2, n_experts=1, n_activated=1, arch=1,
+               max_seq=128, n_kv_heads=2, n_experts=1, n_activated=1,
+               arch=3 if qwen2 else 1,
                weight_dtype=tg4.DT_FP32, rope_theta=500000, pad_id=0, bos_id=2,
                eos_id=3, unk_id=1)
     p = str(tmp_path / "m.tg")
@@ -75,6 +83,7 @@ def test_tg_to_gguf_roundtrip_dense_llama(tmp_path):
         assert md["llama.attention.head_count"] == 4
         assert md["llama.attention.head_count_kv"] == 2
         assert md["tokenizer.ggml.tokens"] == TOKENS
+        assert md["tokenizer.ggml.pre"] == "default"
         assert md["tokenizer.ggml.bos_token_id"] == 2
         assert md["tokenizer.ggml.eos_token_id"] == 3
         cfg = r.get_config()
@@ -110,3 +119,21 @@ def test_tg_to_gguf_rejects_moe(tmp_path):
     with pytest.raises(NotImplementedError, match="dense GGUF 映射之外"):
         tg_export_gguf(tgp, str(tmp_path / "bad.gguf"))
     assert not (tmp_path / "bad.gguf").exists()
+
+
+def test_tg_to_gguf_qwen2_bias_metadata(tmp_path):
+    tgp = _make_tg(tmp_path, qwen2=True)
+    out = str(tmp_path / "q2.gguf")
+    info = tg_export_gguf(tgp, out)
+    assert info["arch"] == "qwen2"
+    assert "blk.0.attn_q.bias" in info["tensors"]
+    r = GGUFReader(out)
+    try:
+        md = r.metadata
+        assert md["general.architecture"] == "qwen2"
+        assert md["qwen2.attention.head_count_kv"] == 2
+        assert md["tokenizer.ggml.pre"] == "qwen2"
+        assert "blk.0.attn_k.bias" in r.tensors
+        assert r.read_tensor_data("blk.0.attn_q.bias") is not None
+    finally:
+        r.close()

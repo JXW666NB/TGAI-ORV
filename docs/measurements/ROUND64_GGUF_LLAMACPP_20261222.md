@@ -30,3 +30,17 @@ dense llama 小模型：D=32, L=2, NH=4, KV=2, head_dim=8, FF=64, vocab=64, max_
 - Qwen2/Qwen3 的 `tokenizer.ggml.pre="qwen2"` 与 merges 尚未在 llama.cpp 实测；本轮只验证 llama arch、
   空 merges 的 ASCII 词表。
 - 仅 F32；无 F16/量化。
+
+## R65 追加：Qwen2（QKV bias）与 Qwen3（q_norm/k_norm）tiny GGUF 实加载
+
+用同尺寸 tiny Qwen2/Qwen3 权重（V=64,D=32,L=2,NH=4,KV=2,head_dim=8,FF=64；ASCII 64 tokens）：
+
+| arch | tensors | llama-tokenize | llama-cli (`--no-conversation --single-turn -n 4`) |
+|---|---:|---|---|
+| qwen2（含 attn_q/k/v.bias） | 27 | RC=0，a/b/c→4/5/6 | 成功加载、生成 4 token、Exiting；无 error |
+| qwen3（含 attn_q_norm/attn_k_norm） | 25 | RC=0，a/b/c→4/5/6 | 成功加载、生成 4 token、Exiting；无 error |
+
+- 元数据 `general.architecture` 分别 qwen2/qwen3，`tokenizer.ggml.pre="qwen2"`；`GGUFReader` 单测已加 Qwen2 bias 路径
+  （`tests/test_tg_gguf_export.py` 3 passed）。
+- 实测仍有 1 条 `W load` 警告（同为测试词表缺 newline token）；未用真实 Qwen 词表/merges。
+- V100 上仍在 `D:\orv_r58` 测试包，未改 V100 已安装的旧 tgai_go。
