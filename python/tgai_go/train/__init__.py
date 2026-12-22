@@ -1141,6 +1141,12 @@ class Tensor:
         # 使 2D×2D 的 (X @ W^T) 走 fp32 前向 GEMM 的 fp16 输入路径（fp32 累加/master；反向沿用已有
         # use16 逻辑；形状不划算时自动退回 fp32）。作用域退出后恢复进入前状态。
         _ac_dt = _amp_api.autocast_dtype_for("matmul")
+        # R94: capture the forward-time autocast decision for THIS op.  PyTorch's
+        # autocast caches the dtype it chose for an op and reuses that choice in
+        # the backward pass even when `.backward()` is called outside the
+        # `with torch.autocast(...)` block.  The closure below therefore reads
+        # this captured flag (not the live scope) so fwd and bwd agree.
+        _ac_fp16 = (_ac_dt == "fp16")
         _ac_restore = None
         if _ac_dt == "fp16" and not getattr(rt, "fp16_gemm", False):
             rt.fp16_gemm = True
@@ -1197,7 +1203,10 @@ class Tensor:
                     # dA = g @ W，dW = g^T @ A。不再经过物化的 W^T。
                     # fp16 版：g/a 转进复用 scratch，W 用按代缓存的影子；
                     # 形状不划算（结果维度 <512）或出错则回退 fp32。
-                    use16 = (getattr(rt, "fp16_gemm", False)
+                    # R94: `_ac_fp16` = autocast scope active at forward time
+                    # (captured like PyTorch's per-op autocast cache);
+                    # `rt.fp16_gemm` keeps the legacy global switch behaviour.
+                    use16 = ((_ac_fp16 or getattr(rt, "fp16_gemm", False))
                              and _N >= 512 and _K >= 512)
                     g16 = None
                     if use16:
@@ -1219,7 +1228,7 @@ class Tensor:
                     if _src.requires_grad:
                         if g16 is not None:
                             try:
-                                a16 = _fp16_scratch(_a)
+                                a16 = _fp16_scratch(_a, 1)
                                 rt.cast_f32_to_f16_into(_a, a16)
                                 _acc(grads, _src,
                                      rt.gemm_f16_tn_raw(g16, a16, _M, _N, _K))
@@ -3433,19 +3442,26 @@ def fp16_shadows_invalidate():
 _FP16_SCRATCH = {}
 
 
-def _fp16_scratch(src_buf):
-    """按元素数复用一块 fp16 scratch（避免每次 GEMM 前都分配）。
+def _fp16_scratch(src_buf, slot=0):
+    """按 (元素数, 槽位) 复用一块 fp16 scratch（避免每次 GEMM 前都分配）。
 
     同一条流上 kernel 有序，所以下一行的 cast 一定在上一个 GEMM 之后执行 —— 复用安全。
+
+    ★ R94 bugfix：反向 `dW = g^T @ a` 同时需要 g16 与 a16 两块。旧实现只按元素数
+      做 key；当 g 与 a 元素数相同（N==K 的方阵：D=512 的 q/k/v/out_proj）时，
+      `_fp16_scratch(_a)` 会拿到与 g16 **同一块 buffer**，cast 后 g16 被 a 覆盖，
+      dW 变成 `a^T @ a`。V100 实测（R94）：q/k_proj 的 dW 从 fp32 的 2.3e-3 爆到
+      6.3e2。现在用 (n, slot)：slot 0 = 前向激活 / 反向 g；slot 1 = 反向 a。
     """
     n = int(src_buf.n)
-    buf = _FP16_SCRATCH.get(n)
+    key = (n, int(slot))
+    buf = _FP16_SCRATCH.get(key)
     if buf is None:
         rt = _cuda()
         buf = rt.empty((n,), dtype=__import__("numpy").float16)
         if len(_FP16_SCRATCH) > 64:
             _FP16_SCRATCH.clear()
-        _FP16_SCRATCH[n] = buf
+        _FP16_SCRATCH[key] = buf
     return buf
 
 
