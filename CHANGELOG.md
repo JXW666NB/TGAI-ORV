@@ -56,6 +56,7 @@
 - **M2 AdaLN-Zero 调制层**：`T.nn.AdaLNZero` + `T.apply_adaln_gate`（zero_init 时 gate=0、mod=LN(x)；`mod=LN(x)*(1+scale)+shift`；cond 支持广播）；CPU `tests/test_adaln_zero.py` 2 passed（前向+全梯度 ≤5e-5）；V100 fwd 1.98e-7、gate 8.48e-8、全梯度 8.6e-8–1.8e-7。**纯组合；无完整 DiT block/2D adaLN；未接训练。**
 - **M2 通用 MoE E/top-k V100 CUDA parity**：E=5/K=3 softmax、E=4/K=2+sigmoid+shared、E=7/K=4 softmax_topk、E=6/K=2+shared；fwd/xgrad/router grad/专家 wgrad 均 **1e-7–8.2e-7**（`v100_gpu_verify_moe_generic.py`）。仍仅小形状；group-limited routing / sorted-vs-mask 未做。
 - **M2 group-limited MoE routing helper**：`T.group_limited_topk(logits,top_k,n_groups,topk_groups,score="max"|"top2sum"|"mean")`（`moe_routing.py`；返回 idx + 组外 -inf 的 masked_logits；平局小下标；`top_k ≤ topk_groups*(E/n_groups)` 校验）；`tests/test_moe_group_limited_routing.py` **6 passed**（torch 参考）。**纯 numpy 索引 helper；未接 T.nn.MoE；仅 CPU。**
+- **M1 GGUF Q8_0 量化**：`tg_export_gguf(..., dtype="q8_0")`（norm/bias F32，其余 2D 权重 Q8_0 blocks：f16 scale + int8；file_type=7）；tiny llama GGUF F32 93,792→F16 48,736→**Q8_0 27,616 bytes**；V100 `llama-tokenize` RC=0、`llama-cli` RC=0 正常生成/退出；`tests/test_tg_gguf_export.py` **5 passed**（Q8_0 roundtrip 反量化误差校验）。仅 tiny llama；Qwen2/3 q8 未实加载；无 Q4 等其它量化。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。

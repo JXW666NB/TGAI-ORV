@@ -57,3 +57,16 @@ dense llama 小模型：D=32, L=2, NH=4, KV=2, head_dim=8, FF=64, vocab=64, max_
 - GGUF bytes：F32 93,792 → F16 混合 48,736（约 0.52×）；`tests/test_tg_gguf_export.py` **4 passed**
   （混合类型 roundtrip：norm/bias 按 F32、其余按 F16 与 load_tg 值逐元素相等）。
 - 仍只验证 tiny llama arch；Qwen2/3 的 F16 未实加载；无量化。
+
+## R80 追加：Q8_0 量化 GGUF（norm/bias 保 F32）V100 实加载
+
+- `tg_export_gguf(..., dtype="q8_0")`：norm 权重与所有 `.bias` 保持 F32；其余 2D 权重按 GGML Q8_0
+  块量化（每 32 元素：f16 scale `d=max|x|/127` + 32 int8 → 34 bytes/块）；`general.file_type=7`。
+  不满足 32 整除/非 2D 的 tensor 留在 F32（本 fixture 全部 2D 权重可量化）。
+- tiny llama ASCII GGUF：F32 **93,792** → F16 混合 **48,736** → **Q8_0 27,616 bytes**（约 0.294× F32）。
+- **V100**：`llama-tokenize` **RC=0**；`llama-cli ... -p abc -n 4 --no-conversation --single-turn`
+  **RC=0、Exiting、无 error/assert**，生成 4 token（`Prompt ~611.6 t/s | Generation ~2158.3 t/s`）。
+- `tests/test_tg_gguf_export.py` **5 passed**：新增 Q8_0 roundtrip（type 8/F32 norm-bias/分块反量化误差
+  ≤ amax/127、相对 Frobenius <1%）；F32/F16 路径无变化。
+- 边界：仅 tiny llama；Qwen2/3 Q8_0 未实加载；未做 Q4 等其它量化；Q8_0 的 scale/取整实现按
+  llama.cpp block 布局手写，已通过 llama.cpp 实加载。

@@ -167,3 +167,43 @@ def test_tg_to_gguf_f16_roundtrip(tmp_path):
             tg_export_gguf(tgp, str(tmp_path / "bad.gguf"), dtype="q4")
     finally:
         r.close()
+
+
+def test_tg_to_gguf_q8_0_roundtrip(tmp_path):
+    tgp = _make_tg(tmp_path)
+    out = str(tmp_path / "m_q8.gguf")
+    info = tg_export_gguf(tgp, out, dtype="q8_0")
+    assert info["dtype"] == "q8_0"
+    r = GGUFReader(out)
+    try:
+        assert r.metadata["general.file_type"] == 7
+        ck = C.load_tg(tgp)
+        expected = {}
+        for n, arr in ck.weights.items():
+            if ".rope." in n:
+                continue
+            gn = _gguf_tensor_name(orv_to_hf_name(n))
+            if gn:
+                expected[gn] = np.asarray(arr, np.float32)
+        assert set(r.tensors) == set(expected)
+        n_q8 = 0
+        for gn, arr in expected.items():
+            info_t = r.tensors[gn]
+            is_q8 = (not ("norm" in gn or gn.endswith(".bias"))) and arr.ndim == 2
+            assert info_t["dtype"] == (8 if is_q8 else 0), (gn, info_t["dtype"])
+            raw = r.read_tensor_data(gn)
+            if not is_q8:
+                np.testing.assert_array_equal(np.frombuffer(raw, np.float32), arr.reshape(-1))
+                continue
+            n_q8 += 1
+            blocks = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+            d = blocks[:, :2].copy().view("<f2").astype(np.float32).reshape(-1)
+            q = blocks[:, 2:].copy().view(np.int8).astype(np.float32)
+            deq = (q * d[:, None]).reshape(arr.shape)
+            rel = float(np.linalg.norm(deq - arr) / max(1e-9, np.linalg.norm(arr)))
+            assert rel < 0.01, (gn, rel)
+            amax = float(np.abs(arr).max())
+            assert float(np.abs(deq - arr).max()) <= amax / 127.0 + 1e-6
+        assert n_q8 > 0
+    finally:
+        r.close()

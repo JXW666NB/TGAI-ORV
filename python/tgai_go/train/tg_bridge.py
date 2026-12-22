@@ -300,6 +300,23 @@ def _gguf_tensor_name(hf_name):
     return ("blk.%s.%s" % (i, t)) if t else None
 
 
+def _quantize_q8_0(arr):
+    """GGML Q8_0 blocks: 32 elems → f16 scale d=max|x|/127 + 32 int8 (34 bytes)."""
+    a = np.asarray(arr, np.float32).reshape(-1)
+    if a.size % 32:
+        raise ValueError("Q8_0 需要元素数被 32 整除，收到 %d" % a.size)
+    blocks = a.reshape(-1, 32)
+    amax = np.abs(blocks).max(axis=1)
+    d16 = (amax / np.float32(127.0)).astype(np.float16)
+    d32 = d16.astype(np.float32)
+    inv = np.where(d32 > 0, 1.0 / d32, 0.0).astype(np.float32)
+    q = np.clip(np.rint(blocks * inv[:, None]), -127, 127).astype(np.int8)
+    out = np.empty((blocks.shape[0], 34), np.uint8)
+    out[:, :2] = d16.astype("<f2").view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = q.view(np.uint8)
+    return np.ascontiguousarray(out.reshape(-1)).tobytes()
+
+
 def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None, dtype="f32",
                    pad_id=None, bos_id=None, eos_id=None, unk_id=None):
     """Export dense TG4 (Llama/Qwen2/Qwen3) to a GGUF v3 file (F32 tensors).
@@ -308,12 +325,13 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None, dtype="f32",
     Tensor names follow llama.cpp (token_embd / blk.i.attn_q / ffn_gate / ...);
     weights come from checkpoints.load_tg (already RoPE-layout depermuted).
     Tokenizer metadata: tokens + merges (if present) + special ids; basic GPT-2
-    BPE model tag.  dtype: "f32" (ggml type 0) or "f16" (ggml type 1); no
-    quantisation.  Roundtrip verified with tools/gguf_to_tg.py reader and
+    BPE model tag.  dtype: "f32" (type 0), "f16" (mostly F16, type 1) or
+    "q8_0" (mostly Q8_0, type 8; norms/biases F32).  Roundtrip verified with
+    tools/gguf_to_tg.py reader and
     llama.cpp (llama-tokenize/llama-cli).
     """
-    if dtype not in ("f32", "f16"):
-        raise ValueError("tg_export_gguf dtype 只支持 'f32'/'f16'，收到 %r" % (dtype,))
+    if dtype not in ("f32", "f16", "q8_0"):
+        raise ValueError("tg_export_gguf dtype 只支持 'f32'/'f16'/'q8_0'，收到 %r" % (dtype,))
     r = tg4.TG4(tg_path)
     try:
         h = r.header
@@ -354,6 +372,7 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None, dtype="f32",
         if not np.array_equal(tensors["output.weight"], tensors["token_embd.weight"]):
             raise C.CheckpointError("tie_embeddings=True 但 lm_head 与 embedding 不一致")
         tensors.pop("output.weight")
+    payloads = {}
     if dtype == "f16":
         # llama.cpp's usual "mostly F16" convention: norms and biases stay F32
         # (all-F16 norm/bias triggers CUDA binbcast asserts in llama.cpp).
@@ -361,8 +380,20 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None, dtype="f32",
             v, np.float32 if ("norm" in k or k.endswith(".bias")) else np.float16)
             for k, v in tensors.items()}
         file_type = 1
+        payloads = {k: (1 if v.dtype == np.float16 else 0, v.tobytes(order="C"))
+                    for k, v in tensors.items()}
+    elif dtype == "q8_0":
+        # llama.cpp's usual "mostly Q8_0": norms/biases F32; eligible 2D weights Q8_0.
+        file_type = 7
+        for k, v in tensors.items():
+            if (("norm" in k) or k.endswith(".bias") or v.ndim != 2 or (v.size % 32)):
+                payloads[k] = (0, np.ascontiguousarray(v, np.float32).tobytes(order="C"))
+            else:
+                payloads[k] = (8, _quantize_q8_0(v))
     else:
         file_type = 0
+        payloads = {k: (0, np.ascontiguousarray(v, np.float32).tobytes(order="C"))
+                    for k, v in tensors.items()}
     if not toks:
         raise ValueError("TG4 无 TOK 分词段（tokens 为空），无法写 GGUF tokenizer 元数据；"
                          "修法：先用 export.save_tg 等带词表的路径导出")
@@ -421,9 +452,9 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None, dtype="f32",
     for name in names:
         arr = tensors[name]
         dims = list(reversed(arr.shape))
-        typ = 1 if arr.dtype == np.float16 else 0
+        typ, raw0 = payloads[name]
         infos.append((name, dims, typ, off))
-        off = ((off + int(arr.nbytes)) + _GGUF_ALIGN - 1) // _GGUF_ALIGN * _GGUF_ALIGN
+        off = ((off + len(raw0)) + _GGUF_ALIGN - 1) // _GGUF_ALIGN * _GGUF_ALIGN
     with open(out_path, "wb") as f:
         f.write(struct.pack("<IIQQ", 0x46554747, 3, len(names), len(kv)))
         for k, v in kv:
@@ -440,8 +471,7 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None, dtype="f32",
         cur = 0
         for name, dims, typ, o in infos:
             assert o == cur
-            arr = tensors[name]
-            raw = arr.tobytes(order="C")
+            raw = payloads[name][1]
             f.write(raw)
             cur += len(raw)
             p = (-cur) % _GGUF_ALIGN
