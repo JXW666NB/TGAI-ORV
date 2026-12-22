@@ -103,7 +103,7 @@ tg_load_model(path) -> 权重 dict + cfg (+tokenizer)
   - `tg_inspect` 无需解析对象/不 unpickle，返回 sections/mode/requires_objects/metadata；
   - 普通 TG4 模型文件仍读作模型，不会被误当 TGArchive；
   - 测试 `tests/test_tg_archive.py` + `test_tg4_extra_sections.py`：本机 **11 passed**（含毒丸对象验证 safe 加载不执行 `__reduce__`、`__reduce__` 仅在显式 allow 后触发）。
-- [ ] **尚未做**：`SEC_OPT` 真正写优化器状态（当前 optimizer 打包为 PKL 或 safe 嵌套对象）；`ckpt.save_checkpoint` 单文件迁移；`tg_export_gguf`；HF qwen3/更全验收；TGArchive→`.pt` 互转；ORV Tensor 带 requires_grad 的“整模型”封装（当前只保存其数值 ndarray）。
+- [ ] **尚未做**：`SEC_OPT` 真正写优化器状态（当前 optimizer 打包为 PKL 或 safe 嵌套对象）；`ckpt.save_checkpoint` 单文件迁移；HF qwen3/更全验收；TGArchive→`.pt` 互转；ORV Tensor 带 requires_grad 的“整模型”封装（当前只保存其数值 ndarray）。
 - [x] 安全边界（R55）：OBJ 编码/解码递归深度上限 64、节点数 2,000,000、单数组 8 GiB、总 blob 32 GiB、manifest 64 MiB；损坏/越界 node、数组 shape/byte 长度不匹配、非法 dtype、截断/坏 magic 统一 `TGArchiveError`（`tests/test_tg_archive_limits.py` 6 passed）。`map_location` 仍仅支持 None/'cpu'。
 - [x] 2026-12-22 增补 `python/tgai_go/train/tg_bridge.py`（`tgai_go.train` 导出）：
   - `tg_export_safetensors(tg_path, out_path, map_names=False, metadata=None)`：纯 numpy safetensors 写出（无强制 safetensors 依赖）；通用保留 TG4 tensor 名；测试 roundtrip。
@@ -111,3 +111,4 @@ tg_load_model(path) -> 权重 dict + cfg (+tokenizer)
   - **已知限制**：旧 TG4 文件 ARC 可能无 `eps`/`rope_scaling`（新写入已补；load_tg 默认 1e-6；可显式传 `eps=`/`rope_scaling=`）；GGUF 导出仍未实现；尚未从 ORV 训练 checkpoint 端到端验证（当前用 HF→TG4 构造的测试夹具）。
 - [x] 2026-12-22 追加：`export.save_tg(..., arc=...)` 与 `ckpt.save_checkpoint` 现在把 `cfg["eps"]` / `cfg["rope_scaling"]` 写入 TG4 `ARC`；`tg_export_hf_dir` 优先从 `ARC` 读 `eps`/`rope_scaling`（显式参数仍可覆盖）。`tests/test_tg_hf_export.py::test_tg_to_hf_dir_llama_loads_and_matches_logits` 现在不传 `eps=`、由 ARC 的 1e-5 恢复并 logits ≤1e-5；默认仍 1e-6 兼容旧 TG4。
 - [x] 2026-12-22 追加：**Qwen3 q_norm/k_norm** tiny 模型端到端验证通过（logits rel=0.0）；`tests/test_tg_hf_export.py` 5 passed（Llama/Qwen2/Qwen3 + safetensors roundtrip + MoE 拒绝）。
+- [x] 2026-12-22 追加：**`tg_export_gguf(tg_path, out_path, ...)`**（`tg_bridge.py`）：dense Llama/Qwen2/Qwen3 → GGUF v3（**F32 only**）；llama.cpp 风格 tensor 名（token_embd / blk.i.attn_q / ffn_gate / ...；weights 来自 load_tg 已反置换 RoPE）；基本 tokenizer 元数据（tokens、merges 转字符串、special ids、token_type、model=gpt2）；MoE/未映射 tensor 明确拒绝。用现有 `tools/gguf_to_tg.py::GGUFReader` roundtrip：21 个 tensor 的 dims/原始数据逐元素一致、metadata/config 正确（`tests/test_tg_gguf_export.py` 2 passed）。**未用 llama.cpp 实加载验证；无 F16/量化；无 pre-tokenizer 字段；Qwen2/Qwen3 GGUF 路径未端到端测。**

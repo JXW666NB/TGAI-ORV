@@ -13,6 +13,8 @@ Scope (honest):
 """
 import json
 import os
+import re
+import struct
 import struct
 
 import numpy as np
@@ -206,3 +208,231 @@ def tg_export_hf_dir(tg_path, out_dir, *, max_layers=None, eps=None, rope_scalin
     return {"dir": out_dir, "safetensors": st_path,
             "config": os.path.join(out_dir, "config.json"),
             "n_tensors": len(hf_weights), "arch": arch}
+
+
+# ---------------------------------------------------------------------------
+# TG4 -> GGUF v3 writer (dense Llama/Qwen2/Qwen3, F32; basic tokenizer meta)
+# ---------------------------------------------------------------------------
+_GGUF_ALIGN = 32
+_GGUF_ARCH = {"llama": "llama", "qwen2": "qwen2", "qwen3": "qwen3"}
+
+
+def _gguf_pack_str(s):
+    b = str(s).encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _gguf_pack_elem(et, v):
+    if et == 7:
+        return struct.pack("<?", bool(v))
+    if et == 4:
+        return struct.pack("<I", int(v))
+    if et == 5:
+        return struct.pack("<i", int(v))
+    if et == 6:
+        return struct.pack("<f", float(v))
+    if et == 8:
+        return _gguf_pack_str(v)
+    raise NotImplementedError("GGUF array elem type %r 不支持" % (et,))
+
+
+def _gguf_kv(key, value):
+    """key + typed value (GGUF v3).  Scalars: bool/int/float/str; list of same."""
+    out = bytearray(_gguf_pack_str(key))
+    if isinstance(value, bool):
+        out += struct.pack("<I?", 7, value)
+    elif isinstance(value, int):
+        if 0 <= value <= 0xFFFFFFFF:
+            out += struct.pack("<II", 4, value)
+        elif -0x80000000 <= value <= 0x7FFFFFFF:
+            out += struct.pack("<Ii", 5, value)
+        else:
+            out += struct.pack("<Iq", 11, value)
+    elif isinstance(value, float):
+        out += struct.pack("<If", 6, value)
+    elif isinstance(value, str):
+        out += struct.pack("<I", 8) + _gguf_pack_str(value)
+    elif isinstance(value, (list, tuple)):
+        if all(isinstance(x, bool) for x in value):
+            et = 7
+        elif all(isinstance(x, str) for x in value):
+            et = 8
+        elif all(isinstance(x, int) and not isinstance(x, bool) for x in value):
+            et = 5
+        elif all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
+            et = 6
+        else:
+            raise TypeError("GGUF metadata array 元素类型不支持: %s" % (key,))
+        out += struct.pack("<IIQ", 9, et, len(value))
+        for x in value:
+            out += _gguf_pack_elem(et, x)
+    else:
+        raise TypeError("GGUF metadata 值类型不支持: %s=%r" % (key, type(value)))
+    return bytes(out)
+
+
+def _gguf_tensor_name(hf_name):
+    """HF Llama/Qwen state_dict name → llama.cpp GGUF tensor name (None if unknown)."""
+    if hf_name == "model.embed_tokens.weight":
+        return "token_embd.weight"
+    if hf_name == "model.norm.weight":
+        return "output_norm.weight"
+    if hf_name == "lm_head.weight":
+        return "output.weight"
+    m = re.match(r"^model\.layers\.(\d+)\.(.+)$", hf_name)
+    if not m:
+        return None
+    i, s = m.group(1), m.group(2)
+    table = {
+        "input_layernorm.weight": "attn_norm.weight",
+        "post_attention_layernorm.weight": "ffn_norm.weight",
+        "self_attn.q_proj.weight": "attn_q.weight", "self_attn.q_proj.bias": "attn_q.bias",
+        "self_attn.k_proj.weight": "attn_k.weight", "self_attn.k_proj.bias": "attn_k.bias",
+        "self_attn.v_proj.weight": "attn_v.weight", "self_attn.v_proj.bias": "attn_v.bias",
+        "self_attn.o_proj.weight": "attn_output.weight",
+        "self_attn.q_norm.weight": "attn_q_norm.weight",
+        "self_attn.k_norm.weight": "attn_k_norm.weight",
+        "mlp.gate_proj.weight": "ffn_gate.weight",
+        "mlp.up_proj.weight": "ffn_up.weight",
+        "mlp.down_proj.weight": "ffn_down.weight",
+    }
+    t = table.get(s)
+    return ("blk.%s.%s" % (i, t)) if t else None
+
+
+def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None,
+                   pad_id=None, bos_id=None, eos_id=None, unk_id=None):
+    """Export dense TG4 (Llama/Qwen2/Qwen3) to a GGUF v3 file (F32 tensors).
+
+    Scope: dense attention+MLP only (same allow-list as HF export; MoE raises).
+    Tensor names follow llama.cpp (token_embd / blk.i.attn_q / ffn_gate / ...);
+    weights come from checkpoints.load_tg (already RoPE-layout depermuted).
+    Tokenizer metadata: tokens + merges (if present) + special ids; basic GPT-2
+    BPE model tag.  F32 only (no quantisation/F16); not yet verified with
+    llama.cpp inference — roundtrip is verified with tools/gguf_to_tg.py reader.
+    """
+    r = tg4.TG4(tg_path)
+    try:
+        h = r.header
+        max_seq = int(h.get("max_seq") or 0)
+        tg_names = r.names()
+        arc = r.json_section(tg4.SEC_ARC) or {}
+        toks, merges, _spec = r.tokenizer()
+        hp = {k: h.get(k) for k in ("pad_id", "bos_id", "eos_id", "unk_id")}
+    finally:
+        r.close()
+    extra = [n for n in tg_names
+             if not any(re.match(p, n) for p in _TG4_DENSE_ALLOWED)]
+    if extra:
+        raise NotImplementedError("TG4 含 dense GGUF 映射之外的 tensor（前 5 个：%s）；"
+                                  "拒绝导出缺权重的 GGUF" % (extra[:5],))
+    ck = C.load_tg(tg_path, max_layers=max_layers)
+    weights, cfg = dict(ck.weights), dict(ck.config)
+    arch = str(cfg.get("arch", "qwen2")).lower()
+    if arch not in _GGUF_ARCH:
+        raise NotImplementedError("GGUF 导出目前只支持 dense llama/qwen2/qwen3，收到 arch=%r"
+                                  % (arch,))
+    garch = _GGUF_ARCH[arch]
+    tensors = {}
+    for n, arr in weights.items():
+        if ".rope." in n:
+            continue
+        hn = orv_to_hf_name(n)
+        if hn is None:
+            raise NotImplementedError("GGUF 导出：无 HF 映射的 tensor %r" % (n,))
+        gn = _gguf_tensor_name(hn)
+        if gn is None:
+            raise NotImplementedError("GGUF 导出：无 llama.cpp 名称映射的 tensor %r" % (hn,))
+        tensors[gn] = np.ascontiguousarray(arr, np.float32)
+    if "token_embd.weight" not in tensors:
+        raise C.CheckpointError("GGUF 导出缺 token_embedding.weight")
+    tie = bool(cfg.get("tie_embeddings", "lm_head.weight" not in weights))
+    if tie and "output.weight" in tensors:
+        if not np.array_equal(tensors["output.weight"], tensors["token_embd.weight"]):
+            raise C.CheckpointError("tie_embeddings=True 但 lm_head 与 embedding 不一致")
+        tensors.pop("output.weight")
+    if not toks:
+        raise ValueError("TG4 无 TOK 分词段（tokens 为空），无法写 GGUF tokenizer 元数据；"
+                         "修法：先用 export.save_tg 等带词表的路径导出")
+    n_embd = int(cfg["n_embd"]); n_head = int(cfg["n_head"])
+    dh = int(cfg.get("head_dim") or (n_embd // n_head))
+    n_kv = int(cfg.get("n_head_kv") or n_head)
+    eps_v = float(eps if eps is not None else arc.get("eps", cfg.get("eps", 1e-6)))
+    if pad_id is None: pad_id = int(hp.get("pad_id", 0) or 0)
+    if bos_id is None: bos_id = int(hp.get("bos_id", 2) or 2)
+    if eos_id is None: eos_id = int(hp.get("eos_id", 3) or 3)
+    if unk_id is None: unk_id = int(hp.get("unk_id", 1) or 1)
+    V = len(toks)
+    merge_strs = []
+    for ab in merges:
+        try:
+            a, b = int(ab[0]), int(ab[1])
+        except Exception:
+            continue
+        if 0 <= a < V and 0 <= b < V:
+            merge_strs.append("%s %s" % (toks[a], toks[b]))
+    token_type = [1] * V
+    for sid in (pad_id, bos_id, eos_id, unk_id):
+        if 0 <= sid < V:
+            token_type[sid] = 3
+    kv = [
+        ("general.architecture", garch),
+        ("general.name", "tgai-orv-dense"),
+        ("general.file_type", 0),           # ALL_F32
+        ("general.alignment", _GGUF_ALIGN),
+        ("%s.context_length" % garch, int(max_seq or 4096)),
+        ("%s.embedding_length" % garch, n_embd),
+        ("%s.block_count" % garch, int(cfg["n_layer"])),
+        ("%s.feed_forward_length" % garch, int(cfg["n_ff"])),
+        ("%s.attention.head_count" % garch, n_head),
+        ("%s.attention.head_count_kv" % garch, n_kv),
+        ("%s.attention.layer_norm_rms_epsilon" % garch, eps_v),
+        ("%s.rope.freq_base" % garch, float(cfg.get("rope_theta", 10000.0))),
+        ("%s.rope.dimension_count" % garch, dh),
+        ("tokenizer.ggml.model", "gpt2"),
+        ("tokenizer.ggml.tokens", list(toks)),
+        ("tokenizer.ggml.token_type", token_type),
+        ("tokenizer.ggml.merges", merge_strs),
+        ("tokenizer.ggml.bos_token_id", bos_id),
+        ("tokenizer.ggml.eos_token_id", eos_id),
+        ("tokenizer.ggml.unk_token_id", unk_id),
+        ("tokenizer.ggml.padding_token_id", pad_id),
+    ]
+    if arch == "qwen3" or dh != n_embd // n_head:
+        kv += [("%s.attention.key_length" % garch, dh),
+               ("%s.attention.value_length" % garch, dh)]
+    names = sorted(tensors)
+    # infos + data offsets (relative to tensor_data_start, aligned)
+    infos = []
+    off = 0
+    for name in names:
+        arr = tensors[name]
+        dims = list(reversed(arr.shape))
+        infos.append((name, dims, off))
+        off = ((off + int(arr.nbytes)) + _GGUF_ALIGN - 1) // _GGUF_ALIGN * _GGUF_ALIGN
+    with open(out_path, "wb") as f:
+        f.write(struct.pack("<IIQQ", 0x46554747, 3, len(names), len(kv)))
+        for k, v in kv:
+            f.write(_gguf_kv(k, v))
+        for name, dims, o in infos:
+            f.write(_gguf_pack_str(name))
+            f.write(struct.pack("<I", len(dims)))
+            for d in dims:
+                f.write(struct.pack("<Q", int(d)))
+            f.write(struct.pack("<IQ", 0, int(o)))   # ggml type 0 = F32, offset
+        pad = (-f.tell()) % _GGUF_ALIGN
+        f.write(b"\0" * pad)
+        base = f.tell()
+        cur = 0
+        for name, dims, o in infos:
+            assert o == cur
+            arr = tensors[name]
+            raw = arr.astype("<f4", copy=False).tobytes(order="C")
+            f.write(raw)
+            cur += len(raw)
+            p = (-cur) % _GGUF_ALIGN
+            f.write(b"\0" * p)
+            cur += p
+    return {"path": out_path, "arch": arch, "gguf_architecture": garch,
+            "n_tensors": len(names), "tensors": names, "bytes": os.path.getsize(out_path),
+            "gguf_reader_data_start": base, "dtype": "f32"}
