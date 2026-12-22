@@ -57,18 +57,28 @@ def torch_mla(x, m, P, theta):
     qc = torch.cat([q_nope, q_pe], -1).permute(0, 2, 1, 3).reshape(B * H, S, dn + dr)
     kc = torch.cat([k_nope, k_pe], -1).permute(0, 2, 1, 3).reshape(B * H, S, dn + dr)
     vv = v.permute(0, 2, 1, 3).reshape(B * H, S, dv)
-    o = TF.scaled_dot_product_attention(qc, kc, vv, is_causal=True)
+    if m.sink_logits is not None:
+        scores = (qc @ kc.transpose(-1, -2)) / (float(dn + dr) ** 0.5)
+        mask = torch.triu(torch.full((S, S), -1e9, dtype=x.dtype), 1)
+        scores = scores + mask
+        sink_bh = P["sink_logits"].repeat(B).reshape(B * H, 1, 1).expand(-1, S, -1)
+        probs = torch.softmax(torch.cat([scores, sink_bh], -1), -1)
+        v_aug = torch.cat([vv, torch.zeros(B * H, 1, dv, dtype=x.dtype)], 1)
+        o = probs @ v_aug
+    else:
+        o = TF.scaled_dot_product_attention(qc, kc, vv, is_causal=True)
     o = o.reshape(B, H, S, dv).permute(0, 2, 1, 3).reshape(B * S, H * dv)
     if m.W_gate is not None:
         o = o * torch.sigmoid(h @ P["W_gate"].T)
     return (o @ P["W_o"].T).reshape(B, S, m.out_dim)
 
 
-def _run_case(q_lora_rank, gated=False):
+def _run_case(q_lora_rank, gated=False, sink=False):
     m = T.MLA(16, 2, kv_lora_rank=6, q_lora_rank=q_lora_rank,
-              qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, seed=3, gated=gated)
+              qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, seed=3,
+              gated=gated, sink=sink)
     P = {}
-    for name in ("W_dq", "W_gate", "W_uq", "W_dkv", "W_ukv", "W_o"):
+    for name in ("W_dq", "W_gate", "W_uq", "W_dkv", "W_ukv", "W_o", "sink_logits"):
         w = getattr(m, name)
         if w is not None:
             P[name] = torch.from_numpy(np.asarray(w.data, np.float32).copy()).requires_grad_(True)
@@ -94,9 +104,10 @@ def _run_case(q_lora_rank, gated=False):
         assert _rel(gw.data, wt.grad.numpy()) <= 2e-4, (name, _rel(gw.data, wt.grad.numpy()))
 
 
-@pytest.mark.parametrize("q_lora_rank,gated", [(8, False), (None, False), (8, True)])
-def test_mla_forward_and_grad_match_torch(q_lora_rank, gated):
-    _run_case(q_lora_rank, gated)
+@pytest.mark.parametrize("q_lora_rank,gated,sink", [(8, False, False), (None, False, False),
+                                                     (8, True, False), (8, False, True)])
+def test_mla_forward_and_grad_match_torch(q_lora_rank, gated, sink):
+    _run_case(q_lora_rank, gated, sink)
 
 
 def test_mla_single_token_and_validation():

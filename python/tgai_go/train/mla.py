@@ -26,7 +26,7 @@ class MLA(object):
     def __init__(self, d_model, n_heads, kv_lora_rank=32, q_lora_rank=None,
                  qk_nope_head_dim=32, qk_rope_head_dim=16, v_head_dim=32,
                  out_dim=None, rope_theta=10000.0, eps=1e-6, init_std=0.02,
-                 seed=0, gated=False):
+                 seed=0, gated=False, sink=False):
         import tgai_go.train as T
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
@@ -39,6 +39,7 @@ class MLA(object):
         self.rope_theta = float(rope_theta)
         self.eps = float(eps)
         self.gated = bool(gated)
+        self.sink = bool(sink)
         rng = np.random.default_rng(seed)
 
         def w(shape):
@@ -57,6 +58,10 @@ class MLA(object):
         # the attention output [B,S,H*dv] before W_o (generic gated-attention
         # variant; not claiming a specific model's exact formula).
         self.W_gate = w((self.n_heads * dv, self.d_model)) if self.gated else None
+        # optional per-head attention sink logit (0-init): appended to the
+        # softmax logits with zero value contribution (sink=True → manual
+        # attention path; sink=False keeps SDPA).
+        self.sink_logits = T.nn.Parameter(np.zeros(self.n_heads, np.float32)) if self.sink else None
 
     def parameters(self):
         ps = [self.W_uq, self.W_dkv, self.W_ukv, self.W_o]
@@ -64,6 +69,8 @@ class MLA(object):
             ps.append(self.W_dq)
         if self.W_gate is not None:
             ps.append(self.W_gate)
+        if self.sink_logits is not None:
+            ps.append(self.sink_logits)
         return ps + [m.weight for m in (self.q_a_ln, self.kv_a_ln) if m is not None]
 
     def __call__(self, x):
@@ -121,7 +128,20 @@ class MLA(object):
         q_cat = q_cat.permute(0, 2, 1, 3).reshape(B * H, S, dn + dr)
         k_cat = k_cat.permute(0, 2, 1, 3).reshape(B * H, S, dn + dr)
         vv = v.permute(0, 2, 1, 3).reshape(B * H, S, dv)
-        o = T.functional.scaled_dot_product_attention(q_cat, k_cat, vv, is_causal=True)
+        if self.sink_logits is not None:
+            scores = (q_cat @ k_cat.permute(0, 2, 1)) * (1.0 / np.sqrt(float(dn + dr)))
+            causal = np.triu(np.full((S, S), -1e9, np.float32), 1)
+            mt = _as_tensor(np.tile(causal, (B * H, 1, 1))).to(x.device)
+            scores = scores + mt
+            # order of q_cat is (b, h) flattened: H repeated for each b
+            svec = self.sink_logits.reshape(1, H)
+            svec = T.cat([svec] * B, dim=0).reshape(B * H, 1, 1)
+            scol = T.cat([svec] * S, dim=1)                    # [BH, S, 1]
+            probs = T.functional.softmax(T.cat([scores, scol], dim=-1), axis=-1)  # [BH,S,S+1]
+            vz = _as_tensor(np.zeros((B * H, 1, dv), np.float32)).to(x.device)
+            o = probs @ T.cat([vv, vz], dim=1)                 # [BH,S,dv]
+        else:
+            o = T.functional.scaled_dot_product_attention(q_cat, k_cat, vv, is_causal=True)
         o = o.reshape(B, H, S, dv).permute(0, 2, 1, 3).reshape(B * S, H * dv)
         if self.W_gate is not None:
             _g = (h @ self.W_gate.T) * -1.0

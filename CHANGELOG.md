@@ -36,6 +36,7 @@
 - **M2 新原语：DeepSeek 风格 MLA block**（`mla.py`，`T.MLA`）：低秩 Q（q_lora、可选）、低秩 KV + per-head nope/value、共享 RoPE key、causal SDPA、out_proj；可微组合实现（无 fused kernel）。CPU `tests/test_mla.py` 3 passed；V100 CUDA 2 组 fwd_rel 1.06e-7、xgrad_rel 4.95–6.29e-7、权重梯度 2.3e-8–6.5e-7。**参考 block，未接 V3、非 Gated MLA**。
 - **M3：amp_mlp.GradScaler 状态接口 + tiny Qwen25 整模型 MLP_FP16 实测**：新增 `get_scale/state_dict/load_state_dict`（`tests/test_amp_scaler.py` 8 passed）；V100 整模型（V=256,D=128,L=2,B=2,S=64）MLP_FP16 vs fp32：loss_rel 3.09e-6、logits_rel 1.26e-4、梯度 max_rel 4.67e-4；计时（V=2048,D=512,L=2,B=2,S=128）fp32 0.0069s vs MLP_FP16 0.0073s（小形状不加速）。仅 MLP 块 fp16 激活，全模型 autocast 未做；详见 ROUND54 §5。
 - **M2 MLA 可选 sigmoid 输出门**：`T.MLA(..., gated=True)` 增加 `W_gate: d_model→n_heads*v_head_dim`，输出乘 sigmoid gate 后 `W_o`；`tests/test_mla.py` **4 passed**；V100 gated fwd_rel 9.92e-8、xgrad_rel 3.24e-7、W_gate grad 2.27e-7。**通用门控变体，不声称等于某模型精确公式**。
+- **M2 MLA optional attention sink**：`T.MLA(..., sink=True)` 增加 per-head 可学习 `sink_logits`（softmax 分母多一项、value 贡献 0；manual attention 路径）；`tests/test_mla.py` **5 passed**；V100 sink fwd_rel 1.177e-7、xgrad_rel 4.193e-7、sink_logits grad 1.832e-7。仅参考实现（未 fused / 未接 V3）。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
