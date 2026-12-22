@@ -6389,6 +6389,14 @@ index_put = _indexing_impl.index_put
 prod = _indexing_impl.prod
 amax = _indexing_impl.amax
 amin = _indexing_impl.amin
+cumprod = _indexing_impl.cumprod
+triu = _indexing_impl.triu
+tril = _indexing_impl.tril
+diagonal = _indexing_impl.diagonal
+roll = _indexing_impl.roll
+linspace = _indexing_impl.linspace
+logspace = _indexing_impl.logspace
+eye = _indexing_impl.eye
 from . import conv as _conv_impl                                       # noqa: E402
 conv2d = _conv_impl.conv2d
 conv1d = _conv_impl.conv1d

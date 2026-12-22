@@ -23,7 +23,9 @@ __all__ = ["index_select", "gather_flat", "scatter_flat",
            "narrow", "cumsum", "argmax", "flip",
            "logsumexp", "softmax", "log_softmax", "argmin",
            "nonzero", "unique", "scatter_add", "scatter", "index_put",
-           "prod", "amax", "amin"]
+           "prod", "amax", "amin",
+           "cumprod", "triu", "tril", "diagonal", "roll",
+           "linspace", "logspace", "eye"]
 
 
 def _is_cuda(t):
@@ -881,3 +883,217 @@ def amin(input, dim=None, keepdim=False):
             old = grads.get(id(t)); grads[id(t)] = dx if old is None else old + dx
         out._backward = bw
     return out
+
+
+# ===========================================================================
+# M2 batch 4 (R95): cumprod / triu / tril / diagonal / roll / linspace /
+# logspace / eye  — PyTorch-aligned CPU host references (CUDA: 明确 NotImplemented)
+# ===========================================================================
+
+
+def _accum_grad(grads, t, dx32):
+    old = grads.get(id(t))
+    grads[id(t)] = dx32 if old is None else old + dx32
+
+
+def _floating_dtype_ok(dtype, name="cumprod"):
+    """ORV 张量只有 float32；显式传别的 dtype 时明确报错而不是静默忽略。"""
+    if dtype is None:
+        return
+    s = str(dtype).lower()
+    if s in ("float32", "fp32", "f32", "torch.float32", "float"):
+        return
+    raise NotImplementedError("%s: ORV 张量只有 float32，不支持 dtype=%r" % (name, dtype))
+
+
+def cumprod(input, dim, *, dtype=None):
+    """torch.cumprod(input, dim) 语义（沿 dim 前缀积；可微，含 0 元素情形按 torch 反传）。
+
+    梯度（沿 dim，设 y=cumprod(x)）：
+      * x_i != 0：dx_i = (1/x_i) * Σ_{j>=i, x_0..x_j 无 0} g_j y_j
+      * x_i == 0 且是**第一个** 0：dx_i = Σ_{j>=i, 前缀只有这一个 0} g_j · (前缀非零元素积)
+      * 其余 0（第二个及以后）：dx_i = 0
+    实现用「零前缀计数 + 非零前缀积 + 反向累加」，O(n)，不含除零。
+    """
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    _floating_dtype_ok(dtype)
+    a = _np_of(t).astype(np.float64)
+    if a.ndim == 0:
+        raise IndexError("cumprod 需要至少 1 维输入（0D 没有可用的 dim）")
+    d = _norm_dim(dim, a.ndim, "dim")
+    y = np.cumprod(a, axis=d)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(y.astype(np.float32)), requires_grad=need,
+                 _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float64)
+            xm = np.moveaxis(a, d, -1)
+            gm = np.moveaxis(gg, d, -1)
+            ym = np.moveaxis(y, d, -1)
+            z = np.cumsum(xm == 0.0, axis=-1)
+            p = np.cumprod(np.where(xm == 0.0, 1.0, xm), axis=-1)
+            # 非零 x_i：仅 j 的前缀里没有 0 的项贡献 g_j*y_j/x_i
+            c = np.where(z == 0, gm * ym, 0.0)
+            rev_c = np.cumsum(c[..., ::-1], axis=-1)[..., ::-1]
+            x_safe = np.where(xm != 0.0, xm, 1.0)
+            dx = np.where(xm != 0.0, rev_c / x_safe, 0.0)
+            # 第一个 0：前缀里只有一个 0 的 j 贡献 g_j * 非零前缀积
+            b = np.where(z == 1, gm * p, 0.0)
+            rev_b = np.cumsum(b[..., ::-1], axis=-1)[..., ::-1]
+            dx = np.where((xm == 0.0) & (z == 1), rev_b, dx)
+            dx = np.moveaxis(dx, -1, d)
+            _accum_grad(grads, t, dx.astype(np.float32))
+        out._backward = bw
+    return out
+
+
+def _triangle_mask(shape, diagonal, upper):
+    r, c = int(shape[-2]), int(shape[-1])
+    i = np.arange(r)[:, None]
+    j = np.arange(c)[None, :]
+    return (j - i >= int(diagonal)) if upper else (j - i <= int(diagonal))
+
+
+def _triangle(input, diagonal, upper, name):
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    if a.ndim < 2:
+        raise RuntimeError("%s: 输入至少需要 2 维，收到 %dD" % (name, a.ndim))
+    mask = _triangle_mask(a.shape, diagonal, upper).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(a * mask), requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            dx = np.asarray(g, np.float32) * mask
+            _accum_grad(grads, t, dx.astype(np.float32, copy=False))
+        out._backward = bw
+    return out
+
+
+def triu(input, diagonal=0):
+    """torch.triu：对最后两维取上三角（j-i >= diagonal），前导 batch 维不变；可微。"""
+    return _triangle(input, diagonal, True, "triu")
+
+
+def tril(input, diagonal=0):
+    """torch.tril：对最后两维取下三角（j-i <= diagonal），前导 batch 维不变；可微。"""
+    return _triangle(input, diagonal, False, "tril")
+
+
+def diagonal(input, offset=0, dim1=0, dim2=1):
+    """torch.diagonal 语义：取 dim1/dim2 的对角线，其余维按原顺序 + diag 维放最后。
+
+    offset>0 取上对角（j-i=offset），<0 取下对角；越界返回长度 0 的空张量（不报错）。
+    反向按位置 scatter 回原形状。
+    """
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    nd = a.ndim
+    if nd < 2:
+        raise RuntimeError("diagonal: 输入至少需要 2 维，收到 %dD" % nd)
+    d1 = _norm_dim(dim1, nd, "dim1")
+    d2 = _norm_dim(dim2, nd, "dim2")
+    if d1 == d2:
+        raise RuntimeError("diagonal: dim1 与 dim2 不能相同 (%d, %d)" % (d1, d2))
+    off = int(offset)
+    moved = np.moveaxis(a, (d1, d2), (nd - 2, nd - 1))
+    r, c = moved.shape[-2], moved.shape[-1]
+    i0, j0 = (0, off) if off >= 0 else (-off, 0)
+    length = max(0, min(r - i0, c - j0))
+    out_arr = np.diagonal(moved, offset=off, axis1=nd - 2, axis2=nd - 1)
+    out_arr = np.ascontiguousarray(np.asarray(out_arr, np.float32).reshape(
+        tuple(moved.shape[:-2]) + (length,)))
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(out_arr, requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float32).reshape(tuple(moved.shape[:-2]) + (length,))
+            zs = np.zeros(moved.shape, np.float32)
+            if length:
+                ii = np.arange(length) + i0
+                jj = np.arange(length) + j0
+                zs[..., ii, jj] = gg
+            dx = np.moveaxis(zs, (nd - 2, nd - 1), (d1, d2))
+            _accum_grad(grads, t, dx.astype(np.float32, copy=False))
+        out._backward = bw
+    return out
+
+
+def roll(input, shifts, dims=None):
+    """torch.roll 语义：dims=None 时先压平再滚；shifts/dims 长度必须一致（逐维顺序 roll）。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    if dims is None:
+        if isinstance(shifts, (tuple, list)):
+            raise RuntimeError("roll: dims=None 时 shifts 必须是单个整数（shifts and dimensions must align）")
+        sh = int(shifts)
+        out_arr = np.roll(a, sh, axis=None).reshape(a.shape)
+        need = bool(getattr(t, "requires_grad", False))
+        out = Tensor(np.ascontiguousarray(out_arr.astype(np.float32)), requires_grad=need,
+                     _parents=(t,))
+        if need:
+            def bw(g, grads):
+                dx = np.roll(np.asarray(g, np.float32), -sh, axis=None).reshape(a.shape)
+                _accum_grad(grads, t, dx.astype(np.float32, copy=False))
+            out._backward = bw
+        return out
+    shl = list(shifts) if isinstance(shifts, (tuple, list)) else [shifts]
+    dl = list(dims) if isinstance(dims, (tuple, list)) else [dims]
+    if len(shl) != len(dl):
+        raise RuntimeError("roll: shifts 与 dims 长度必须一致（shifts: %d, dims: %d）"
+                           % (len(shl), len(dl)))
+    ds = [_norm_dim(x, a.ndim, "dim") for x in dl]
+    out_arr = a
+    for s, d in zip(shl, ds):
+        out_arr = np.roll(out_arr, int(s), axis=d)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(out_arr.astype(np.float32)), requires_grad=need,
+                 _parents=(t,))
+    if need:
+        def bw(g, grads):
+            dx = np.asarray(g, np.float32)
+            for s, d in reversed(list(zip(shl, ds))):
+                dx = np.roll(dx, -int(s), axis=d)
+            _accum_grad(grads, t, dx.astype(np.float32, copy=False))
+        out._backward = bw
+    return out
+
+
+def linspace(start, end, steps, *, dtype=None, requires_grad=False):
+    """torch.linspace 语义（含两端点；steps=0 → 空，steps=1 → [start]）。float32。"""
+    _floating_dtype_ok(dtype, "linspace")
+    n = int(steps)
+    if n < 0:
+        raise RuntimeError("linspace: number of steps must be non-negative (收到 %d)" % n)
+    if n == 0:
+        return Tensor(np.zeros((0,), np.float32), requires_grad=bool(requires_grad))
+    arr = np.linspace(float(start), float(end), n, dtype=np.float32)
+    return Tensor(np.ascontiguousarray(arr), requires_grad=bool(requires_grad))
+
+
+def logspace(start, end, steps, *, base=10.0, dtype=None, requires_grad=False):
+    """torch.logspace 语义：base ** linspace(start, end, steps)。float32。"""
+    _floating_dtype_ok(dtype, "logspace")
+    n = int(steps)
+    if n < 0:
+        raise RuntimeError("logspace: number of steps must be non-negative (收到 %d)" % n)
+    if n == 0:
+        return Tensor(np.zeros((0,), np.float32), requires_grad=bool(requires_grad))
+    arr = np.logspace(float(start), float(end), n, base=float(base), dtype=np.float32)
+    return Tensor(np.ascontiguousarray(arr), requires_grad=bool(requires_grad))
+
+
+def eye(n, m=None, *, dtype=None, requires_grad=False):
+    """torch.eye 语义（n×m，默认 m=n；float32）。"""
+    _floating_dtype_ok(dtype, "eye")
+    nn_ = int(n)
+    mm = nn_ if m is None else int(m)
+    if nn_ < 0 or mm < 0:
+        raise RuntimeError("eye: n/m 必须非负（收到 n=%d, m=%d）" % (nn_, mm))
+    arr = np.eye(nn_, mm, dtype=np.float32)
+    return Tensor(arr, requires_grad=bool(requires_grad))
