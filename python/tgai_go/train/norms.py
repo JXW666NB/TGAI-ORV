@@ -15,7 +15,7 @@ import numpy as np
 
 from . import Tensor, _as_tensor, nn
 
-__all__ = ["LayerNorm", "group_norm", "GroupNorm"]
+__all__ = ["LayerNorm", "group_norm", "GroupNorm", "AdaLNZero", "apply_adaln_gate"]
 
 
 class LayerNorm(object):
@@ -129,3 +129,52 @@ class GroupNorm(object):
 
     def __call__(self, x):
         return group_norm(x, self.num_groups, self.weight, self.bias, self.eps)
+
+
+class AdaLNZero(object):
+    """Adaptive LayerNorm modulation (DiT adaLN-Zero style), composed from ORV ops.
+
+    ``m = cond @ W^T + b`` → [shift, scale, gate] (each [..., d_model]);
+    ``mod = LayerNorm(x, eps, affine=False) * (1 + scale) + shift``.
+    With ``zero_init=True`` W,b are zero: gate=0 and mod=LayerNorm(x), so a
+    residual block ``x + gate * block(mod)`` starts as identity.
+
+    Caller applies the gate, e.g. ``x + gate * attn(mod)`` (see apply_adaln_gate).
+    Uses unconditional LayerNorm (no affine gamma/beta) + one Linear(d_model,3*d_model).
+    """
+
+    def __init__(self, d_model, eps=1e-6, zero_init=True):
+        self.d_model = int(d_model)
+        if self.d_model < 1:
+            raise ValueError("AdaLNZero d_model 必须 > 0")
+        self.eps = float(eps)
+        self.norm = LayerNorm(self.d_model, eps=self.eps, elementwise_affine=False)
+        self.mod = nn.Linear(self.d_model, 3 * self.d_model)
+        if zero_init:
+            self.mod.weight.data[...] = 0.0
+            self.mod.bias.data[...] = 0.0
+
+    def parameters(self):
+        return list(self.mod.parameters())
+
+    def __call__(self, x, cond):
+        x = _as_tensor(x); cond = _as_tensor(cond)
+        if int(x.shape[-1]) != self.d_model:
+            raise ValueError("AdaLNZero x 最后一维 %d != d_model %d"
+                             % (int(x.shape[-1]), self.d_model))
+        if int(cond.shape[-1]) != self.d_model:
+            raise ValueError("AdaLNZero cond 最后一维 %d != d_model %d"
+                             % (int(cond.shape[-1]), self.d_model))
+        h = self.norm(x)
+        m = self.mod(cond)
+        lead = list(m.shape[:-1])
+        flat = m.reshape(-1, 3 * self.d_model)
+        shift = flat[:, :self.d_model].reshape(lead + [self.d_model])
+        scale = flat[:, self.d_model:2 * self.d_model].reshape(lead + [self.d_model])
+        gate = flat[:, 2 * self.d_model:].reshape(lead + [self.d_model])
+        return h * (1.0 + scale) + shift, gate
+
+
+def apply_adaln_gate(residual, update, gate):
+    """Residual gate for adaLN-Zero: ``residual + gate * update``."""
+    return _as_tensor(residual) + _as_tensor(gate) * _as_tensor(update)

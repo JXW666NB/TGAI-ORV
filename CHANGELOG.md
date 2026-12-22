@@ -53,6 +53,7 @@
 - **M4 FSDP 多进程 same-math**：`run_multiprocess_fsdp_selftest`（2 spawn CPU 进程，每 rank 只持参数 shard+m/v shard，fsdp_adam_step + all_gather 重建）；`tests/test_fsdp_shard_mp.py` **1 passed**（对完整 Adam ≤1e-6）。**CPU 数学参考；未接 autograd/FSDP hooks/offload/GPU/NCCL；无通信重叠。**
 - **M2 selective SSM 参考**：`T.selective_ssm(x,dt,A,B,C,D,initial_state)`（`ssm.py`；Mamba 风格逐 t 递推 `h=exp(dt A)h+dt B x`, `y=C·h+Dx`；可微参考）；CPU `tests/test_selective_ssm.py` 2 passed；V100 fwd/state rel=0.0、x/dt/A/B/C/s0 grad 0.0、D grad 8.16e-8。**非完整 Mamba-2 block（无 conv1d/gating/scan kernel）；慢；未接训练。**
 - **M2 MoE 通用 E/top-k parity**：`tests/test_moe_generic_routing.py` **6 passed** —— E=5/K=3、3/1、7/4、4/2、6/2；softmax/sigmoid/softmax_topk；n_shared=0/1；前向 + x/router/专家/共享专家梯度 vs torch 参考 ≤5e-5。**仅 CPU 小形状；未做 group-limited routing / sorted-vs-mask / V100 大 E。**
+- **M2 AdaLN-Zero 调制层**：`T.nn.AdaLNZero` + `T.apply_adaln_gate`（zero_init 时 gate=0、mod=LN(x)；`mod=LN(x)*(1+scale)+shift`；cond 支持广播）；CPU `tests/test_adaln_zero.py` 2 passed（前向+全梯度 ≤5e-5）；V100 fwd 1.98e-7、gate 8.48e-8、全梯度 8.6e-8–1.8e-7。**纯组合；无完整 DiT block/2D adaLN；未接训练。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
