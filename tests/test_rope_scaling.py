@@ -165,7 +165,7 @@ def test_no_scaling_still_matches_standard_rope():
 
 def test_unsupported_rope_type_raises_with_fix():
     q = _load_example()
-    for stype in ("longrope", "dynamic", "mrope"):
+    for stype in ("dynamic", "mrope"):
         with pytest.raises(ValueError) as ei:
             q.rope_inv_freq(16, 10000.0, {"rope_type": stype, "factor": 4.0})
         msg = str(ei.value)

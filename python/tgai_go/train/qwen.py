@@ -96,7 +96,45 @@ def _yarn_inv_freq_and_scale(dh, theta, scaling):
     return inv.astype(np.float32), attention_factor
 
 
-def rope_inv_freq(dh, theta, scaling=None):
+def _longrope_inv_freq_and_scale(dh, theta, scaling, seq_len=None):
+    """LongRoPE (Phi-3 style): short/long per-dim factors selected by seq_len.
+
+    Mirrors HF `_compute_longrope_parameters`: uses long_factor iff
+    seq_len > original_max_position_embeddings, else short_factor; attention
+    factor defaults to sqrt(1 + log(factor)/log(original_len)) (or 1 if factor<=1).
+    """
+    orig = scaling.get("original_max_position_embeddings")
+    if orig is None or float(orig) <= 0:
+        raise ValueError("LongRoPE 需要 original_max_position_embeddings > 0。"
+                         "修法：在 rope_scaling 里提供预训练最大位置长度")
+    orig = float(orig)
+    short = scaling.get("short_factor")
+    longf = scaling.get("long_factor")
+    if short is None or longf is None:
+        raise ValueError("LongRoPE 需要 short_factor 与 long_factor 两个列表。修法：补全 rope_scaling")
+    if len(short) != dh // 2 or len(longf) != dh // 2:
+        raise ValueError("LongRoPE short/long_factor 长度必须为 head_dim/2=%d，收到 %d/%d"
+                         % (dh // 2, len(short), len(longf)))
+    factor = scaling.get("factor")
+    if factor is None:
+        mpe = scaling.get("max_position_embeddings", orig)
+        factor = float(mpe) / orig
+    factor = float(factor)
+    att = scaling.get("attention_factor")
+    if att is None:
+        if factor <= 1.0:
+            att = 1.0
+        else:
+            att = math.sqrt(1.0 + math.log(factor) / math.log(orig))
+    att = float(att)
+    ext = np.asarray(longf if (seq_len is not None and seq_len > orig) else short,
+                     dtype=np.float32)
+    inv_freq_shape = np.arange(0, dh, 2, dtype=np.float32) / np.float32(dh)
+    inv = 1.0 / (ext * (np.float32(theta) ** inv_freq_shape))
+    return inv.astype(np.float32), att
+
+
+def rope_inv_freq(dh, theta, scaling=None, seq_len=None):
     """RoPE 的逆频率。支持 config.json 里的 `rope_scaling`。
 
     已实现：
@@ -108,8 +146,11 @@ def rope_inv_freq(dh, theta, scaling=None):
       * `{"rope_type": "yarn", "factor": f, "original_max_position_embeddings": L,
          ...}` —— YaRN（NTK-by-parts）：beta_fast/beta_slow 校正区间、线性 ramp、
          attention_factor / mscale / mscale_all_dim、truncate（默认 True）。
+      * `{"rope_type": "longrope", "long_factor": [...], "short_factor": [...],
+         "original_max_position_embeddings": L, ...}` —— LongRoPE：seq_len > L 用
+         long_factor，否则 short_factor；attention_factor 按 HF 公式（可用显式覆盖）。
 
-    没实现的类型（longrope / dynamic / mrope）**明确报错**，不静默忽略 ——
+    没实现的类型（dynamic / mrope）**明确报错**，不静默忽略 ——
     静默忽略会让长上下文输出错且没有任何提示。
     """
     inv = 1.0 / (theta ** (np.arange(0, dh, 2, dtype=np.float64) / dh))
@@ -123,6 +164,8 @@ def rope_inv_freq(dh, theta, scaling=None):
         return inv / factor
     if stype == "yarn":
         return _yarn_inv_freq_and_scale(dh, theta, scaling)[0]
+    if stype == "longrope":
+        return _longrope_inv_freq_and_scale(dh, theta, scaling, seq_len=seq_len)[0]
     if stype == "llama3":
         lo = float(scaling.get("low_freq_factor") or 1.0)
         hi = float(scaling.get("high_freq_factor") or 4.0)
@@ -138,7 +181,7 @@ def rope_inv_freq(dh, theta, scaling=None):
         is_mid = (wavelen <= low_wavelen) & (wavelen >= high_wavelen)
         return np.where(is_mid, mid, scaled)
     raise ValueError(
-        "rope_scaling 类型 %r 尚未实现（已支持: linear / llama3 / yarn）。"
+        "rope_scaling 类型 %r 尚未实现（已支持: linear / llama3 / yarn / longrope）。"
         "修法：① 用不带 scaling 的同族模型验证；② 或在本文件 rope_inv_freq 里补上该类型"
         "（参考 transformers 的 _compute_default_rope_parameters）；"
         "③ 千万不要直接忽略 —— 长上下文会静默算错" % (stype,))
@@ -147,10 +190,13 @@ def rope_inv_freq(dh, theta, scaling=None):
 def rope_tables(seq, dh, theta, scaling=None):
     """rotate_half 布局的 cos/sin：[S, dh]（前半与后半相同）。"""
     attention_scale = 1.0
-    if scaling and str(scaling.get("rope_type") or scaling.get("type") or "").lower() == "yarn":
+    _st = str(scaling.get("rope_type") or scaling.get("type") or "").lower() if scaling else ""
+    if _st == "yarn":
         inv, attention_scale = _yarn_inv_freq_and_scale(dh, theta, scaling)
+    elif _st == "longrope":
+        inv, attention_scale = _longrope_inv_freq_and_scale(dh, theta, scaling, seq_len=seq)
     else:
-        inv = rope_inv_freq(dh, theta, scaling)
+        inv = rope_inv_freq(dh, theta, scaling, seq_len=seq)
     ang = np.outer(np.arange(seq, dtype=np.float64), inv)
     c = (np.cos(ang) * attention_scale).astype(np.float32)
     s = (np.sin(ang) * attention_scale).astype(np.float32)
