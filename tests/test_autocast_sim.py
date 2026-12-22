@@ -97,3 +97,42 @@ def test_autocast_tensor_matmul_and_backward(dt):
         T.autocast_matmul_tensor(ta2, T.tensor(np.zeros((2, 2), np.float32)), dtype="fp16")
     with pytest.raises(ValueError):
         T.autocast_matmul_tensor(T.tensor(np.zeros((3,), np.float32)), tb2, dtype="fp16")
+
+
+def test_autocast_mlp_tensor_forward_backward_matches_rounded_reference():
+    rng = np.random.default_rng(4)
+    N, D, FF = 4, 5, 7
+    hn = rng.normal(0, .5, (N, D)).astype(np.float32)
+    w1 = rng.normal(0, .5, (FF, D)).astype(np.float32)
+    w2 = rng.normal(0, .5, (FF, D)).astype(np.float32)
+    w3 = rng.normal(0, .5, (D, FF)).astype(np.float32)
+    # reference: fp16-rounded operands, fp32 silu*product and fp32 autograd wrt masters
+    th = torch.from_numpy(hn.astype(np.float16).astype(np.float32)).requires_grad_(True)
+    t1 = torch.from_numpy(w1.astype(np.float16).astype(np.float32)).requires_grad_(True)
+    t2 = torch.from_numpy(w2.astype(np.float16).astype(np.float32)).requires_grad_(True)
+    t3 = torch.from_numpy(w3.astype(np.float16).astype(np.float32)).requires_grad_(True)
+    g = th @ t1.T; u = th @ t2.T
+    act = torch.nn.functional.silu(g) * u
+    y = act @ t3.T
+    (y * y).sum().backward()
+    ho = T.tensor(hn.copy(), requires_grad=True); a = T.tensor(w1.copy(), requires_grad=True)
+    b = T.tensor(w2.copy(), requires_grad=True); c = T.tensor(w3.copy(), requires_grad=True)
+    yo = T.autocast_mlp_tensor(ho, a, b, c, dtype="fp16")
+    (yo * yo).sum().backward()
+    assert yo.dtype == T.float32 and tuple(yo.shape) == (N, D)
+    for nm, og, tg, tol in (("y", yo.data, y.detach().numpy(), 2e-3),
+                            ("h", ho.grad, th.grad.numpy(), 2e-3),
+                            ("W1", a.grad, t1.grad.numpy(), 2e-3),
+                            ("W2", b.grad, t2.grad.numpy(), 2e-3),
+                            ("W3", c.grad, t3.grad.numpy(), 2e-3)):
+        rel = _rel(og, tg)
+        assert rel <= tol, (nm, rel)
+    # fp32 dtype path is exact vs plain ORV matmul composition
+    ho2 = T.tensor(hn.copy(), requires_grad=True); a2 = T.tensor(w1.copy(), requires_grad=True)
+    b2 = T.tensor(w2.copy(), requires_grad=True); c2 = T.tensor(w3.copy(), requires_grad=True)
+    y32 = T.autocast_mlp_tensor(ho2, a2, b2, c2, dtype="fp32")
+    yref32 = (torch.nn.functional.silu(torch.from_numpy(hn) @ torch.from_numpy(w1).T)
+              * (torch.from_numpy(hn) @ torch.from_numpy(w2).T)) @ torch.from_numpy(w3).T
+    np.testing.assert_allclose(y32.data, yref32.numpy(), rtol=1e-5, atol=1e-5)
+    with pytest.raises(ValueError):
+        T.autocast_mlp_tensor(ho2, a2, b2, T.tensor(np.zeros((D + 1, FF), np.float32)))

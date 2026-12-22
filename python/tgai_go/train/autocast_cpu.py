@@ -23,7 +23,7 @@ import numpy as np
 from .amp_api import autocast_dtype_for, _norm_autocast_dtype
 
 __all__ = ["autocast_cast", "autocast_matmul", "autocast_softmax", "autocast_layernorm_row",
-           "autocast_matmul_tensor"]
+           "autocast_matmul_tensor", "autocast_mlp_tensor"]
 
 
 _DTYPES = {"fp16": np.float16, "bf16": None, "fp32": np.float32}
@@ -116,3 +116,34 @@ def autocast_matmul_tensor(a, b, dtype=None):
 
     out._backward = bw
     return out
+
+
+def autocast_mlp_tensor(h, W1, W2, W3, dtype=None):
+    """ORV Tensor-level SwiGLU MLP under autocast (CPU host reference, differentiable).
+
+    y = (silu(h @ W1^T) * (h @ W2^T)) @ W3^T
+    The two matmuls run with fp16/bf16-rounded operands (fp32 accumulate, fp32
+    master outputs); silu and the elementwise product run in fp32 (fp32-policy
+    ops, per T.autocast_dtype_for).  Backward flows through ORV autograd on the
+    fp32 master parameters (same structure as amp_mlp.mlp on CUDA, but CPU/fp32).
+    """
+    from . import nn as _nn
+    h = _as_tensor_pub(h); W1 = _as_tensor_pub(W1); W2 = _as_tensor_pub(W2); W3 = _as_tensor_pub(W3)
+    dt = dtype if dtype is not None else autocast_dtype_for("matmul")
+    for t in (h, W1, W2, W3):
+        if getattr(t, "device", "cpu") != "cpu":
+            raise NotImplementedError("autocast_mlp_tensor 仅支持 CPU Tensor（host 参考）")
+    if h.ndim != 2 or W1.ndim != 2 or W2.ndim != 2 or W3.ndim != 2:
+        raise ValueError("autocast_mlp_tensor 需要 2D 张量：h [N,D], W1/W2 [FF,D], W3 [D,FF]")
+    if int(h.shape[1]) != int(W1.shape[1]) or tuple(W1.shape) != tuple(W2.shape) or int(W3.shape[0]) != int(h.shape[1]) or int(W3.shape[1]) != int(W1.shape[0]):
+        raise ValueError("autocast_mlp_tensor 形状不匹配: h %s W1 %s W2 %s W3 %s"
+                         % (h.shape, W1.shape, W2.shape, W3.shape))
+    g = autocast_matmul_tensor(h, W1.T, dtype=dt)
+    u = autocast_matmul_tensor(h, W2.T, dtype=dt)
+    act = _nn.functional.silu(g) * u
+    return autocast_matmul_tensor(act, W3.T, dtype=dt)
+
+
+def _as_tensor_pub(x):
+    from . import _as_tensor
+    return _as_tensor(x)

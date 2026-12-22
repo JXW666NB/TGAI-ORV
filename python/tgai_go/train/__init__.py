@@ -6568,6 +6568,7 @@ autocast_matmul = _autocast_cpu.autocast_matmul
 autocast_softmax = _autocast_cpu.autocast_softmax
 autocast_layernorm_row = _autocast_cpu.autocast_layernorm_row
 autocast_matmul_tensor = _autocast_cpu.autocast_matmul_tensor
+autocast_mlp_tensor = _autocast_cpu.autocast_mlp_tensor
 
 # ═══════════════════════════════════════════════════════════
 # 库内自省（0.9.97）：T.help() —— 这个库到底提供了什么
