@@ -6538,3 +6538,7 @@ def __getattr__(name):
         return getattr(_duo, name)
     raise AttributeError("module %r has no attribute %r。修法：用 T.help() 查可用名字"
                          % (__name__, name))
+
+
+# R52 / M1: `.TG` dual-mode general object serialization (TG4 + OBJ/PKL sections)
+from .tg_archive import tg_save, tg_load, tg_inspect  # noqa: E402,F401

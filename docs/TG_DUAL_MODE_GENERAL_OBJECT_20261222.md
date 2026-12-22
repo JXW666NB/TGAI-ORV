@@ -93,3 +93,15 @@ tg_load_model(path) -> 权重 dict + cfg (+tokenizer)
 - 这是 `docs/ROADMAP_PRODUCTION_PARITY_20261222.md` 的 M1（通用序列化）。
 - 通用算子库/真 AMP/并行的优先级不因本任务改变；`.TG` 双模是生产力工具的基础设施。
 - 后端抽象约束：存档格式属于格式层，不依赖 CUDA；文件读写在 CPU；tensor 解码按 dtype 通用。
+
+## 7. 实现进度（2026-12-22）
+
+- [x] `tg4.py`：`SEC_OBJ=8` / `SEC_PICKLE=9` 常量；`write_tg4`/`write_tg4_stream(..., extra_sections=...)`；`TG4.raw_section/has_section`；旧 TG4 兼容（`tests/test_tg4_extra_sections.py` 4 passed）。
+- [x] `python/tgai_go/train/tg_archive.py`（并由 `tgai_go.train` 导出 `tg_save/tg_load/tg_inspect`）：
+  - safe `OBJ` 编码（dict/OrderedDict/list/tuple/标量/bytes/ndarray/ORV Tensor→ndarray，float 按 IEEE bits 保 NaN/Inf）；不调用 pickle；
+  - 自动/显式 `PKL` 任意对象（循环/共享引用由 pickle 保持）；`tg_load` 默认 `weights_only=True, allow_objects=False`，遇 PKL 先拒绝、绝不 unpickle；`allow_objects=True` 才恢复；
+  - `tg_inspect` 无需解析对象/不 unpickle，返回 sections/mode/requires_objects/metadata；
+  - 普通 TG4 模型文件仍读作模型，不会被误当 TGArchive；
+  - 测试 `tests/test_tg_archive.py` + `test_tg4_extra_sections.py`：本机 **11 passed**（含毒丸对象验证 safe 加载不执行 `__reduce__`、`__reduce__` 仅在显式 allow 后触发）。
+- [ ] **尚未做**：`SEC_OPT` 真正写优化器状态（当前 optimizer 打包为 PKL 或 safe 嵌套对象）；`ckpt.save_checkpoint` 单文件迁移；`tg_export_gguf/hf` 函数桥；TGArchive→`.pt` 互转；HF/GGUF 验收；ORV Tensor 带 requires_grad 的“整模型”封装（当前只保存其数值 ndarray）。
+- [ ] 安全/边界待补：OBJ 递归深度上限、超大 JSON/数组配额、损坏 OBJ 的更多负例、`map_location` 仅 CPU。

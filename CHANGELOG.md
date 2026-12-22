@@ -21,7 +21,8 @@
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
-- 代码起步：`tg4.py` section 表新增 `SEC_OBJ=8`（安全对象图，规划）与 `SEC_PICKLE=9`（任意对象，必须显式 allow_objects），`write_tg4`/`write_tg4_stream` 支持 `extra_sections=`，`TG4.raw_section/has_section`；旧 TG4 文件仍按原路径读取。测试 `tests/test_tg4_extra_sections.py` 本机 4 passed。**通用对象 codec / `tg_save/tg_load` 尚未实现**，下一步落地。
+- 代码：`tg4.py` section 表新增 `SEC_OBJ=8`（安全对象图）与 `SEC_PICKLE=9`（任意对象，必须显式 allow_objects），`write_tg4`/`write_tg4_stream` 支持 `extra_sections=`，`TG4.raw_section/has_section`；旧 TG4 文件仍按原路径读取。
+- 新增 `python/tgai_go/train/tg_archive.py`（`tgai_go.train` 导出 `tg_save/tg_load/tg_inspect`）：safe OBJ 对象图（不发生 pickle；dict/OrderedDict/list/tuple/标量/bytes/ndarray/ORV Tensor→ndarray，NaN/Inf 保位）；任意 Python 对象走 PKL，但 `tg_load` 默认 `weights_only=True, allow_objects=False` 拒绝且**不执行** pickle，`allow_objects=True` 才恢复；`tg_inspect` 只读 section/meta；普通 TG4 模型仍按模型读。`tests/test_tg_archive.py` + `tests/test_tg4_extra_sections.py` 本机 **11 passed**（含毒丸 `__reduce__`、循环/共享引用、0-d/空/非连续/dtype 等）。尚未做：`SEC_OPT` 原生优化器区、`ckpt` 单文件迁移、TG↔HF/GGUF 桥（下一步）。
 
 ## [1.0.37] - 2026-12-22
 
