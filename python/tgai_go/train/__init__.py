@@ -6349,6 +6349,8 @@ pad = _pad_impl.pad
 functional.pad = pad
 from . import mla as _mla_impl                                       # noqa: E402
 MLA = _mla_impl.MLA
+from . import linear_attn as _la_impl                               # noqa: E402
+gated_delta_attention = _la_impl.gated_delta_attention
 from . import process_group as _pg_impl                              # noqa: E402
 ProcessGroup = _pg_impl.ProcessGroup
 ThreadedProcessGroup = _pg_impl.ThreadedProcessGroup
