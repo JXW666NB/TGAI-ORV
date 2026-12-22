@@ -6354,6 +6354,8 @@ gated_delta_attention = _la_impl.gated_delta_attention
 from . import process_group as _pg_impl                              # noqa: E402
 ProcessGroup = _pg_impl.ProcessGroup
 ThreadedProcessGroup = _pg_impl.ThreadedProcessGroup
+MultiProcessGroup = _pg_impl.MultiProcessGroup
+run_multiprocess_selftest = _pg_impl.run_multiprocess_selftest
 from . import parallel_linear as _tp_impl                            # noqa: E402
 column_parallel_linear = _tp_impl.column_parallel_linear
 column_parallel_backward = _tp_impl.column_parallel_backward

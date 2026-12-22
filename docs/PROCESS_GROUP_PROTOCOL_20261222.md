@@ -52,3 +52,17 @@ row forward+backward 与完整线性层 same-math（输出 / grad_x / grad_W / g
 
 **边界**：线程模拟、numpy 参考；未接 ORV 张量/autograd、无真实多进程/多卡/NCCL 实测；
 TP 只覆盖单个 linear 的数学，不含 sequence parallel / vocab parallel / 通信重叠。
+
+## R68 追加：真实多进程 CPU ProcessGroup（`MultiProcessGroup`）
+
+- `MultiProcessGroup(rank, world_size, queues, barrier, timeout=30)`：
+  `multiprocessing` **spawn** 真 OS 进程；每个 rank 一个 queue 作 inbox，各 rank 把
+  `(rank, obj)` 放进**每个** queue，barrier 后排好序从自己的 inbox 读取 world 条；
+  barrier 双同步防串轮。数组经 Queue pickle（host copy）。
+- `run_multiprocess_selftest(world_size=2, timeout=60)`：自检并汇总各 rank 结果
+  （sum/mean/all_gather/broadcast/reduce_scatter），超时会 terminate 子进程并报错。
+- `tests/test_process_group_mp.py` **1 passed**：2 个 OS 进程上
+  sum=`[[3,3],[3,3]]`、mean=`1.5`、gather=`[[0,10],[1,11]]`、bcast=`[1,-1]`、
+  reduce_scatter 各 rank `[[1,3],[5,7]]` / `[[9,11],[13,15]]`。
+- **边界**：仅是 CPU + host 内存的多进程参考；无 GPU/NCCL、无共享内存零拷贝、无多机；
+  未接 ORV autograd/训练循环，也不是现有 `dist.DataParallel` 的替代。
