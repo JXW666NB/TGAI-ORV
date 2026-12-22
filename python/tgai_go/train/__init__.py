@@ -6326,6 +6326,16 @@ dpo_batch_loss = _align_impl.dpo_batch_loss
 index_select = _indexing_impl.index_select
 gather_flat = _indexing_impl.gather_flat
 scatter_flat = _indexing_impl.scatter_flat
+argsort = _indexing_impl.argsort
+sort = _indexing_impl.sort
+gather = _indexing_impl.gather
+masked_select = _indexing_impl.masked_select
+split = _indexing_impl.split
+chunk = _indexing_impl.chunk
+narrow = _indexing_impl.narrow
+cumsum = _indexing_impl.cumsum
+argmax = _indexing_impl.argmax
+flip = _indexing_impl.flip
 from . import conv as _conv_impl                                       # noqa: E402
 conv2d = _conv_impl.conv2d
 conv1d = _conv_impl.conv1d
