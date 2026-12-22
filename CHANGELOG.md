@@ -27,6 +27,7 @@
 - **TG4 ARC 保真**：`export.save_tg(..., arc=...)` / `ckpt.save_checkpoint` 写入 `eps`、`rope_scaling`；`tg_export_hf_dir` 优先读 ARC（显式参数可覆盖）。Llama 测试改为从 ARC 恢复 eps=1e-5 并通过。
 - **V100 CUDA 实测（5090 到期后转 V100）**：GroupNorm / Conv3d(groups=1) / interpolate(nearest, nearest-exact) 均通过 vs PyTorch CUDA；前向/梯度 rel 约 1e-7–1e-6（GroupNorm x-grad 近零梯度 abs≤6.7e-6），interpolate 前向与 x-grad **逐位相等**。证据 `docs/measurements/ROUND53_V100_NEWOPS_20261222.md`，parity 矩阵状态升级为 verified-cuda(V100)。
 - **interpolate 扩展 linear / bilinear / trilinear**：`interp.py` 支持 3D linear、4D bilinear、5D trilinear（align_corners True/False、size/scale_factor、recompute_scale_factor；2^nd corner 加权 + gather_flat，可微）。CPU `tests/test_interpolate.py` **23 passed**；V100 CUDA 9 组全 OK（fwd_rel 1.3e-7–4.1e-7，xgrad_rel 8.2e-8–2.9e-7）。**bicubic/area 仍未实现（显式报错）**。
+- **M2 新算子 `F.pad`**：`T.pad` / `T.nn.functional.pad`（`pad.py`；constant / reflect / replicate / circular；任意 trailing dims；constant 支持负 padding 裁剪与 value；reflect 要求 pad<dim；非 constant 负 padding 显式报错）。CPU `tests/test_pad.py` **15 passed**（前向/梯度 rel≤1e-6）；V100 CUDA 8 组**前向与 x 梯度均 rel=0.0 逐位相等**。实现：flat gather + constant float mask，可微。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
