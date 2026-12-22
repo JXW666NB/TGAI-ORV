@@ -310,20 +310,19 @@ class GradScaler:
         return int(rt.read_scalar(flag)) == 0
 
     def end(self, params):
-        """反向结束、优化器更新前调用。返回 True 表示**可以更新**（并已把梯度还原）。"""
+        """反向结束、优化器更新前调用。返回 True 表示**可以更新**。
+
+        NOTE (R53 V100): `amp_mlp.mlp` 的 backward **内部已经**按 AMP_GRAD_SCALE
+        放大再 `_unscale_inplace` 写回 grads。此前 end() 这里又做一次
+        `rt.scale_inplace(g, 1/scale)`，按 `begin()->mlp()->backward()->end()`
+        文档流程调用会把梯度再除以 scale（V100 实测 rel≈0.996 的缩放错位）；
+        现已只做非有限检查和 scale 状态更新。不要在 mlp 之外再手动除 scale。
+        """
         if not self._grads_finite(params):
             self.skipped += 1
             self.scale = max(1.0, self.scale * self.backoff)
             self.good = 0
             return False
-        rt = _rt()
-        inv = 1.0 / self.scale
-        if inv != 1.0:
-            for p in params:
-                g = getattr(p, "grad", None)
-                if g is None or getattr(g, "device", "cpu") != "cuda":
-                    continue
-                rt.scale_inplace(g._gpu, inv)
         self.good += 1
         if self.good >= self.growth_interval and self.scale < self.max_scale:
             self.scale = min(self.max_scale, self.scale * self.growth)

@@ -30,6 +30,7 @@
 - **M2 新算子 `F.pad`**：`T.pad` / `T.nn.functional.pad`（`pad.py`；constant / reflect / replicate / circular；任意 trailing dims；constant 支持负 padding 裁剪与 value；reflect 要求 pad<dim；非 constant 负 padding 显式报错）。CPU `tests/test_pad.py` **15 passed**（前向/梯度 rel≤1e-6）；V100 CUDA 8 组**前向与 x 梯度均 rel=0.0 逐位相等**。实现：flat gather + constant float mask，可微。
 - **TG→HF export 覆盖 Qwen3（q_norm/k_norm）**：新增 tiny Qwen3 端到端用例，`AutoModelForCausalLM.from_pretrained` 加载 logits rel=0.0；`tests/test_tg_hf_export.py` **5 passed**（Llama/Qwen2/Qwen3 + safetensors roundtrip + MoE 拒绝）。
 - **M2 新算子 ConvTranspose2d**：`T.conv_transpose2d` / `T.nn.functional.conv_transpose2d` / `T.nn.ConvTranspose2d`（`conv.py`；stride/padding/output_padding/dilation/groups/bias；dense gather columns + matmul，可微）。CPU `tests/test_conv_transpose2d.py` **7 passed**；V100 CUDA 5 组全 OK（fwd/wgrad/bgrad **rel=0.0**，xgrad 0–8.9e-8）。**非最优**（OH*OW*kH*kW 大矩阵；先对拍）。
+- **M3 真 AMP 实测 + 修复**：V100 上发现 `amp_mlp.GradScaler.end()` 与 `amp_mlp.mlp` 内部 unscale 重复 → 按 begin→mlp→backward→end 流程梯度被再除 256（rel≈0.996）；已改为 end 只做有限性检查/scale 更新。修复后 V100：前向 max rel 8.945e-4（torch autocast 7.430e-4）、dh 7.138e-4、dW 1.13–1.34e-3；MLP-only（N=4096,D=896,FF=4864）ORV amp_mlp 0.0062s vs ORV fp32 0.0253s（**4.1×**），torch autocast 0.0053s。证据 `docs/measurements/ROUND54_V100_AMP_MLP_20261222.md`；`tests/test_amp_scaler.py + test_amp_api.py` 17 passed。**仅 MLP 块；全模型 autocast 未做**。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
