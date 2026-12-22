@@ -20,7 +20,8 @@ from . import Tensor, _as_tensor, _cuda
 
 __all__ = ["index_select", "gather_flat", "scatter_flat",
            "argsort", "sort", "gather", "masked_select", "split", "chunk",
-           "narrow", "cumsum", "argmax", "flip"]
+           "narrow", "cumsum", "argmax", "flip",
+           "logsumexp", "softmax", "log_softmax", "argmin"]
 
 
 def _is_cuda(t):
@@ -473,3 +474,116 @@ def flip(input, dims):
 
     out._backward = bw
     return out
+
+
+def logsumexp(input, dim=None, keepdim=False):
+    """torch.logsumexp 语义（沿 dim；dim=None 归约全部；数值稳定 max-shift）。可微。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    if dim is None:
+        axes = tuple(range(a.ndim))
+    else:
+        axes = (_norm_dim(dim, a.ndim, "dim"),)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        mx = np.max(a, axis=axes, keepdims=True)
+    # 全 -inf 时：logsumexp 应返回 -inf，并避免 (-inf) - (-inf)=nan
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        shifted = np.where(np.isfinite(mx), a - mx, a)
+        s = np.sum(np.exp(shifted), axis=axes, keepdims=True)
+        res = mx + np.log(s)
+    if not keepdim:
+        res = np.squeeze(res, axis=axes)
+    need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
+    out = Tensor(np.ascontiguousarray(np.asarray(res, np.float32)), requires_grad=need, _parents=(t,))
+    # Softmax weights for backward: exp(a - lse); all -inf rows → 0 (grad 0).
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        soft = np.exp(np.asarray(a, np.float32) - np.where(np.isfinite(mx), mx, 0.0))
+        soft = np.where(np.isfinite(mx), soft / np.sum(soft, axis=axes, keepdims=True), 0.0)
+
+    def bw(g, grads):
+        gg = np.asarray(g, np.float32)
+        if not keepdim and gg.ndim == a.ndim - len(axes):
+            for ax in sorted(axes):
+                gg = np.expand_dims(gg, ax)
+        elif not keepdim:
+            for ax in axes:
+                gg = np.expand_dims(gg, ax) if gg.ndim < a.ndim else gg
+        # For axes with zero/valid softmax, expand g to input shape and multiply
+        gg = np.asarray(gg, np.float32)
+        if gg.ndim != a.ndim:
+            gg = np.reshape(gg, np.expand_dims(np.asarray(gg).shape, tuple(axes)) if False else gg.shape)
+            for ax in sorted(axes):
+                gg = np.expand_dims(gg, ax)
+        dx = np.asarray(soft, np.float32) * gg
+        old = grads.get(id(t))
+        grads[id(t)] = dx if old is None else old + dx
+
+    out._backward = bw
+    return out
+
+
+def softmax(input, dim=-1, dtype=None):
+    """torch.softmax 语义（沿 dim 的归一化指数；可微）。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    d = _norm_dim(dim, a.ndim, "dim")
+    mx = np.max(a, axis=d, keepdims=True)
+    if not np.isfinite(np.asarray(mx, np.float32)).any():
+        # all -inf (or all nan) → softmax undefined; let numpy produce nan like torch
+        pass
+    e = np.exp(a - mx)
+    s = e / np.sum(e, axis=d, keepdims=True)
+    need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
+    out = Tensor(np.ascontiguousarray(np.asarray(s, np.float32)), requires_grad=need, _parents=(t,))
+
+    def bw(g, grads):
+        gg = np.asarray(g, np.float32)
+        dot = np.sum(gg * s, axis=d, keepdims=True)
+        dx = s * (gg - dot)
+        old = grads.get(id(t))
+        grads[id(t)] = dx if old is None else old + dx
+
+    out._backward = bw
+    return out
+
+
+def log_softmax(input, dim=-1, dtype=None):
+    """torch.log_softmax 语义（沿 dim；可微）。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    d = _norm_dim(dim, a.ndim, "dim")
+    # 数值稳定：a - max - log(sum(exp(a - max)))
+    mx = np.max(a, axis=d, keepdims=True)
+    shifted = a - mx
+    lse = np.log(np.sum(np.exp(shifted), axis=d, keepdims=True))
+    ls = shifted - lse
+    need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
+    out = Tensor(np.ascontiguousarray(np.asarray(ls, np.float32)), requires_grad=need, _parents=(t,))
+    soft = np.exp(ls)
+
+    def bw(g, grads):
+        gg = np.asarray(g, np.float32)
+        # d log_softmax: g - soft * sum(g, dim)
+        dx = gg - soft * np.sum(gg, axis=d, keepdims=True)
+        old = grads.get(id(t))
+        grads[id(t)] = dx if old is None else old + dx
+
+    out._backward = bw
+    return out
+
+
+def argmin(input, dim=None, keepdim=False):
+    """torch.argmin 语义（int64；dim=None 时按扁平化第一个最小值索引）。"""
+    a = _as_np(input)
+    if dim is None:
+        flat = a.reshape(-1)
+        r = int(np.argmin(flat)) if flat.size else 0
+        return Tensor(np.asarray(r, np.int64), dtype=_int64_dtype())
+    d = _norm_dim(dim, a.ndim, "dim")
+    r = np.argmin(a, axis=d)
+    if keepdim:
+        r = np.expand_dims(r, axis=d)
+    return Tensor(np.ascontiguousarray(r.astype(np.int64)), dtype=_int64_dtype())

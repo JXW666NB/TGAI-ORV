@@ -6336,6 +6336,10 @@ narrow = _indexing_impl.narrow
 cumsum = _indexing_impl.cumsum
 argmax = _indexing_impl.argmax
 flip = _indexing_impl.flip
+logsumexp = _indexing_impl.logsumexp
+softmax = _indexing_impl.softmax
+log_softmax = _indexing_impl.log_softmax
+argmin = _indexing_impl.argmin
 from . import conv as _conv_impl                                       # noqa: E402
 conv2d = _conv_impl.conv2d
 conv1d = _conv_impl.conv1d
