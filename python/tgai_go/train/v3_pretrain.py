@@ -2584,8 +2584,11 @@ def main(argv=None):
             # ★ 真梯度累积（对齐 PyTorch Trainer：micro_step × accum → optim_step 一次）
             #   每个 micro-step：forward_loss（已含 aux/z-loss）→ loss*(1/accum) → backward；
             #   梯度在 backward 中自动累加（opt.zero_grad 只在 optimizer step 前做一次）。
-            #   QKmax 遥测：每个 micro 都算（采样步），model._qk_max 语义=最后一次 micro 的值；
-            #   MoE quantile/sign 的 scores/usage 也由最后一次 micro 覆盖（与 PyT 一致）。
+            #   QKmax 遥测：语义是「最后一次 micro 的值」（_qk_max 只被最后一次覆盖，
+            #   apply_qk_clip 只用它）⇒ Round 51 起只在最后一个 micro 计算遥测，
+            #   省掉前面 47/48 的重复 O(S²) qk 扫描；数值与逐 micro 计算逐位相同
+            #   （因为之前也只有最后一个值会保留/被使用）。MoE quantile/sign 的
+            #   scores/usage 仍由最后一次 micro 覆盖（与 PyT 一致）。
             for _mi in range(_accum):
                 if _dp is not None:
                     # 每个 rank 取不同的样本：先跳掉 rank 份，取自己那份，再跳掉后面剩下的。
@@ -2603,7 +2606,7 @@ def main(argv=None):
                                            ce_chunk=_ce_chunk_rows(
                                                getattr(a, "ce_chunk", 0)),
                                            moe_state=_moe_state,
-                                           return_qk_max=_qk_collect)
+                                           return_qk_max=(_qk_collect and _mi == _accum - 1))
                 if _qk_collect and "qk_max" in fmeta:
                     _qk_max = fmeta["qk_max"]
                 _fwd_s += _now() - _t_fwd

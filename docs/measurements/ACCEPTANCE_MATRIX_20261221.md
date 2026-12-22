@@ -145,3 +145,9 @@
 - **2026-12-22 研究文献对照 + 四项扩展自审**：`RESEARCH_LITERATURE_AND_EXTENSION_AUDIT_20261222.md`。
   文献支持 QK-Clip(Kimi K2)、aux/z-loss(ST-MoE/DeepSeek-V3)、Muon(Moonlight/K2)、QK-Norm、partial RoPE(GPT-NeoX 0.25)、MQA/GQA/SWA、AttnRes(arXiv 2603.15031)等；**无 TGAI/ORV 独立第三方论文/评测（本次搜索）**。
   扩展结论：图像/音频/视频扩散=未验证（仅零散原语）；扩散语言模型=无内置（可 toy）；傻瓜式仅玩具级（1.5B需专用预设，5B/7B/100B 不可行，缺 TP/PP/FSDP/ZeRO）；科研=中小规模原型潜力，非前沿规模发现平台。
+
+- **2026-12-22 Round 51 速度修复**（`ROUND51_SPEED_FIX_20261222.md`）：
+  CUDA `Tensor.detach` 零拷贝（`_from_gpu(self._gpu)`），修掉 AttnRes checkpoint 每微步 152 次 D2H+H2D；fast CE 支持含 ignore chunk（in-place qk_scale_rows 清无效行）。
+  满配置 fast step0 **313.78→94.73s（另次 95.09s；qkoff 90.05s）**，loss 11.70035277（exact rel 1.9e-6），gnorm 1.019430689，qkmax 41.331169，peak 32625MiB；exact 594.49s 未改。
+  对 PyT 生产 56.22s（amp16；非同一精度）gap 由 5.6× 降到约 1.6–1.7×；仍未追平；同精度满配置对照未做；amp gemm 仅~3%且+~0.95GiB 满配置放不下。
+  V100 回归 50 passed / 1 已知无关失败；本机全量 1303 passed / 74 skipped / 23 既有环境失败。
