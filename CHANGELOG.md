@@ -18,6 +18,7 @@
 - **速度口径（诚实）**：同卡同数据同为 fp32 精度，ORV 修复后 39.31s/步 vs PyT `--amp fp32` 29.34s/步（ORV 慢约 1.34×）；PyT `--amp fp16` 稳态约 54s/步（5090 上反而比 fp32 慢），ORV amp-off 比它快约 1.38×，但**不同精度不能混称达标**；V100 上 ORV 94.73s vs PyT amp16 56.22s（慢 1.68×）。
 - 发现 PyT 参考 `train_v3.py --amp fp32` 分支缺 `aux` 赋值（`UnboundLocalError`）；仅在 5090 参考副本修复后跑通 fp32 对照（生产走 fp16 不受影响）。
 - 报告：`docs/measurements/ROUND52_RTX5090_MAINLINE_20261222.md`。**1.0.38 尚未发布**（1.0.37 已含此 bug，是否发布待定）。
+- **M2 首批通用算子**：新增 `T.group_norm` / `T.nn.functional.group_norm` / `T.nn.GroupNorm`（`norms.py`，纯组合可微算子，PyT `F.group_norm` 语义：per-(N,G) 有偏方差、eps、可选 affine；2D–5D）。测试 `tests/test_group_norm.py` 7 passed（CPU 对拍 PyT：前向 ≤1e-5；x-grad vs native kernel max_abs≤1e-5/rel≤5e-4，vs 同公式 composite max_abs≤5e-5/rel≤2e-4；affine 参数梯度 ≤5e-4；错误形状）。**CUDA 未实测**（组合路径，需 GPU 验证后再标 verified-cuda）。新增 `docs/OP_PARITY_MATRIX.md` 起步矩阵。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。

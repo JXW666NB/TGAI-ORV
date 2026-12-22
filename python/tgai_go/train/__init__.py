@@ -6351,6 +6351,11 @@ InteropError = _interop_impl.InteropError
 from . import norms as _norms_impl                                    # noqa: E402
 LayerNorm = _norms_impl.LayerNorm
 _NNModule.LayerNorm = _norms_impl.LayerNorm
+# R52 / M2: generic GroupNorm (PyT semantics; composite differentiable ops)
+GroupNorm = _norms_impl.GroupNorm
+_NNModule.GroupNorm = _norms_impl.GroupNorm
+group_norm = _norms_impl.group_norm
+functional.group_norm = _norms_impl.group_norm
 group_advantages = _align_impl.group_advantages
 token_logprobs = _align_impl.token_logprobs
 grpo_loss = _align_impl.grpo_loss
