@@ -20,7 +20,8 @@ import numpy as np
 
 from . import Tensor, _as_tensor
 
-__all__ = ["conv2d", "conv1d", "conv3d", "Conv2d", "Conv1d", "Conv3d"]
+__all__ = ["conv2d", "conv1d", "conv3d", "conv_transpose2d", "Conv2d", "Conv1d", "Conv3d",
+           "ConvTranspose2d"]
 
 
 def _pair(v):
@@ -405,3 +406,114 @@ class Conv3d(object):
     def __call__(self, x):
         return conv3d(x, self.weight, self.bias, self.stride, self.padding,
                       self.dilation, self.groups)
+
+
+def conv_transpose2d(x, weight, bias=None, stride=1, padding=0, output_padding=0,
+                     groups=1, dilation=1):
+    """2D transposed convolution (NCHW), PyTorch `F.conv_transpose2d` semantics.
+
+    weight: [Cin, Cout/groups, kH, kW].  Implemented with a gather-built dense
+    columns matrix + matmul (composite; works CPU/CUDA via gather_flat/matmul).
+    Invalid input positions contribute zero; gradients flow through gather/matmul.
+    Non-optimal for large shapes (dense OH*OW*kH*kW columns), correctness first.
+    """
+    x = _as_tensor(x)
+    w = _as_tensor(weight)
+    if len(x.shape) != 4 or len(w.shape) != 4:
+        raise ValueError("conv_transpose2d 期望 x=[N,Cin,H,W]、weight=[Cin,Cout/g,kH,kW]，"
+                         "收到 %s / %s" % (x.shape, w.shape))
+    sh, sw = _pair(stride)
+    ph, pw = _pair(padding)
+    oph, opw = _pair(output_padding)
+    dh, dw = _pair(dilation)
+    g = int(groups)
+    N, Cin, H, W = [int(v) for v in x.shape]
+    Cin_w, Cg_out, kH, kW = [int(v) for v in w.shape]
+    if g <= 0 or Cin % g or Cin_w != Cin:
+        raise ValueError("conv_transpose2d: groups=%d 与 Cin=%d / weight.Cin=%d 不匹配"
+                         % (g, Cin, Cin_w))
+    if Cg_out * g <= 0:
+        raise ValueError("conv_transpose2d: 输出通道数非法")
+    Cout = Cg_out * g
+    if oph >= sh or opw >= sw:
+        raise ValueError("conv_transpose2d: output_padding 必须 < stride（收到 %r, stride=%r）"
+                         % ((oph, opw), (sh, sw)))
+    OH = (H - 1) * sh - 2 * ph + dh * (kH - 1) + oph + 1
+    OW = (W - 1) * sw - 2 * pw + dw * (kW - 1) + opw + 1
+    if OH <= 0 or OW <= 0:
+        raise ValueError("conv_transpose2d 输出尺寸非正（OH=%d OW=%d）" % (OH, OW))
+
+    from .indexing import gather_flat
+    from . import cat as _cat
+
+    Cin_g = Cin // g
+    # per-kernel offsets in input (ih, iw); validity is independent of channel/batch
+    # for each kernel (kh,kw), map all output positions to source input positions.
+    k_pairs = []
+    for kh in range(kH):
+        for kw in range(kW):
+            ih_num = np.arange(OH, dtype=np.int64)[:, None] + ph - kh * dh
+            iw_num = np.arange(OW, dtype=np.int64)[None, :] + pw - kw * dw
+            ih, ih_rem = np.divmod(ih_num, sh)
+            iw, iw_rem = np.divmod(iw_num, sw)
+            valid = (ih_rem == 0) & (iw_rem == 0) & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
+            src = np.clip(ih, 0, H - 1) * W + np.clip(iw, 0, W - 1)  # [OH, OW]
+            k_pairs.append((src.reshape(-1), valid.reshape(-1)))
+
+    perm_w = w.permute(0, 2, 3, 1)  # [Cin, kH, kW, Cout/g]
+    outs = []
+    for gi in range(g):
+        xg = x[:, gi * Cin_g:(gi + 1) * Cin_g, :, :]
+        # columns [N*OH*OW, Cin_g*kH*kW]
+        col_parts = []
+        for ic in range(Cin_g):
+            for kh in range(kH):
+                for kw in range(kW):
+                    src, valid = k_pairs[kh * kW + kw]
+                    # flat index = n*Cin_g*H*W + ic*H*W + src
+                    nbase = (np.arange(N, dtype=np.int64) * (Cin_g * H * W))[:, None]
+                    idx = (nbase + ic * H * W + src[None, :]).reshape(-1)
+                    vals = gather_flat(xg.reshape(-1), idx).reshape(N * OH * OW, 1)
+                    if not bool(valid.all()):
+                        mt = Tensor(np.tile(valid.astype(np.float32), N).reshape(N * OH * OW, 1),
+                                    requires_grad=False)
+                        if getattr(xg, "device", "cpu") == "cuda":
+                            mt = mt.to("cuda")
+                        vals = vals * mt
+                    col_parts.append(vals)
+        cols = _cat(col_parts, dim=1)
+        wg = perm_w[gi * Cin_g:(gi + 1) * Cin_g].reshape(Cin_g * kH * kW, Cg_out)
+        o = cols @ wg  # [N*OH*OW, Cg_out]
+        o = o.reshape(N, OH, OW, Cg_out).permute(0, 3, 1, 2)
+        outs.append(o)
+    out = outs[0] if g == 1 else _cat(outs, dim=1)
+    if bias is not None:
+        out = out + _as_tensor(bias).reshape(1, Cout, 1, 1)
+    return out
+
+
+class ConvTranspose2d(object):
+    """Minimal ConvTranspose2d module (NCHW); weight shape [Cin, Cout/g, kH, kW]."""
+
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
+                 output_padding=0, groups=1, bias=True, dilation=1):
+        from . import nn as _nn
+        kh, kw = _pair(kernel_size)
+        self.in_channels, self.out_channels = int(in_channels), int(out_channels)
+        self.kernel_size = (kh, kw)
+        self.stride, self.padding = stride, padding
+        self.output_padding, self.dilation, self.groups = output_padding, dilation, int(groups)
+        g = int(groups)
+        fan_in = (self.out_channels // g) * kh * kw
+        bound = 1.0 / np.sqrt(float(max(fan_in, 1)))
+        w = np.random.uniform(-bound, bound,
+                              (self.in_channels, self.out_channels // g, kh, kw)).astype(np.float32)
+        self.weight = _nn.Parameter(w)
+        self.bias = _nn.Parameter(np.zeros(self.out_channels, np.float32)) if bias else None
+
+    def parameters(self):
+        return [p for p in (self.weight, self.bias) if p is not None]
+
+    def __call__(self, x):
+        return conv_transpose2d(x, self.weight, self.bias, self.stride, self.padding,
+                                self.output_padding, self.groups, self.dilation)

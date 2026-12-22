@@ -107,6 +107,7 @@ tg_load_model(path) -> 权重 dict + cfg (+tokenizer)
 - [ ] 安全/边界待补：OBJ 递归深度上限、超大 JSON/数组配额、损坏 OBJ 的更多负例、`map_location` 仅 CPU。
 - [x] 2026-12-22 增补 `python/tgai_go/train/tg_bridge.py`（`tgai_go.train` 导出）：
   - `tg_export_safetensors(tg_path, out_path, map_names=False, metadata=None)`：纯 numpy safetensors 写出（无强制 safetensors 依赖）；通用保留 TG4 tensor 名；测试 roundtrip。
-  - `tg_export_hf_dir(tg_path, out_dir, eps=None, rope_scaling=None, max_layers=None)`：dense **Llama / Qwen2** 端到端通过 `AutoModelForCausalLM.from_pretrained` 并 logits rel ≤1e-5（Llama 与 Qwen2 各 1 个 tiny 模型，含 QKV bias / head_dim）；`qwen3` 映射代码存在但未端到端验证；**MoE/非 dense tensor 明确拒绝**（不静默丢权重）；`tests/test_tg_hf_export.py` 4 passed。
+  - `tg_export_hf_dir(tg_path, out_dir, eps=None, rope_scaling=None, max_layers=None)`：dense **Llama / Qwen2 / Qwen3** 端到端通过 `AutoModelForCausalLM.from_pretrained` 并 logits rel ≤1e-5（各 1 个 tiny 模型；覆盖 QKV bias / head_dim / q_norm+k_norm）；**MoE/非 dense tensor 明确拒绝**（不静默丢权重）；`tests/test_tg_hf_export.py` 5 passed。
   - **已知限制**：旧 TG4 文件 ARC 可能无 `eps`/`rope_scaling`（新写入已补；load_tg 默认 1e-6；可显式传 `eps=`/`rope_scaling=`）；GGUF 导出仍未实现；尚未从 ORV 训练 checkpoint 端到端验证（当前用 HF→TG4 构造的测试夹具）。
 - [x] 2026-12-22 追加：`export.save_tg(..., arc=...)` 与 `ckpt.save_checkpoint` 现在把 `cfg["eps"]` / `cfg["rope_scaling"]` 写入 TG4 `ARC`；`tg_export_hf_dir` 优先从 `ARC` 读 `eps`/`rope_scaling`（显式参数仍可覆盖）。`tests/test_tg_hf_export.py::test_tg_to_hf_dir_llama_loads_and_matches_logits` 现在不传 `eps=`、由 ARC 的 1e-5 恢复并 logits ≤1e-5；默认仍 1e-6 兼容旧 TG4。
+- [x] 2026-12-22 追加：**Qwen3 q_norm/k_norm** tiny 模型端到端验证通过（logits rel=0.0）；`tests/test_tg_hf_export.py` 5 passed（Llama/Qwen2/Qwen3 + safetensors roundtrip + MoE 拒绝）。

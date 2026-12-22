@@ -164,3 +164,53 @@ def test_tg_to_hf_dir_qwen2_with_qkv_bias(tmp_path):
         b = ref(ids).logits.float().numpy()
     rel = float(np.abs(a - b).max()) / max(1e-9, float(np.abs(a).max()))
     assert rel <= 1e-5, "Qwen2 HF 导出 logits 不一致 rel=%.2e" % rel
+
+
+def test_tg_to_hf_dir_qwen3_with_qk_norm(tmp_path):
+    """Qwen3 (q_norm/k_norm, no qkv bias) end-to-end → AutoModelForCausalLM logits."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM, AutoModelForCausalLM
+    torch.manual_seed(3)
+    cfg = Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=64,
+                      num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+                      head_dim=8, max_position_embeddings=128, rms_norm_eps=1e-6,
+                      rope_theta=1000000.0, attention_bias=False, tie_word_embeddings=False)
+    model = Qwen3ForCausalLM(cfg).eval()
+    sd = model.state_dict()
+    t = {"token_embedding.weight": sd["model.embed_tokens.weight"].numpy(),
+         "final_norm.weight": sd["model.norm.weight"].numpy(),
+         "lm_head.weight": sd["lm_head.weight"].numpy()}
+
+    def pq(a, nh):
+        p = C._tg_perm(nh, 8)
+        if a.ndim == 1:
+            return np.ascontiguousarray(a.reshape(nh, 8)[:, p].reshape(a.shape))
+        return np.ascontiguousarray(a.reshape(nh, 8, -1)[:, p, :].reshape(a.shape))
+
+    for i in range(2):
+        p = "blocks.%d." % i
+        t[p + "ln1.weight"] = sd["model.layers.%d.input_layernorm.weight" % i].numpy()
+        t[p + "ln2.weight"] = sd["model.layers.%d.post_attention_layernorm.weight" % i].numpy()
+        for hf, ours, nh in (("q_proj", "attn.q_proj", 4), ("k_proj", "attn.k_proj", 2),
+                             ("v_proj", "attn.v_proj", None), ("o_proj", "attn.out_proj", None)):
+            a = sd["model.layers.%d.self_attn.%s.weight" % (i, hf)].numpy()
+            t[p + ours + ".weight"] = pq(a, nh) if nh else a
+        for hf, ours in (("q_norm", "attn.q_norm"), ("k_norm", "attn.k_norm")):
+            a = sd["model.layers.%d.self_attn.%s.weight" % (i, hf)].numpy()
+            t[p + ours + ".weight"] = pq(a, 1)  # q/k norm is per-head (nh=1 depermute)
+        t[p + "ffn.w1.weight"] = sd["model.layers.%d.mlp.gate_proj.weight" % i].numpy()
+        t[p + "ffn.w2.weight"] = sd["model.layers.%d.mlp.up_proj.weight" % i].numpy()
+        t[p + "ffn.w3.weight"] = sd["model.layers.%d.mlp.down_proj.weight" % i].numpy()
+    tgp = str(tmp_path / "qwen3.tg")
+    tg4.write_tg4(tgp, t, dict(n_layers=2, d_model=32, n_heads=4, head_dim=8, d_ff=64,
+                               vocab=64, max_seq=128, n_kv_heads=2, n_experts=1, n_activated=1,
+                               arch=3, weight_dtype=tg4.DT_FP32, rope_theta=1000000))
+    out = str(tmp_path / "qwen3_hf")
+    info = tg_export_hf_dir(tgp, out)
+    assert info["arch"] == "qwen3" and info["n_tensors"] == 25
+    ref = AutoModelForCausalLM.from_pretrained(out).eval()
+    ids = torch.randint(0, 64, (2, 10), generator=torch.Generator().manual_seed(6))
+    with torch.no_grad():
+        a = model(ids).logits.float().numpy()
+        b = ref(ids).logits.float().numpy()
+    rel = float(np.abs(a - b).max()) / max(1e-9, float(np.abs(a).max()))
+    assert rel <= 1e-5, "Qwen3 HF 导出 logits 不一致 rel=%.2e" % rel

@@ -6335,6 +6335,10 @@ Conv1d = _conv_impl.Conv1d
 Conv3d = _conv_impl.Conv3d
 _NNModule.Conv3d = Conv3d
 functional.conv3d = conv3d
+conv_transpose2d = _conv_impl.conv_transpose2d
+ConvTranspose2d = _conv_impl.ConvTranspose2d
+_NNModule.ConvTranspose2d = ConvTranspose2d
+functional.conv_transpose2d = conv_transpose2d
 from . import interp as _interp_impl                                  # noqa: E402
 interpolate = _interp_impl.interpolate
 Upsample = _interp_impl.Upsample
