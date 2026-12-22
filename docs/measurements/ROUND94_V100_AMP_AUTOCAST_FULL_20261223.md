@@ -179,3 +179,27 @@ C:\Python311\python.exe -X utf8 -u D:\orv_r58\v100_r94_full_autocast.py orv_ac
 C:\Python311\python.exe -X utf8 -u D:\orv_r58\v100_r94_breakdown.py orv_fp32
 C:\Python311\python.exe -X utf8 -u D:\orv_r58\v100_r94_scaler_check.py
 ```
+
+## 9. 追加（R94b）：autocast + MLP_FP16（MLP 激活 fp16 存储）组合
+
+用法（都是既有 API，无新代码）：`cfg["MLP_FP16"]=True` + `amp_mlp.enable(True)` +
+`with T.autocast_policy(dtype="fp16"): forward(...)`。MLP 块走 `amp_mlp.mlp`（fp16 激活存储 +
+fp32 master），attention/lm_head 等 `x@W.T` 走 autocast fp16 GEMM（attention 仍 fp32）。
+
+| 量（BIG 配置） | ORV fp32 | ORV ac（仅 autocast） | **ORV ac + MLP_FP16** |
+|---|---:|---:|---:|
+| step min | 0.1038s | 0.0809s | **0.0813s** |
+| peak_live | 1894.5 MB | 2082.7 MB | **1873.5 MB** |
+| peak_live vs fp32 | — | +188.2 MB (+9.9%) | **−21.0 MB (−1.1%)** |
+
+- 组合把 ac-only 多出的 ~188 MB 全部抵消并略低于 fp32：MLP 激活 fp16 存储的节省 ≈ fp16 权重影子开销。
+- 速度与 ac-only 持平（0.0813 vs 0.0809），没有更快（MLP_FP16 路径与 autocast GEMM 速度相当）。
+- 精度（PAR 配置，vs ORV fp32）：logits rel **6.555e-04**（ac-only 6.614e-04）；
+  全参数梯度 max rel **1.425e-03**（ac-only 8.950e-03）；attn 1.425e-3 / mlp 1.357e-3 / other 1.105e-3。
+  梯度比 ac-only 更好 —— `amp_mlp.mlp` 反向内部按 `AMP_GRAD_SCALE=256` 放大再还原（R54），
+  正好缓解了 fp16 反向的小梯度下溢；这也印证 §6 GradScaler 的结论。
+- 3 步 loss（BIG，seed=1）：7.409071 → 6.395771 → 6.282105（fp32 7.408941→6.396574→6.279774）。
+
+**边界**：组合仍需用户显式 `amp_mlp.enable(True)` + `cfg["MLP_FP16"]=True`（未做成一键 `T.amp()` 模式）；
+`amp_mlp` 的内部 256× 缩放与 `T.GradScaler` 的 loss scale 是两套独立机制，未测二者叠加；
+MLP_FP16 只覆盖 Qwen25 的 FFN 块，其他模型块不自动获得激活 fp16 存储。
