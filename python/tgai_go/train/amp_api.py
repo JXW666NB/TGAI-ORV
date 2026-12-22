@@ -44,13 +44,13 @@ __all__ = ["amp", "amp_on", "amp_off", "amp_state", "amp_invalidate", "GradScale
 # PyTorch-style autocast per-op dtype policy (M3 / R86, contract layer)
 # ---------------------------------------------------------------------------
 AUTOCAST_LOW_PRECISION_OPS = frozenset({
-    "matmul", "mm", "bmm", "addmm", "linear", "gemm",
+    "matmul", "mm", "bmm", "addmm", "matvec", "linear", "gemm",
     "conv1d", "conv2d", "conv3d", "conv_transpose2d",
 })
 AUTOCAST_FP32_OPS = frozenset({
     "softmax", "log_softmax", "layer_norm", "group_norm", "rms_norm",
     "cross_entropy", "logsumexp", "sum", "mean", "norm", "var", "std",
-    "exp", "log", "sqrt", "pow", "sigmoid", "tanh",
+    "exp", "log", "sqrt", "pow", "sigmoid", "tanh", "softplus", "gelu", "silu",
 })
 _AUTOCAST_STACK = []
 

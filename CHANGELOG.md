@@ -67,6 +67,7 @@
 - **M3 Tensor 级 autocast matmul（R88）**：`T.autocast_matmul_tensor(a,b,dtype)`（ORV fp32 master Tensor → fp16/bf16 舍入操作数 matmul → fp32 输出；自定义 backward 接回 ORV autograd；前向与 dA/dB 对舍入操作数参考逐位匹配）；`tests/test_autocast_sim.py` **7 passed**。**CPU host 单个 matmul op；非自动 dispatch；无激活显存节省/无 GPU 实测。**
 - **M3 Tensor 级 autocast MLP 组合（R89）**：`T.autocast_mlp_tensor(h,W1,W2,W3,dtype)`（两次 autocast matmul + fp32 SiLU/逐元素乘 + 输出 matmul；ORV autograd）；对 fp16 舍入操作数 torch 参考前向/全梯度 rel ≤8e-4；fp32 路径 ≤1e-5；`tests/test_autocast_sim.py` **8 passed**。**CPU host 参考组合；未接 Qwen25/V3 自动前向；无显存/速度实测。**
 - **M3 Qwen25 host MLP_AUTOCAST（R90）**：`cfg["MLP_AUTOCAST"]="fp16"|"bf16"|"fp32"`（默认关；仅 CPU 前向启用）把 FFN 切到 `autocast_mlp_tensor`；tiny Qwen25 vs fp32 基线：fp16 loss rel 1.1e-6 / logits rel 1.8e-4 / 梯度 max rel 6.3e-4；bf16 loss rel 5.1e-5 / logits rel 1.4e-3；`tests/test_qwen_mlp_autocast_cpu.py` 3 passed；Qwen25/Qwen3 既有测试 13 passed。**CPU host 参考；CUDA 未启用；无显存/速度收益；未接 V3。**
+- **M3 autocast op 策略名单对拍 torch（R91）**：以 `torch.autocast('cpu', bf16)` 实测 20+ op 输出 dtype 校正 `autocast_dtype_for` 名单：low-precision `matvec`(`x@1D`) 加入；fp32-only 增 `softplus/gelu/silu`；记录 `torch.mv/addmv` 在 CPU autocast 下仍 fp32（不同于 `x@1D`）。`tests/test_autocast_policy.py` 增 torch oracle 测试 → **6 passed**。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
