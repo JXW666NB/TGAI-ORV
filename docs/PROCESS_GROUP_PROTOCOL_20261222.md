@@ -66,3 +66,15 @@ TP 只覆盖单个 linear 的数学，不含 sequence parallel / vocab parallel 
   reduce_scatter 各 rank `[[1,3],[5,7]]` / `[[9,11],[13,15]]`。
 - **边界**：仅是 CPU + host 内存的多进程参考；无 GPU/NCCL、无共享内存零拷贝、无多机；
   未接 ORV autograd/训练循环，也不是现有 `dist.DataParallel` 的替代。
+
+## R69 追加：TP linear 的真实多进程 same-math
+
+- `run_multiprocess_tp_selftest(world_size=2, timeout=60)`：spawn 2 个 CPU 进程，
+  在 `MultiProcessGroup` 上跑 column/row parallel linear 前向+反向
+  （固定数据 seed 77：x [3,8], W [8,8], b [8], g [3,8]）。
+- `tests/test_parallel_linear_mp.py` **1 passed**（0.66s）：跨进程结果满足
+  column 局部 y 拼接 = `xW^T+b`、`gx_col = gW`（各 rank same）、`gw_col` 拼接 = `g^T x`、
+  `gb_col` 拼接 = `sum(g)`；row 的 y 在各 rank 全量一致、`gx_row`/`gw_row` 拼接 = 全量梯度、
+  `gb_row` 仅 rank0 且正确。
+- **边界**：仍然只是 CPU host-copy 多进程数学参考；未接 ORV autograd/GPU/NCCL；
+  无通信重叠、无 sequence/vocab parallel。

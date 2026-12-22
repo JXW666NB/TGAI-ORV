@@ -46,6 +46,7 @@
 - **GGUF F16 混合精度**：`tg_export_gguf(..., dtype="f16")`（norm/bias 保 F32，其余 F16；file_type=1）；全 F16 会触发 llama.cpp CUDA binbcast assert，混合后 V100 `llama-tokenize` RC=0、`llama-cli` RC=0 正常生成/退出；GGUF 93,792→48,736 bytes；`tests/test_tg_gguf_export.py` **4 passed**。Qwen2/3 f16 未实加载；无量化。
 - **M2 gated delta-rule linear attention 参考**：`T.gated_delta_attention(q,k,v,alpha,beta,initial_state)`（`linear_attn.py`；`S_t=αS+β(v−αS^Tk)k^T, o=S^Tq`；纯循环可微参考）；CPU `tests/test_gated_delta_attention.py` 2 passed；V100 fwd/state **rel=0.0**、q grad 0.0、其余梯度 3e-8–1.1e-7。**非 Kimi KDA 精确公式；慢；未接模型训练。**
 - **M4：真实多进程 CPU ProcessGroup**：`MultiProcessGroup`（multiprocessing spawn 2 OS 进程，queue inbox + barrier）与 `run_multiprocess_selftest`；`tests/test_process_group_mp.py` **1 passed**（sum/mean/each gather/broadcast/reduce_scatter 跨进程对拍）。**仅 CPU/host-copy 参考；非 GPU/NCCL；未接 autograd/DP。**
+- **M4：TP linear 多进程 same-math**：`run_multiprocess_tp_selftest`（2 spawn 进程，在 MultiProcessGroup 上跑 column/row 前向+反向）；`tests/test_parallel_linear_mp.py` **1 passed**（y/grad_x/grad_W/grad_b 对完整线性 ≤1e-5 rel）。**仅 CPU 数学参考；未接 autograd/GPU/NCCL。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。

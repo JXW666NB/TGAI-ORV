@@ -22,7 +22,8 @@ and autograd wrappers remain future work.
 import numpy as np
 
 __all__ = ["column_parallel_linear", "column_parallel_backward",
-           "row_parallel_linear", "row_parallel_backward"]
+           "row_parallel_linear", "row_parallel_backward",
+           "run_multiprocess_tp_selftest"]
 
 
 def _chunk(group, total, what):
@@ -82,3 +83,71 @@ def row_parallel_backward(x_local, weight_local, grad_out, group, need_bias=True
     gw_local = g.T @ x_local
     gb = g.sum(axis=0) if (need_bias and group.rank == 0) else None
     return gx_local, gw_local, gb
+
+
+def _mp_tp_worker(rank, world, queues, barrier, out_q, data):
+    try:
+        from .process_group import MultiProcessGroup
+        gp = MultiProcessGroup(rank, world, queues, barrier)
+        x, W, b, g = data
+        ycol = column_parallel_linear(x, W, b, gp)
+        oc = W.shape[0] // world
+        gx_col, gw_col, gb_col = column_parallel_backward(
+            x, W, g[:, rank * oc:(rank + 1) * oc], gp)
+        ic = W.shape[1] // world
+        xl = x[:, rank * ic:(rank + 1) * ic]
+        wl = W[:, rank * ic:(rank + 1) * ic]
+        yrow = row_parallel_linear(xl, wl, b, gp)
+        gx_row, gw_row, gb_row = row_parallel_backward(xl, wl, g, gp)
+        gp.barrier()
+        out_q.put((rank, {"ok": True, "ycol": ycol.tolist(), "gx_col": gx_col.tolist(),
+                          "gw_col": gw_col.tolist(), "gb_col": gb_col.tolist(),
+                          "yrow": yrow.tolist(), "gx_row": gx_row.tolist(),
+                          "gw_row": gw_row.tolist(),
+                          "gb_row": None if gb_row is None else gb_row.tolist()}))
+    except BaseException as exc:                     # noqa: BLE001
+        out_q.put((rank, {"ok": False, "err": "%s: %s" % (type(exc).__name__, str(exc)[:200])}))
+
+
+def run_multiprocess_tp_selftest(world_size=2, timeout=60.0):
+    """Spawn CPU processes; run column/row TP forward+backward over MultiProcessGroup.
+
+    Deterministic data (seed 77): x [3,8], W [8,8], b [8], g [3,8] float32.
+    Returns rank-ordered lists of local outputs/grads (see _mp_tp_worker keys).
+    """
+    import multiprocessing as mp
+    world_size = int(world_size)
+    if world_size < 1:
+        raise ValueError("world_size 必须 >= 1")
+    rng = np.random.default_rng(77)
+    data = (rng.normal(0, .5, (3, 8)).astype(np.float32),
+            rng.normal(0, .5, (8, 8)).astype(np.float32),
+            rng.normal(0, .2, (8,)).astype(np.float32),
+            rng.normal(0, .5, (3, 8)).astype(np.float32))
+    ctx = mp.get_context("spawn")
+    queues = [ctx.Queue() for _ in range(world_size)]
+    barrier = ctx.Barrier(world_size)
+    out_q = ctx.Queue()
+    ps = [ctx.Process(target=_mp_tp_worker,
+                      args=(r, world_size, queues, barrier, out_q, data))
+          for r in range(world_size)]
+    for p in ps:
+        p.start()
+    for p in ps:
+        p.join(timeout)
+    alive = [p for p in ps if p.is_alive()]
+    if alive:
+        for p in alive:
+            p.terminate()
+        for p in alive:
+            p.join(5)
+        raise RuntimeError("TP multiprocess selftest 超时（%ss）" % timeout)
+    out = {}
+    for _ in range(world_size):
+        try:
+            r, v = out_q.get(timeout=5)
+        except Exception as exc:                     # noqa: BLE001
+            raise RuntimeError("TP multiprocess selftest 未收到结果: %r；exitcodes=%s"
+                               % (exc, [p.exitcode for p in ps]))
+        out[int(r)] = v
+    return [out[r] for r in range(world_size)]
