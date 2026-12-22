@@ -6498,10 +6498,13 @@ run_multiprocess_tp_selftest = _tp_impl.run_multiprocess_tp_selftest
 from . import zero1 as _zero1_impl                                  # noqa: E402
 zero1_adam_step = _zero1_impl.zero1_adam_step
 run_multiprocess_zero1_selftest = _zero1_impl.run_multiprocess_zero1_selftest
+zero1_adam_step_tensors = _zero1_impl.zero1_adam_step_tensors
+run_multiprocess_zero1_train_selftest = _zero1_impl.run_multiprocess_zero1_train_selftest
 from . import fsdp as _fsdp_impl                                     # noqa: E402
 flat_param_shard = _fsdp_impl.flat_param_shard
 fsdp_adam_step = _fsdp_impl.fsdp_adam_step
 run_multiprocess_fsdp_selftest = _fsdp_impl.run_multiprocess_fsdp_selftest
+run_multiprocess_fsdp_train_selftest = _fsdp_impl.run_multiprocess_fsdp_train_selftest
 from . import loader as _loader_impl                                 # noqa: E402
 # 注意：data 已经是「数据规范化」模块，这里把加载 API **挂到同一个模块对象上**，
 # 绝不能覆盖它（之前用 SimpleNamespace 覆盖过一次，直接打挂了 12 个数据层测试）。

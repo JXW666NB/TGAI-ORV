@@ -13,9 +13,12 @@ that shard.  One optimizer step:
 This is a numpy reference protocol for the sharding math, not FSDP hooks /
 gradient checkpointing / CPU offload and not wired to ORV autograd or GPUs.
 """
+import time
+
 import numpy as np
 
-__all__ = ["flat_param_shard", "fsdp_adam_step", "run_multiprocess_fsdp_selftest"]
+__all__ = ["flat_param_shard", "fsdp_adam_step", "run_multiprocess_fsdp_selftest",
+           "run_multiprocess_fsdp_train_selftest"]
 
 
 def _chunk(total, world):
@@ -162,3 +165,141 @@ def run_multiprocess_fsdp_selftest(world_size=2, timeout=60.0):
                                % (exc, [p.exitcode for p in ps]))
         out[int(r)] = v
     return [out[r] for r in range(world_size)]
+
+
+# ===========================================================================
+# R98: FSDP (ZeRO-3) wired to ORV autograd (CPU) — 2-process end-to-end train
+# ===========================================================================
+
+
+def _mp_fsdp_train_worker(rank, world, queues, barrier, out_q, data):
+    try:
+        import os
+        import tgai_go.train as T
+        from .process_group import MultiProcessGroup
+        from .zero1 import _toy_loss
+        gp = MultiProcessGroup(rank, world, queues, barrier)
+        init = data["init"]
+        steps = int(data["steps"])
+        lr = float(data["lr"])
+        shapes = [tuple(np.asarray(w).shape) for w in init]
+        total = int(sum(int(np.asarray(w).size) for w in init))
+        shard = flat_param_shard(init, rank, world)
+        state = None
+        losses = []
+        for s in range(steps):
+            # all_gather parameter shards -> full params for this forward
+            chunks = gp.all_gather(shard)
+            full_pad = np.concatenate([np.asarray(c, np.float32) for c in chunks])
+            full = full_pad[:total]
+            params = []
+            off = 0
+            for sh in shapes:
+                n = int(np.prod(sh)) if len(sh) else 1
+                params.append(T.tensor(full[off:off + n].reshape(sh).copy(),
+                                       requires_grad=True))
+                off += n
+            x, y = data["shards"][rank][s]
+            loss = _toy_loss(params, x, y)
+            loss.backward()
+            losses.append(float(np.asarray(loss.to_numpy(), np.float32).reshape(-1)[0]))
+            grads = [np.asarray(p.grad, np.float32) for p in params]
+            # reduce_scatter(mean) grads + local shard Adam (all state sharded)
+            shard, state = fsdp_adam_step(shard, shapes, grads, lr, gp, state=state)
+        # final all_gather so the caller can compare full (reconstructed) params
+        chunks = gp.all_gather(shard)
+        full_pad = np.concatenate([np.asarray(c, np.float32) for c in chunks])
+        full = full_pad[:total]
+        full_params, off = [], 0
+        for sh in shapes:
+            n = int(np.prod(sh)) if len(sh) else 1
+            full_params.append(full[off:off + n].reshape(sh).copy())
+            off += n
+        gp.barrier()
+        out_q.put((rank, {"ok": True, "pid": os.getpid(), "losses": losses,
+                          "params": [a.tolist() for a in full_params],
+                          "shard": shard.tolist(),
+                          "m": state["m"].tolist(), "v": state["v"].tolist(),
+                          "step": state["step"], "chunk": state["chunk"],
+                          "total": state["total"]}))
+    except BaseException as exc:                     # noqa: BLE001
+        out_q.put((rank, {"ok": False, "err": "%s: %s" % (type(exc).__name__, str(exc)[:200])}))
+
+
+def run_multiprocess_fsdp_train_selftest(world_size=2, steps=3, lr=0.01, timeout=120.0):
+    """2-process CPU FSDP/ZeRO-3-style training with ORV autograd.
+
+    Each rank stores only its flat parameter shard (1/world) + Adam m/v shard.
+    Each step: ``all_gather`` shards → full params → ORV autograd loss → grads →
+    ``fsdp_adam_step`` (reduce_scatter mean → local shard Adam).  Compared with
+    single-process full-batch Adam (same data/model as zero1 train selftest).
+    """
+    import multiprocessing as mp
+    from .zero1 import _toy_init_params, _toy_data, _toy_baseline
+    world_size = int(world_size)
+    if world_size < 1:
+        raise ValueError("world_size 必须 >= 1")
+    init = _toy_init_params()
+    shards, full = _toy_data(world_size, steps)
+    data = {"init": init, "shards": shards, "steps": int(steps), "lr": float(lr)}
+    ctx = mp.get_context("spawn")
+    queues = [ctx.Queue() for _ in range(world_size)]
+    barrier = ctx.Barrier(world_size)
+    out_q = ctx.Queue()
+    ps = [ctx.Process(target=_mp_fsdp_train_worker,
+                      args=(r, world_size, queues, barrier, out_q, data))
+          for r in range(world_size)]
+    for p in ps:
+        p.start()
+    # ★ 边等边抽干 out_q（别先 join）：FSDP 结果多一个 shard 字段，若父进程先 join
+    #   不读队列，两个子进程会卡在 Queue.put 的 pipe 缓冲上（R98 实测超时 150s）。
+    out = {}
+    deadline = time.time() + float(timeout)
+    while len(out) < world_size and time.time() < deadline:
+        try:
+            r, v = out_q.get(timeout=0.5)
+            out[int(r)] = v
+        except Exception:                            # noqa: BLE001
+            if all(not p.is_alive() for p in ps):
+                break
+    for p in ps:
+        p.join(5)
+    alive = [p for p in ps if p.is_alive()]
+    if alive:
+        for p in alive:
+            p.terminate()
+        for p in alive:
+            p.join(5)
+        raise RuntimeError("FSDP autograd train selftest 超时（%ss）" % timeout)
+    missing = [r for r in range(world_size) if r not in out]
+    if missing:
+        raise RuntimeError("FSDP autograd train selftest 未收到结果: missing=%r；exitcodes=%s"
+                           % (missing, [p.exitcode for p in ps]))
+    if not all(out[r].get("ok") for r in range(world_size)):
+        raise RuntimeError("FSDP autograd train worker 失败: %r"
+                           % [out[r].get("err") for r in range(world_size)])
+
+    base_losses, base_params = _toy_baseline(init, full, steps, lr)
+    ref = np.concatenate([p.reshape(-1) for p in base_params])
+    losses_mean = np.mean(np.asarray([out[r]["losses"] for r in range(world_size)],
+                                     np.float64), axis=0)
+    loss_rel = float(np.abs(losses_mean - np.asarray(base_losses)).max()
+                     / max(1e-9, float(np.abs(base_losses).max())))
+    max_param_rel = 0.0
+    for r in range(world_size):
+        got = np.concatenate([np.asarray(a, np.float32).reshape(-1)
+                              for a in out[r]["params"]])
+        rel = float(np.abs(got - ref).max() / max(1e-9, float(np.abs(ref).max())))
+        max_param_rel = max(max_param_rel, rel)
+    chunk = int(out[0]["chunk"]); total = int(out[0]["total"])
+    return {
+        "world_size": world_size, "steps": int(steps), "lr": float(lr),
+        "rank_results": [out[r] for r in range(world_size)],
+        "baseline": {"losses": base_losses, "params": base_params},
+        "losses_mean": [float(x) for x in losses_mean],
+        "loss_rel": loss_rel, "max_param_rel": max_param_rel,
+        "chunk": chunk, "total": total,
+        "m_sizes": [len(out[r]["m"]) for r in range(world_size)],
+        "v_sizes": [len(out[r]["v"]) for r in range(world_size)],
+        "param_numel": int(sum(int(w.size) for w in init)),
+    }
