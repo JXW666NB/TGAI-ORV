@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="version">
   <img src="https://img.shields.io/badge/python-3.9+-green" alt="python">
-  <img src="https://img.shields.io/badge/license-MIT-orange" alt="license">
+  <img src="https://img.shields.io/badge/license-MITNC--1.0-red" alt="license">
   <img src="https://img.shields.io/badge/self--test-12%2F12-brightgreen" alt="selftest">
   <img src="https://img.shields.io/badge/peak-1.43%C3%97%20vs%20PyTorch-red" alt="speed">
 </p>
@@ -363,4 +363,4 @@ TGAI-ORV/
 
 ## License
 
-[MIT](LICENSE) © 2026 JXW666NB —— 拿走随便用，留着这行字就行。
+历史归档（v0.2.0）——**当前版本许可为 [MITNC-1.0](../../LICENSE)（MIT + NO CLAUDE）**，历史 MIT 副本不追溯撤回。

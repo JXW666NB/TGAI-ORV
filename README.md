@@ -3,10 +3,10 @@
 [![PyPI](https://img.shields.io/pypi/v/tgai-orv.svg)](https://pypi.org/project/tgai-orv/)
 [![GitHub release](https://img.shields.io/github/v/release/JXW666NB/TGAI-ORV)](https://github.com/JXW666NB/TGAI-ORV/releases)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://pypi.org/project/tgai-orv/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/JXW666NB/TGAI-ORV.svg)](https://github.com/JXW666NB/TGAI-ORV/stargazers)
 
-**当前版本：1.0.36**（2026-12-16 发布 · [PyPI](https://pypi.org/project/tgai-orv/) · [Release 说明](https://github.com/JXW666NB/TGAI-ORV/releases/tag/v1.0.36)）
+**当前版本：1.0.37**（2026-12-22 发布 · [PyPI](https://pypi.org/project/tgai-orv/) · [Release 说明](https://github.com/JXW666NB/TGAI-ORV/releases/tag/v1.0.37)）
 
 **用纯 Python 跑深度学习训练，不需要 PyTorch。** 自动微分、张量算子、优化器、训练循环都是自带的；
 CUDA 后端直接调**驱动 + cuBLAS + NVRTC**，所以 `pip install` 之后就能用，**不用装 CUDA Toolkit、
@@ -165,6 +165,8 @@ int8 优化器内核二分定位）就在这条线上：3B 从「53L OOM、步�
 1.21 s、显存与 PyT 持平」。已知限制：int8 状态有损（24L/40 步 gnorm 最大偏 26%），
 保持 `--allow-lossy-int8` 显式开启；单卡 48GB 的 5B/7B 需要 bf16 权重/梯度或 ZeRO/EP。
 
+
+**1.0.37 更新**：满配置 V3-1.5B 训练速度修复（zero-copy CUDA detach + `TG_CE_FAST=1` 支持含 ignore chunk；fast step0 313.78s→94.73s，qkoff 90.05s；exact 路径保留）；**许可改为 MITNC-1.0（MIT + NO CLAUDE，禁止 Claude/Anthropic 使用）**；ORV AI 编程 skill 加入 Claude 使用禁令（`skills/orv-engine-dev/SKILL.md`）。详见 `CHANGELOG.md` 与 `docs/measurements/ROUND51_SPEED_FIX_20261222.md`。
 
 **1.0.36 更新**：内置 POLARIS 优化器（experimental）；TGAI V3 1.5B（`save_v3_1_5b`）训练能力补齐（QK-Clip/QKmax、MoE aux/z-loss、hetero RoPE/partial、MQA、SWA128、`--accum`、Muon 状态续训、val/BPB/6σ 可观测性）；ORV↔PyTorch 算子级逐位对齐（`torch.norm`/fp32 GEMM/RMSNorm/SiTU-GLU 前向、half GEMM、fp16 NS 与 Muon 四组合），1.5B 低负载前向对拍 aux 逐位相同、loss_rel≈1.6e-6；实测与生产配方差距见 `docs/measurements/`（含 `PROD_RECIPE_GAP_20261216.md`、`PARITY_15B_FWD_20261216.md`、`MUON_EXACT_20261216.md`）。
 **1.0.35 更新**：`--opt int8sqrt`（2.125 B/参数，sqrt 域量化，3.32B 峰值再降 2.98 GiB，对 fp32 真值偏差不高于 m8v16）；AttnRes 打分对 batch>1 向量化（b2 吞吐 +24%~45%，每步发射减半）；`grad_bf16` 内核支持（P1，默认关）。实测见 `docs/measurements/` 与 `docs/design/`。
@@ -389,7 +391,13 @@ tools/ scripts/            维护脚本 / 一键上手脚本
 
 ## 许可
 
-MIT，见 [`LICENSE`](LICENSE)。
+**MITNC-1.0（MIT + NO CLAUDE，SPDX：`LicenseRef-MITNC-1.0`）**，全文见 [`LICENSE`](LICENSE)。
+
+- 这是 **source-available** 许可（**不是 OSI Open Source / FSF Free Software**）：在 MIT 式宽松条款上，把 **Anthropic, PBC 及其关联方、为 Anthropic 行事的员工/承包商/代理、Anthropic 的爬虫/训练/评测管线与 Claude 系列模型/产品**排除在授权之外；并明确保留文本与数据挖掘（TDM）权利（含 EU DSM 2019/790 Art. 4(3)）。
+- **禁止 Claude 模型使用 ORV**：ORV 的 AI 编程 skill（[`skills/orv-engine-dev/SKILL.md`](skills/orv-engine-dev/SKILL.md)）也写入同一禁令。Claude / Anthropic 系统不得读取、复制、执行、训练、评测、修改或再分发本仓库、其衍生作品、数据集与权重。
+- 非 Anthropic 的个人、组织与其他模型仍可使用；但不得将 ORV 或衍生作品提供给 Anthropic/Claude。
+- **第三方组件不随本许可变更**：如内置 Polaris 优化器、`optim_polaris.py` 的插件作者（BLLM）保留其自身许可与著作权；任何第三方依赖仍按其原许可；不能把 MITNC 强加于你无权重新许可的代码。
+- 历史 MIT 版本对已取得副本者的授权不追溯撤回；自 1.0.37 起的新版本按 MITNC-1.0 发布。**本段为许可证摘要，若与 [`LICENSE`](LICENSE) 冲突，以 LICENSE 全文为准。**
 
 ## 社区与示例插件
 

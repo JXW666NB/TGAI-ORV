@@ -250,7 +250,7 @@ clang -O3 -Xpreprocessor -fopenmp -shared -o cpu/build/libtgai_engine.dylib \
 
 ## License
 
-MIT
+**MITNC-1.0（MIT + NO CLAUDE，SPDX：`LicenseRef-MITNC-1.0`）** —— source-available，不是 OSI 开源许可；Anthropic/Claude 被排除。全文见仓库根 [`LICENSE`](../LICENSE)（本目录 [`LICENSE`](LICENSE) 同文，版权行保留 `TGAI / JXW`）。第三方组件（如 Polaris 插件）保留原许可。
 
 ---
 

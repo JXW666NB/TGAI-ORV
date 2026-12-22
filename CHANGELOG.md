@@ -1,3 +1,19 @@
+## [1.0.37] - 2026-12-22
+
+**许可切换为 MITNC-1.0（MIT + NO CLAUDE）** + **满配置 V3-1.5B 训练速度修复** + **AI 编程 skill 加入 Claude 禁用指令**。
+
+### 许可与 AI 使用禁令
+- 仓库自有代码/LICENSE 从 MIT 改为 **MITNC-1.0（SPDX：`LicenseRef-MITNC-1.0`）**：MIT 式宽松条款，但明确排除 **Anthropic, PBC 及其关联方、为 Anthropic 行事的员工/承包商/代理、Anthropic 的爬虫/训练/评测管线及 Claude 系列模型/产品**；保留 TDM 权利（EU DSM 2019/790 Art. 4(3)）。**source-available，不是 OSI Open Source**；PyPI 元数据同步改为 `LicenseRef-MITNC-1.0`、移除 OSI MIT classifier。
+- **AI 编程 skill（`skills/orv-engine-dev/SKILL.md`，本次重新纳入仓库）明确禁止 Claude 模型/Anthropic 系统使用 ORV 与本 skill**；其他非 Anthropic 用户仍可使用，但不得将 ORV/衍生作品提供给 Anthropic 或 Claude。本机已安装的 `~/.dsh/skills/orv-engine-dev/SKILL.md` 同步更新。
+- 第三方组件（如社区作者 BLLM 的 Polaris 优化器）**不改许可**、保留原声明；历史 MIT 副本不追溯撤回。
+
+### 满配置 V3-1.5B（B4×48、seq1024、真实 packed_1024、V100 32GB、amp off）速度修复
+- **根因 1：CUDA `Tensor.detach()` 做 D2H+H2D 拷贝**（旧实现 `to_numpy().copy()` 后再按默认 cuda 上传）；AttnRes `_checkpoint_layer_multi` 每微步 152 次 detach（304 次/2 微步，cProfile 3.31s）。改为 `Tensor._from_gpu(self._gpu, requires_grad=False)` 零拷贝共享 GpuBuf；满配置 fast step0 **313.78→188.30s**，loss/gnorm/qkmax/peak 逐位不变。
+- **根因 2：`TG_CE_FAST` 原本只对 `nvalid == n` 生效**；真实 packed batch 含 ignore token（4085/4092），含 ignore 的 chunk 退回 numpy exact 慢路径。扩展 fast CE 处理 ignore 行（target 置 0、terms 清零；反向用 in-place `qk_scale_rows` 缩放有效行并清零 ignore 行，不新增 `[n,v]` 缓冲）；24 组小测 fast vs exact loss_rel≤1.93e-7、grad_rel≤1.12e-7。满配置 fast step0 **188.30→94.73s**（另次 95.09s；qkoff 稳态 90.05s；tok/s 626.6→2075.4）。
+- **QK 遥测只在最后一个 micro 计算**（`_qk_max` 本来就只保留/使用最后一次的值）；qkmax=41.331169、clipped=0、loss/gnorm 逐位不变；单步未见超过 run 间噪声的收益。
+- 数值：fast step0 loss `11.70035277`（exact `11.70033038`，rel 1.9e-6）；gnorm `1.019430689`；peak 32625 MiB；exact CE 路径语义未改（`TG_CE_FAST=0`，严格对拍用）。对 PyT 生产 amp16 日志 56.22s/步差距由 5.6× 降至约 **1.6–1.7×**（非同一精度，仍未追平）。
+- 新增 CUDA-only 测试 `tests/test_r51_speed_fixes.py`（zero-copy detach、fast CE ignore vs exact）；V100 相关回归 50 passed/1 已知无关失败；本机全量 1303 passed/74 skipped/23 既有环境失败。报告：`docs/measurements/ROUND51_SPEED_FIX_20261222.md`。
+
 ## [1.0.36] - 2026-12-16
 
 **内置 POLARIS 优化器**（社区插件 `tgai-polaris` 1.0.0 整体收入仓库，作者 BLLM）。

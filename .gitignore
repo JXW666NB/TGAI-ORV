@@ -49,7 +49,7 @@ pytest-ci.log
 /"release/
 /embedded/
 /tcc/
-/skills/
+# 2026-12-22: skills/orv-engine-dev/SKILL.md 重新纳入版本控制（含 Claude 禁用指令）
 /dist/
 /build/
 /backups/

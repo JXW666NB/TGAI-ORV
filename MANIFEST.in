@@ -8,3 +8,4 @@ include CHANGELOG.md
 include LICENSE
 include PLUGINS.md
 include pyproject.toml
+include skills/orv-engine-dev/SKILL.md
