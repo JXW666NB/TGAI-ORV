@@ -15,6 +15,7 @@
 GGUF 读取器留在 `examples/qwen25_sft.py`（它依赖仓库里的 `tools/gguf_to_tg.py`，
 属于开发期工具，不属于运行时依赖）。
 """
+import math
 import os
 
 import numpy as np
@@ -32,6 +33,69 @@ from tgai_go.train import nn_ops as O
 CFG = dict(V=151936, D=896, L=24, NH=14, KV=2, FF=4864, THETA=1e6, EPS=1e-6,
            DH=64, QK_NORM=False, QKV_BIAS=True, TIE=True)
 
+
+def _yarn_inv_freq_and_scale(dh, theta, scaling):
+    """YaRN inverse frequencies + attention scaling, matching HF transformers.
+
+    Mirrors transformers `modeling_rope_utils._compute_yarn_parameters`
+    (v5.14.1): beta_fast/beta_slow correction range, linear ramp between
+    extrapolation and interpolation, truncate default True, attention_factor /
+    mscale / mscale_all_dim rules.  Returns float32 inv_freq (dh/2,) and float
+    attention_factor.  Pure table builder (no autograd involved).
+    """
+    _factor = scaling.get("factor")
+    factor = 1.0 if _factor is None else float(_factor)
+    if factor <= 0:
+        raise ValueError("YaRN factor 必须 > 0，收到 %r" % (factor,))
+    old = scaling.get("original_max_position_embeddings")
+    if old is None or float(old) <= 0:
+        raise ValueError("YaRN 需要 original_max_position_embeddings > 0。"
+                         "修法：在 rope_scaling 里提供预训练最大位置长度")
+    old = float(old)
+    attention_factor = scaling.get("attention_factor")
+    mscale = scaling.get("mscale")
+    mscale_all_dim = scaling.get("mscale_all_dim")
+
+    def get_mscale(scale, ms=1.0):
+        if scale <= 1:
+            return 1.0
+        return 0.1 * float(ms) * math.log(scale) + 1.0
+
+    if attention_factor is None:
+        if mscale and mscale_all_dim:
+            attention_factor = float(get_mscale(factor, mscale) /
+                                     get_mscale(factor, mscale_all_dim))
+        else:
+            attention_factor = get_mscale(factor)
+    attention_factor = float(attention_factor)
+    beta_fast = float(scaling.get("beta_fast") or 32)
+    beta_slow = float(scaling.get("beta_slow") or 1)
+    truncate = scaling.get("truncate", True)
+
+    def find_correction_dim(num_rotations):
+        return (dh * math.log(old / (num_rotations * 2.0 * math.pi))) / (2.0 * math.log(theta))
+
+    low = find_correction_dim(beta_fast)
+    high = find_correction_dim(beta_slow)
+    if truncate:
+        low = math.floor(low)
+        high = math.ceil(high)
+    low = max(low, 0)
+    high = min(high, dh - 1)
+
+    # float32 to mirror HF/torch's pos_freqs and ramp computation
+    pos_freqs = np.float32(theta) ** (np.arange(0, dh, 2, dtype=np.float32) / np.float32(dh))
+    inv_extrapolation = np.float32(1.0) / pos_freqs
+    inv_interpolation = np.float32(1.0) / (np.float32(factor) * pos_freqs)
+    if low == high:
+        high += 0.001
+    ramp = np.clip((np.arange(dh // 2, dtype=np.float32) - np.float32(low)) /
+                   np.float32(high - low), 0.0, 1.0)
+    # HF: inv = inv_interp*(1 - (1-ramp)) + inv_ext*(1-ramp)
+    inv = inv_interpolation * ramp + inv_extrapolation * (1.0 - ramp)
+    return inv.astype(np.float32), attention_factor
+
+
 def rope_inv_freq(dh, theta, scaling=None):
     """RoPE 的逆频率。支持 config.json 里的 `rope_scaling`。
 
@@ -41,8 +105,11 @@ def rope_inv_freq(dh, theta, scaling=None):
       * `{"rope_type"|"type": "llama3", "factor": f, "low_freq_factor": lo,
          "high_freq_factor": hi, "original_max_position_embeddings": L}` ——
          Llama-3 的**分段**缩放：低频整体除以 factor、高频不动、中间平滑过渡。
+      * `{"rope_type": "yarn", "factor": f, "original_max_position_embeddings": L,
+         ...}` —— YaRN（NTK-by-parts）：beta_fast/beta_slow 校正区间、线性 ramp、
+         attention_factor / mscale / mscale_all_dim、truncate（默认 True）。
 
-    没实现的类型（yarn / longrope / dynamic / mrope）**明确报错**，不静默忽略 ——
+    没实现的类型（longrope / dynamic / mrope）**明确报错**，不静默忽略 ——
     静默忽略会让长上下文输出错且没有任何提示。
     """
     inv = 1.0 / (theta ** (np.arange(0, dh, 2, dtype=np.float64) / dh))
@@ -54,6 +121,8 @@ def rope_inv_freq(dh, theta, scaling=None):
         return inv
     if stype == "linear":
         return inv / factor
+    if stype == "yarn":
+        return _yarn_inv_freq_and_scale(dh, theta, scaling)[0]
     if stype == "llama3":
         lo = float(scaling.get("low_freq_factor") or 1.0)
         hi = float(scaling.get("high_freq_factor") or 4.0)
@@ -69,7 +138,7 @@ def rope_inv_freq(dh, theta, scaling=None):
         is_mid = (wavelen <= low_wavelen) & (wavelen >= high_wavelen)
         return np.where(is_mid, mid, scaled)
     raise ValueError(
-        "rope_scaling 类型 %r 尚未实现（已支持: linear / llama3）。"
+        "rope_scaling 类型 %r 尚未实现（已支持: linear / llama3 / yarn）。"
         "修法：① 用不带 scaling 的同族模型验证；② 或在本文件 rope_inv_freq 里补上该类型"
         "（参考 transformers 的 _compute_default_rope_parameters）；"
         "③ 千万不要直接忽略 —— 长上下文会静默算错" % (stype,))
@@ -77,10 +146,14 @@ def rope_inv_freq(dh, theta, scaling=None):
 
 def rope_tables(seq, dh, theta, scaling=None):
     """rotate_half 布局的 cos/sin：[S, dh]（前半与后半相同）。"""
-    inv = rope_inv_freq(dh, theta, scaling)
+    attention_scale = 1.0
+    if scaling and str(scaling.get("rope_type") or scaling.get("type") or "").lower() == "yarn":
+        inv, attention_scale = _yarn_inv_freq_and_scale(dh, theta, scaling)
+    else:
+        inv = rope_inv_freq(dh, theta, scaling)
     ang = np.outer(np.arange(seq, dtype=np.float64), inv)
-    c = np.cos(ang).astype(np.float32)
-    s = np.sin(ang).astype(np.float32)
+    c = (np.cos(ang) * attention_scale).astype(np.float32)
+    s = (np.sin(ang) * attention_scale).astype(np.float32)
     return np.concatenate([c, c], axis=-1), np.concatenate([s, s], axis=-1)
 
 
@@ -694,4 +767,3 @@ def cfg_from_checkpoint(ck):
                                     any(k.endswith("q_proj.bias") for k in ck.weights))),
                 TIE=bool(c.get("tie_embeddings", True)),
                 ROPE_SCALING=c.get("rope_scaling") or None)
-
