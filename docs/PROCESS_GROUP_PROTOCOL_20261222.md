@@ -78,3 +78,19 @@ TP 只覆盖单个 linear 的数学，不含 sequence parallel / vocab parallel 
   `gb_row` 仅 rank0 且正确。
 - **边界**：仍然只是 CPU host-copy 多进程数学参考；未接 ORV autograd/GPU/NCCL；
   无通信重叠、无 sequence/vocab parallel。
+
+## R70 追加：ZeRO-1 Adam 分片状态 same-math + Threaded 组竞态修复
+
+- `zero1.py::zero1_adam_step(params, grads, lr, group, state=None, step=None)`：
+  - 全参数复制在各 rank；梯度 flatten + pad → `reduce_scatter(mean)` 得本 rank shard 平均梯度；
+  - 仅对本 shard 做 Adam 更新（**m/v 状态只有 1/world**；state 含 m,v,step,chunk,total）；
+  - `all_gather` 更新后的参数 shard → 重建全参数；padding 不参与真实参数；
+  - 返回 `(new_params list, new_state)`，可接续多步；形状/数量/state/step 校验。
+- `tests/test_zero1_adam.py` **4 passed**（world=1/2/3，两步 Adam）：
+  参数、m、v、step 对完整 Adam 参考 same-math（≤2e-6）；m/v 状态分片拼接（trim padding）== 全量 m/v；
+  `state["m"].size == ceil(total/world)`；world=1 退化正确。
+- **同时修复** `ThreadedProcessGroup._exchange` 的连续 collective 竞态：原来只 barrier 一次，
+  快线程可在慢线程 `list(slots)` 前覆盖 slot（ZeRO-1 连续 reduce_scatter→all_gather 暴露
+  `(0,) vs (4,)` 形状错）；现加第二次 barrier，确保所有 rank 复制完再进入下一轮。
+- **边界**：numpy/线程组数学参考；未接 ORV autograd/GPU/NCCL；未做梯度分区/参数分片（仅优化器状态分片，
+  参数仍全量复制，相当于 ZeRO-1 的 optimizer-state sharding 子集）；无通信重叠。

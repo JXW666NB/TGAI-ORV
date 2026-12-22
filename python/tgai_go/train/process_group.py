@@ -115,6 +115,9 @@ class ThreadedProcessGroup(ProcessGroup):
         self._state.slots[self.rank] = obj
         self._state.barrier.wait()
         got = list(self._state.slots)
+        # 第二次 barrier：确保所有 rank 都复制完 slots 后再进入下一轮 collective
+        # （否则连续 collective 时，快线程会覆盖慢线程尚未读的 slot）。
+        self._state.barrier.wait()
         return got
 
     def barrier(self):
