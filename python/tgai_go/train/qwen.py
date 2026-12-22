@@ -22,6 +22,7 @@ import numpy as np
 
 import tgai_go.train as T
 from tgai_go.train import amp_mlp as _amp_mlp
+from tgai_go.train import autocast_cpu as _autocast_cpu
 import os as _os
 _MLP_FP16_ENV = _os.environ.get("TG_MLP_FP16", "") not in ("", "0")
 _LOWMEM_ENV = _os.environ.get("TG_SDPA_LOWMEM", "") not in ("", "0")
@@ -271,6 +272,11 @@ class Qwen25:
         self.ckpt_segments = int(cfg.get("CKPT_SEGMENTS") or cfg.get("L") or 1)
         # half-split RoPE 融合内核开关（FUSED_ROPE=0 回退组合实现；数值逐位一致）
         self.use_fused_rope = bool(cfg.get("FUSED_ROPE", True))
+        # CPU/host 参考路径：FFN 走 Tensor 级 autocast MLP（fp16/bf16 舍入 matmul + fp32 silu/乘法）。
+        # 默认关闭；仅在非 CUDA（host）上启用，CUDA 请用 MLP_FP16/amp。值为 "fp16"/"bf16"/"fp32"。
+        self.mlp_autocast = cfg.get("MLP_AUTOCAST")
+        if self.mlp_autocast is not None:
+            self.mlp_autocast = _autocast_cpu._norm_autocast_dtype(self.mlp_autocast)
         if self.tie:
             self.p["lm_head.weight"] = self.p["token_embedding.weight"]
         # 直接挂共享 Parameter：不要先随机初始化一张 V*D 的表再扔掉
@@ -393,6 +399,13 @@ class Qwen25:
         x = x + (o @ p[b + "attn.out_proj.weight"].T).reshape(B, S, D)
 
         h2 = self.ln2[i](x).reshape(B * S, D)
+        # CPU host：cfg["MLP_AUTOCAST"] 走 Tensor 级 autocast MLP（仅 CPU；默认关闭）
+        if self.mlp_autocast is not None and getattr(x, "device", "cpu") == "cpu":
+            _y = _autocast_cpu.autocast_mlp_tensor(
+                h2, p[b + "ffn.w1.weight"], p[b + "ffn.w2.weight"],
+                p[b + "ffn.w3.weight"], dtype=self.mlp_autocast)
+            x = x + _y.reshape(B, S, D)
+            return x
         # AMP：激活存 fp16（开关 cfg["MLP_FP16"]，默认关；数值实测 前向 6.4e-4/梯度 1.2e-3）
         # TG_MLP_FP16=1 也能开（方便剖析/基准工具，不必改 cfg）
         if ((cfg.get("MLP_FP16") or _MLP_FP16_ENV) and _amp_mlp.enabled()):
