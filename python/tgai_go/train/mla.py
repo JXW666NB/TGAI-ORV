@@ -26,7 +26,7 @@ class MLA(object):
     def __init__(self, d_model, n_heads, kv_lora_rank=32, q_lora_rank=None,
                  qk_nope_head_dim=32, qk_rope_head_dim=16, v_head_dim=32,
                  out_dim=None, rope_theta=10000.0, eps=1e-6, init_std=0.02,
-                 seed=0):
+                 seed=0, gated=False):
         import tgai_go.train as T
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
@@ -38,6 +38,7 @@ class MLA(object):
         self.out_dim = int(out_dim or d_model)
         self.rope_theta = float(rope_theta)
         self.eps = float(eps)
+        self.gated = bool(gated)
         rng = np.random.default_rng(seed)
 
         def w(shape):
@@ -52,11 +53,17 @@ class MLA(object):
         self.kv_a_ln = T.nn.RMSNorm(self.kv_lora_rank, eps=eps)
         self.W_ukv = w((self.n_heads * (dn + dv), self.kv_lora_rank))
         self.W_o = w((self.out_dim, self.n_heads * dv))
+        # optional sigmoid output gate: sigmoid(x @ W_gate.T) elementwise on
+        # the attention output [B,S,H*dv] before W_o (generic gated-attention
+        # variant; not claiming a specific model's exact formula).
+        self.W_gate = w((self.n_heads * dv, self.d_model)) if self.gated else None
 
     def parameters(self):
         ps = [self.W_uq, self.W_dkv, self.W_ukv, self.W_o]
         if self.W_dq is not None:
             ps.append(self.W_dq)
+        if self.W_gate is not None:
+            ps.append(self.W_gate)
         return ps + [m.weight for m in (self.q_a_ln, self.kv_a_ln) if m is not None]
 
     def __call__(self, x):
@@ -116,5 +123,8 @@ class MLA(object):
         vv = v.permute(0, 2, 1, 3).reshape(B * H, S, dv)
         o = T.functional.scaled_dot_product_attention(q_cat, k_cat, vv, is_causal=True)
         o = o.reshape(B, H, S, dv).permute(0, 2, 1, 3).reshape(B * S, H * dv)
+        if self.W_gate is not None:
+            _g = (h @ self.W_gate.T) * -1.0
+            o = o * (1.0 / (1.0 + _g.exp()))
         y = (o @ self.W_o.T).reshape(B, S, self.out_dim)
         return y

@@ -59,14 +59,16 @@ def torch_mla(x, m, P, theta):
     vv = v.permute(0, 2, 1, 3).reshape(B * H, S, dv)
     o = TF.scaled_dot_product_attention(qc, kc, vv, is_causal=True)
     o = o.reshape(B, H, S, dv).permute(0, 2, 1, 3).reshape(B * S, H * dv)
+    if m.W_gate is not None:
+        o = o * torch.sigmoid(h @ P["W_gate"].T)
     return (o @ P["W_o"].T).reshape(B, S, m.out_dim)
 
 
-def _run_case(q_lora_rank):
+def _run_case(q_lora_rank, gated=False):
     m = T.MLA(16, 2, kv_lora_rank=6, q_lora_rank=q_lora_rank,
-              qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, seed=3)
+              qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, seed=3, gated=gated)
     P = {}
-    for name in ("W_dq", "W_uq", "W_dkv", "W_ukv", "W_o"):
+    for name in ("W_dq", "W_gate", "W_uq", "W_dkv", "W_ukv", "W_o"):
         w = getattr(m, name)
         if w is not None:
             P[name] = torch.from_numpy(np.asarray(w.data, np.float32).copy()).requires_grad_(True)
@@ -92,9 +94,9 @@ def _run_case(q_lora_rank):
         assert _rel(gw.data, wt.grad.numpy()) <= 2e-4, (name, _rel(gw.data, wt.grad.numpy()))
 
 
-@pytest.mark.parametrize("q_lora_rank", [8, None])
-def test_mla_forward_and_grad_match_torch(q_lora_rank):
-    _run_case(q_lora_rank)
+@pytest.mark.parametrize("q_lora_rank,gated", [(8, False), (None, False), (8, True)])
+def test_mla_forward_and_grad_match_torch(q_lora_rank, gated):
+    _run_case(q_lora_rank, gated)
 
 
 def test_mla_single_token_and_validation():
