@@ -22,7 +22,8 @@ import numpy as np
 
 from .amp_api import autocast_dtype_for, _norm_autocast_dtype
 
-__all__ = ["autocast_cast", "autocast_matmul", "autocast_softmax", "autocast_layernorm_row"]
+__all__ = ["autocast_cast", "autocast_matmul", "autocast_softmax", "autocast_layernorm_row",
+           "autocast_matmul_tensor"]
 
 
 _DTYPES = {"fp16": np.float16, "bf16": None, "fp32": np.float32}
@@ -79,3 +80,39 @@ def autocast_layernorm_row(x, weight=None, bias=None, eps=1e-5):
     if bias is not None:
         y = y + np.asarray(bias, np.float32)
     return y.astype(np.float32)
+
+
+def autocast_matmul_tensor(a, b, dtype=None):
+    """ORV Tensor-level 2D matmul under autocast (CPU host reference; differentiable).
+
+    a,b: ORV Tensor [M,K], [K,N] (CPU).  Operands are rounded to fp16 (or bf16
+    software rounding) before the matmul; accumulation/output are fp32 master.
+    Backward: dA = g @ round(B)^T, dB = round(A)^T @ g (grads wrt fp32 masters;
+    this mirrors casting operands for the matmul and letting autograd flow to
+    the master inputs, NOT through the rounding cast).
+    """
+    from . import Tensor, _as_tensor, _acc
+    ta = _as_tensor(a); tb = _as_tensor(b)
+    if getattr(ta, "device", "cpu") != "cpu" or getattr(tb, "device", "cpu") != "cpu":
+        raise NotImplementedError("autocast_matmul_tensor 仅支持 CPU 张量（host 参考）")
+    if ta.ndim != 2 or tb.ndim != 2:
+        raise ValueError("autocast_matmul_tensor 需要 2D 张量，收到 %s @ %s" % (ta.shape, tb.shape))
+    if int(ta.shape[1]) != int(tb.shape[0]):
+        raise ValueError("autocast_matmul_tensor K 不匹配: %s @ %s" % (ta.shape, tb.shape))
+    dt = _norm_autocast_dtype(dtype) if dtype is not None else autocast_dtype_for("matmul")
+    a_np = np.asarray(ta.to_numpy(), np.float32)
+    b_np = np.asarray(tb.to_numpy(), np.float32)
+    a_low = _to_low(a_np, dt); b_low = _to_low(b_np, dt)
+    out_np = (a_low @ b_low).astype(np.float32)
+    rg = bool(ta.requires_grad or tb.requires_grad)
+    out = Tensor(np.ascontiguousarray(out_np), requires_grad=rg, _parents=(ta, tb))
+
+    def bw(g, grads):
+        gg = np.asarray(g, np.float32)
+        if ta.requires_grad:
+            _acc(grads, ta, gg @ b_low.T)
+        if tb.requires_grad:
+            _acc(grads, tb, a_low.T @ gg)
+
+    out._backward = bw
+    return out

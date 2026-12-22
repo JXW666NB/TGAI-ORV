@@ -71,3 +71,29 @@ def test_autocast_cast_rounding():
     np.testing.assert_allclose(b, torch.from_numpy(a.copy()).bfloat16().float().numpy(), rtol=0, atol=0)
     f = T.autocast_cast(a, dtype="fp32")
     np.testing.assert_array_equal(f, a)
+
+
+@pytest.mark.parametrize("dt", ["fp16", "bf16"])
+def test_autocast_tensor_matmul_and_backward(dt):
+    rng = np.random.default_rng(3)
+    a = rng.normal(0, 1, (4, 3)).astype(np.float32)
+    b = rng.normal(0, 1, (3, 2)).astype(np.float32)
+    ta = T.tensor(a.copy(), requires_grad=True)
+    tb = T.tensor(b.copy(), requires_grad=True)
+    y = T.autocast_matmul_tensor(ta, tb, dtype=dt)
+    (y * y).sum().backward()
+    a_low = T.autocast_cast(a, dtype=dt); b_low = T.autocast_cast(b, dtype=dt)
+    yref = a_low @ b_low
+    g = 2.0 * yref
+    assert y.dtype == T.float32 and tuple(y.shape) == (4, 2)
+    np.testing.assert_allclose(y.data, yref, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ta.grad, g @ b_low.T, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(tb.grad, a_low.T @ g, rtol=1e-5, atol=1e-5)
+    # fp32 autocast (no rounding) == plain matmul exactly
+    ta2 = T.tensor(a.copy(), requires_grad=True); tb2 = T.tensor(b.copy(), requires_grad=True)
+    y2 = T.autocast_matmul_tensor(ta2, tb2, dtype="fp32")
+    np.testing.assert_allclose(y2.data, a @ b, rtol=1e-6, atol=1e-6)
+    with pytest.raises(ValueError):
+        T.autocast_matmul_tensor(ta2, T.tensor(np.zeros((2, 2), np.float32)), dtype="fp16")
+    with pytest.raises(ValueError):
+        T.autocast_matmul_tensor(T.tensor(np.zeros((3,), np.float32)), tb2, dtype="fp16")
