@@ -120,7 +120,7 @@ def collect(params, n_experts, n_layers, d_model, n_heads, d_ff, vocab, max_seq,
 def save_tg(path, params, *, n_layers, d_model, n_heads, d_ff, vocab_tokens, merges=None,
             max_seq=512, n_experts=1, n_activated=1, rope_theta=10000.0,
             special_ids=None, weight_dtype=DT_FP32, n_kv_heads=0, arch=None,
-            head_dim=None):
+            head_dim=None, arc=None):
     """写 `.TG`。vocab_tokens 是词表（list[str]），merges 是 BPE 合并表。"""
     # ★ .TG 头字段是 `n_layers/d_model/n_heads/...`，**没有 head_dim**。
     #   所以只要 head_dim != d_model//n_heads，这个格式就表达不了，
@@ -168,7 +168,7 @@ def save_tg(path, params, *, n_layers, d_model, n_heads, d_ff, vocab_tokens, mer
                 arch=int(arch or 0), weight_dtype=int(weight_dtype),
                 rope_theta=int(rope_theta),
                 pad_id=0, bos_id=0, eos_id=0, unk_id=0)
-    tg4.write_tg4_stream(path, iter(w.items()), cfg4, tok=tok_blob)
+    tg4.write_tg4_stream(path, iter(w.items()), cfg4, tok=tok_blob, arc=arc)
     # ★ 旁挂名字表（2026-11-08）：`.TG` 表里只有 FNV 哈希，不存名字 —— 推理够用，
     #   但当检查点用就**无法枚举参数**（做不了优化器映射/LoRA 挂载/部分加载）。
     #   这里顺手写一个 `<model>.TG.names.json`：纯旁挂，引擎不读 ⇒ 对产线零风险。

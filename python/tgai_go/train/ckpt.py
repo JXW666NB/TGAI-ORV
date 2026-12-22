@@ -152,7 +152,14 @@ def save_checkpoint(ckpt_dir, tr, st, opts, head_opt, names, src_tg, step, cfg, 
                 n_activated=c["n_activated"], arch=c.get("arch", 0),
                 weight_dtype=int(tg4.DT_BF16), rope_theta=c["rope_theta"],
                 pad_id=c["pad"], bos_id=c["bos"], eos_id=c["eos"], unk_id=c["unk"])
-    tg4.write_tg4_stream(wpath, iter_named_tensors(tr, st, names), cfg4, tok=tok_blob)
+    arc = None
+    if cfg.get("eps") is not None or cfg.get("rope_scaling") is not None:
+        arc = {}
+        if cfg.get("eps") is not None:
+            arc["eps"] = float(cfg["eps"])
+        if cfg.get("rope_scaling") is not None:
+            arc["rope_scaling"] = dict(cfg["rope_scaling"])
+    tg4.write_tg4_stream(wpath, iter_named_tensors(tr, st, names), cfg4, tok=tok_blob, arc=arc)
 
     odir = os.path.join(ckpt_dir, CKPT_OPT_DIR)
     os.makedirs(odir, exist_ok=True)

@@ -53,7 +53,7 @@ def _tiny_llama_tg(tmp_path):
     cfg4 = dict(n_layers=2, d_model=32, n_heads=4, head_dim=8, d_ff=64, vocab=64,
                 max_seq=128, n_kv_heads=2, n_experts=1, n_activated=1, arch=1,
                 weight_dtype=tg4.DT_FP32, rope_theta=500000.0)
-    tg4.write_tg4(tg_path, tensors, cfg4)
+    tg4.write_tg4(tg_path, tensors, cfg4, arc={"eps": 1e-5})
     return tg_path, model
 
 
@@ -80,7 +80,8 @@ def test_tg_to_hf_dir_llama_loads_and_matches_logits(tmp_path):
     from transformers import AutoModelForCausalLM
     tg_path, model = _tiny_llama_tg(tmp_path)
     out_dir = str(tmp_path / "hf_out")
-    info = tg_export_hf_dir(tg_path, out_dir, eps=1e-5)  # TG4 header has no eps; Llama uses 1e-5
+    # eps comes from TG4 ARC now (Llama uses 1e-5; not in header)
+    info = tg_export_hf_dir(tg_path, out_dir)
     assert info["arch"] == "llama" and info["n_tensors"] == 3 + 2 * 9
     with open(os.path.join(out_dir, "config.json"), encoding="utf-8") as f:
         conf = json.load(f)

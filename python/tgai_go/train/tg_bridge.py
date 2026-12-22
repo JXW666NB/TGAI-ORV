@@ -138,6 +138,7 @@ def tg_export_hf_dir(tg_path, out_dir, *, max_layers=None, eps=None, rope_scalin
         h = r.header
         max_seq = int(h.get("max_seq") or 0)
         tg_names = r.names()
+        arc = r.json_section(tg4.SEC_ARC) or {}
     finally:
         r.close()
     import re
@@ -184,7 +185,7 @@ def tg_export_hf_dir(tg_path, out_dir, *, max_layers=None, eps=None, rope_scalin
         "head_dim": int(cfg.get("head_dim") or (cfg["n_embd"] // cfg["n_head"])),
         "hidden_act": "silu",
         "max_position_embeddings": max_seq or 4096,
-        "rms_norm_eps": float(eps if eps is not None else cfg.get("eps", 1e-6)),
+        "rms_norm_eps": float(eps if eps is not None else arc.get("eps", cfg.get("eps", 1e-6))),
         "rope_theta": float(cfg.get("rope_theta", 10000.0)),
         "tie_word_embeddings": tie,
         "vocab_size": int(cfg["vocab_size"]),
@@ -194,7 +195,7 @@ def tg_export_hf_dir(tg_path, out_dir, *, max_layers=None, eps=None, rope_scalin
         "use_cache": True,
         "initializer_range": 0.02,
     }
-    rs = rope_scaling if rope_scaling is not None else cfg.get("rope_scaling")
+    rs = rope_scaling if rope_scaling is not None else arc.get("rope_scaling", cfg.get("rope_scaling"))
     if rs:
         config["rope_scaling"] = dict(rs)
     os.makedirs(out_dir, exist_ok=True)
