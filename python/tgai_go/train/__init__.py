@@ -6349,6 +6349,9 @@ pad = _pad_impl.pad
 functional.pad = pad
 from . import mla as _mla_impl                                       # noqa: E402
 MLA = _mla_impl.MLA
+from . import process_group as _pg_impl                              # noqa: E402
+ProcessGroup = _pg_impl.ProcessGroup
+ThreadedProcessGroup = _pg_impl.ThreadedProcessGroup
 from . import loader as _loader_impl                                 # noqa: E402
 # 注意：data 已经是「数据规范化」模块，这里把加载 API **挂到同一个模块对象上**，
 # 绝不能覆盖它（之前用 SimpleNamespace 覆盖过一次，直接打挂了 12 个数据层测试）。
