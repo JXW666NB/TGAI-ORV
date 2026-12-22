@@ -2631,10 +2631,18 @@ def main(argv=None):
                         _ov = None
                 _t_bwd = _now()
                 try:
-                    if _accum == 1:
-                        loss.backward()
-                    else:
-                        (loss * _accum_scale).backward()
+                    # R52: checkpoint-captured MoE aux/z-loss terms are added inside the
+                    # checkpoint backward without passing through the outer loss scale;
+                    # expose the same 1/accum scale there (accum==1 -> 1.0, bitwise unchanged).
+                    _sv_prev = getattr(CLI, "_LOSS_BACKWARD_SCALE", 1.0)
+                    CLI._LOSS_BACKWARD_SCALE = 1.0 if _accum == 1 else _accum_scale
+                    try:
+                        if _accum == 1:
+                            loss.backward()
+                        else:
+                            (loss * _accum_scale).backward()
+                    finally:
+                        CLI._LOSS_BACKWARD_SCALE = _sv_prev
                 except BaseException:
                     # 反向中途异常：会话可能已经把部分桶发了出去，必须拆掉传输/钩子。
                     if _ov is not None:

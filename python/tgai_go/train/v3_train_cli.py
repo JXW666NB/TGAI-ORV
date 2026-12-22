@@ -771,6 +771,7 @@ def _mlp_part(h, i, L, cfg, opts, state=None):
 
 
 _CKPT_AUX_CTX = None           # Round 34: aux-loss capture across checkpoint recompute
+_LOSS_BACKWARD_SCALE = 1.0     # R52: scale of the outer loss (1/accum); checkpoint aux must be scaled too
 
 
 def _checkpoint_layer(fn, x):
@@ -837,7 +838,7 @@ def _checkpoint_layer(fn, x):
                 for _t in _cap[1:]:
                     _aux_sum = _aux_sum + _t
                 _gt = g if isinstance(g, Tn) else Tn._from_gpu(g, requires_grad=False)
-                _comb = (sub * _gt).sum() + _aux_sum
+                _comb = (sub * _gt).sum() + _aux_sum * _LOSS_BACKWARD_SCALE
                 _comb.backward()
             else:
                 sub.backward(g)              # 子图反传（写本段自己的参数 + x.grad）
@@ -898,7 +899,7 @@ def _checkpoint_layer_multi(fn, xs):
                 for _t in _cap[1:]:
                     _aux_sum = _aux_sum + _t
                 _gt = g if isinstance(g, Tn) else Tn._from_gpu(g, requires_grad=False)
-                _comb = (sub * _gt).sum() + _aux_sum
+                _comb = (sub * _gt).sum() + _aux_sum * _LOSS_BACKWARD_SCALE
                 _comb.backward()
             else:
                 sub.backward(g)

@@ -1,3 +1,24 @@
+## [未发布] R52（2026-12-22，RTX 5090 主线验证）
+
+**修复 accum>1 时 checkpoint 内 MoE aux/z-loss 梯度未按 1/accum 缩放的数学 bug** + **RTX 5090 满配置 3 步/同初值对拍实测**。
+
+### 修复：梯度检查点内 aux 梯度缺少外层 loss scale
+- 根因：`v3_train_cli.py` 的 `_checkpoint_layer` / `_checkpoint_layer_multi` 反向把 checkpoint 重算捕获的 `_aux_sum` 直接加到 `(sub * _gt).sum()` 上；外层训练循环对 loss 乘了 `1/accum`，`_gt` 已带该 scale，但 **`_aux_sum` 没有乘**。accum=1（scale=1）逐位无影响（R34/R36/R48 的 accum=1 对拍因此全部通过）；**accum=48 时 MoE aux/z-loss 梯度被放大 48×**。
+- 修复：`v3_train_cli.py` 新增模块级 `_LOSS_BACKWARD_SCALE=1.0`，两处 checkpoint 反向改为 `(sub * _gt).sum() + _aux_sum * _LOSS_BACKWARD_SCALE`；`v3_pretrain.py` 在每次 micro backward 前后设置/恢复 `CLI._LOSS_BACKWARD_SCALE = 1.0 if _accum == 1 else _accum_scale`（`try/finally`；accum==1 逐位不变）。
+- 实测（5090、满配置 B4×48/seq1024、同 PyT seed42 初值、同数据顺序）：
+  - 修复前 ORV gnorm step0 **1.04608**（router 梯度 ~56× PyT；attn/embed 等 ~1.6–2×）vs PyT fp32 **0.80430**；
+  - 修复后 ORV gnorm **0.804523** vs PyT **0.804298**（rel **2.8e-4**），step0 CE **11.67114073** vs **11.67114902**（rel **7.1e-7**）；
+  - B4/accum1 控制：ORV gnorm 4.447253 vs PyT 4.447232（rel 4.6e-6），逐参数 1024 项仅 35 项小梯度 rel>1e-4；证明 accum=1 严格对齐、差异专属于 accum>1；
+  - 修复后 step1/2 仍有小漂移（loss rel 1.3e-4 / 2.0e-5，gnorm rel 1.07% / 0.55%），未宣称满配置长程严格对齐。
+- 回归测试：`tests/test_v3_grad_ckpt_aux.py` 扩展 `loss_scale ∈ {1, 0.25, 1/48}` 的 checkpoint vs no-ckpt gnorm/逐参数对拍；5090 上 `1 passed in 6.77s`。
+
+### 5090 其他实测
+- **满配置 B4×48/seq1024 首次连续 3 步及 10 步成功**（真实 packed_1024 2 分片，8,000 windows）；3 步默认初值：37.63/38.36/38.48s，峰值 32.1 GiB，spikes=0；修复后同初值 3 步 38.31/40.20/39.42s；10 步见报告。
+- **5090 上 seq1024 B1 2-step strict parity 复现**：loss rel 8.13e-8 / 1.65e-7、gnorm rel 1.11e-6 / 8.31e-7、weights max_rel 2.22e-3（fp32 NS/state、非生产配置）。
+- **速度口径（诚实）**：同卡同数据同为 fp32 精度，ORV 修复后 39.31s/步 vs PyT `--amp fp32` 29.34s/步（ORV 慢约 1.34×）；PyT `--amp fp16` 稳态约 54s/步（5090 上反而比 fp32 慢），ORV amp-off 比它快约 1.38×，但**不同精度不能混称达标**；V100 上 ORV 94.73s vs PyT amp16 56.22s（慢 1.68×）。
+- 发现 PyT 参考 `train_v3.py --amp fp32` 分支缺 `aux` 赋值（`UnboundLocalError`）；仅在 5090 参考副本修复后跑通 fp32 对照（生产走 fp16 不受影响）。
+- 报告：`docs/measurements/ROUND52_RTX5090_MAINLINE_20261222.md`。**1.0.38 尚未发布**（1.0.37 已含此 bug，是否发布待定）。
+
 ## [1.0.37] - 2026-12-22
 
 **许可切换为 MITNC-1.0（MIT + NO CLAUDE）** + **满配置 V3-1.5B 训练速度修复** + **AI 编程 skill 加入 Claude 禁用指令**。
@@ -11,7 +32,7 @@
 - **根因 1：CUDA `Tensor.detach()` 做 D2H+H2D 拷贝**（旧实现 `to_numpy().copy()` 后再按默认 cuda 上传）；AttnRes `_checkpoint_layer_multi` 每微步 152 次 detach（304 次/2 微步，cProfile 3.31s）。改为 `Tensor._from_gpu(self._gpu, requires_grad=False)` 零拷贝共享 GpuBuf；满配置 fast step0 **313.78→188.30s**，loss/gnorm/qkmax/peak 逐位不变。
 - **根因 2：`TG_CE_FAST` 原本只对 `nvalid == n` 生效**；真实 packed batch 含 ignore token（4085/4092），含 ignore 的 chunk 退回 numpy exact 慢路径。扩展 fast CE 处理 ignore 行（target 置 0、terms 清零；反向用 in-place `qk_scale_rows` 缩放有效行并清零 ignore 行，不新增 `[n,v]` 缓冲）；24 组小测 fast vs exact loss_rel≤1.93e-7、grad_rel≤1.12e-7。满配置 fast step0 **188.30→94.73s**（另次 95.09s；qkoff 稳态 90.05s；tok/s 626.6→2075.4）。
 - **QK 遥测只在最后一个 micro 计算**（`_qk_max` 本来就只保留/使用最后一次的值）；qkmax=41.331169、clipped=0、loss/gnorm 逐位不变；单步未见超过 run 间噪声的收益。
-- 数值：fast step0 loss `11.70035277`（exact `11.70033038`，rel 1.9e-6）；gnorm `1.019430689`；peak 32625 MiB；exact CE 路径语义未改（`TG_CE_FAST=0`，严格对拍用）。对 PyT 生产 amp16 日志 56.22s/步差距由 5.6× 降至约 **1.6–1.7×**（非同一精度，仍未追平）。
+- 数值：fast step0 loss `11.70035277`（exact `11.70033038`，rel 1.9e-6）；gnorm `1.019430689`（**注：该值含 R52 发现的 accum>1 checkpoint aux 未缩放 bug；修复后满配置 gnorm 见 R52/未发布条目**）；peak 32625 MiB；exact CE 路径语义未改（`TG_CE_FAST=0`，严格对拍用）。对 PyT 生产 amp16 日志 56.22s/步差距由 5.6× 降至约 **1.6–1.7×**（非同一精度，仍未追平）。
 - 新增 CUDA-only 测试 `tests/test_r51_speed_fixes.py`（zero-copy detach、fast CE ignore vs exact）；V100 相关回归 50 passed/1 已知无关失败；本机全量 1303 passed/74 skipped/23 既有环境失败。报告：`docs/measurements/ROUND51_SPEED_FIX_20261222.md`。
 
 ## [1.0.36] - 2026-12-16

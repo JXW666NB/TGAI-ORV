@@ -37,7 +37,7 @@ def test_v3_grad_ckpt_aux_matches_nockpt():
         named = VP._named_params_pyt(P)
         params = CLI.params_of(P)
 
-        def run(ckpt):
+        def run(ckpt, loss_scale=1.0):
             for _, p in named:
                 p.grad = None
             c2 = dict(cfg)
@@ -48,7 +48,18 @@ def test_v3_grad_ckpt_aux_matches_nockpt():
                                       top_k=2, shared=True, use_seg=True, moe_state=ms,
                                       include_aux=True, return_qk_max=False)
             lt = float(loss.to_numpy().reshape(-1)[0])
-            loss.backward()
+            # R52: training multiplies the loss by 1/accum before backward.  The
+            # checkpoint task's captured MoE aux/z-loss terms must receive the SAME
+            # outer loss scale (otherwise 48x too-large aux grads at accum=48).
+            prev = getattr(CLI, "_LOSS_BACKWARD_SCALE", 1.0)
+            CLI._LOSS_BACKWARD_SCALE = float(loss_scale)
+            try:
+                if loss_scale == 1.0:
+                    loss.backward()
+                else:
+                    (loss * float(loss_scale)).backward()
+            finally:
+                CLI._LOSS_BACKWARD_SCALE = prev
             gn = float(T.clip_grad_norm_(params, 1e30))
             g = {n: np.asarray(p.grad.to_numpy(), np.float32).copy()
                  for n, p in named if getattr(p, "grad", None) is not None}
@@ -62,5 +73,17 @@ def test_v3_grad_ckpt_aux_matches_nockpt():
         assert len(keys) == len(gr0)
         mx = max(float(np.abs(gr1[k] - gr0[k]).max()) for k in keys)
         assert mx < 1e-6, mx
+
+        # R52 regression: scaled loss (gradient accumulation) must still match the
+        # non-checkpoint path.  Before the fix, aux gradients were left unscaled
+        # (~router grads 56x at accum=48; full-config gnorm 1.046 vs PyT 0.804).
+        for sc in (0.25, 1.0 / 48.0):
+            ls0, gs0, grs0 = run(False, sc)
+            ls1, gs1, grs1 = run(True, sc)
+            assert abs(ls1 - ls0) <= 1e-6 * max(abs(ls0), 1.0)
+            assert abs(gs1 - gs0) / max(abs(gs0), 1e-12) < 1e-6, (sc, gs0, gs1)
+            assert abs(gs0 - g0 * sc) / max(abs(g0 * sc), 1e-12) < 1e-4, (sc, gs0, g0 * sc)
+            mxs = max(float(np.abs(grs1[k] - grs0[k]).max()) for k in keys)
+            assert mxs < 1e-6, (sc, mxs)
     finally:
         T.set_default_device("cpu")
