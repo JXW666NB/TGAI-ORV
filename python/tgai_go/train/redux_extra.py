@@ -86,6 +86,38 @@ def _masked_reduce(self, axis, keepdims, pick):
             and ax is not None and ax == len(shape) - 1 and len(shape) >= 2):
         return _rowwise_max_cuda(self, keepdims)
     xn = _host_values(self)
+    if getattr(self, "device", "cpu") != "cuda":
+        # R101: CPU path 直接 numpy 求值 + 自定义 backward。
+        # 旧实现用 one-hot mask 乘加 `(self * mask).sum()`，遇到 -inf 元素会
+        # `-inf * 0 = NaN`（torch.max 对 -inf 行返回 -inf）。masked_fill(-inf)
+        # 做因果掩码是标准用法，所以 CPU 路径改为 numpy max/min + 梯度只落 argmax。
+        need = bool(getattr(self, "requires_grad", False))
+        if ax is None:
+            flat = int(pick(xn.reshape(-1)))
+            val = np.asarray(xn.reshape(-1)[flat], np.float32)
+            if keepdims:                      # 保持旧实现 sum(axis=None, keepdims=True) 的形状
+                val = val.reshape((1,) * xn.ndim)
+            out = Tensor(val, requires_grad=need, _parents=(self,))
+            if need:
+                def bw(g, grads):
+                    full = np.zeros(xn.shape, dtype=np.float32)
+                    full.reshape(-1)[flat] = np.asarray(g, np.float32).reshape(-1)[0]
+                    _acc_local(grads, self, full)
+                out._backward = bw
+            return out
+        arg = xn.argmax(axis=ax) if pick is np.argmax else xn.argmin(axis=ax)
+        kd = bool(keepdims)
+        val = (xn.max(axis=ax, keepdims=kd) if pick is np.argmax
+               else xn.min(axis=ax, keepdims=kd))
+        out = Tensor(np.ascontiguousarray(np.asarray(val, np.float32)),
+                     requires_grad=need, _parents=(self,))
+        if need:
+            def bw(g, grads):
+                from . import _reduce_values_grad
+                _acc_local(grads, self,
+                           _reduce_values_grad(xn, g, ax, kd, pick))
+            out._backward = bw
+        return out
     mask = np.zeros_like(xn)
     if ax is None:
         flat = int(pick(xn))
