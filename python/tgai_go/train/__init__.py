@@ -1137,6 +1137,14 @@ class Tensor:
 
     def _matmul_cuda(self, other):
         rt = _cuda()
+        # M3 autocast（R93）：T.autocast_policy(dtype="fp16") 作用域内临时打开 rt.fp16_gemm，
+        # 使 2D×2D 的 (X @ W^T) 走 fp32 前向 GEMM 的 fp16 输入路径（fp32 累加/master；反向沿用已有
+        # use16 逻辑；形状不划算时自动退回 fp32）。作用域退出后恢复进入前状态。
+        _ac_dt = _amp_api.autocast_dtype_for("matmul")
+        _ac_restore = None
+        if _ac_dt == "fp16" and not getattr(rt, "fp16_gemm", False):
+            rt.fp16_gemm = True
+            _ac_restore = False
         if self.ndim == 3 and other.ndim == 3:
             if self.shape[0] != other.shape[0]:
                 raise ValueError("3D matmul 需要相同 batch: %s vs %s"
@@ -1152,6 +1160,8 @@ class Tensor:
                 if other.requires_grad:
                     _acc(grads, other, rt.bmm(rt.swap_last2(a), g))
             out._backward = bw
+            if _ac_restore is not None:
+                rt.fp16_gemm = _ac_restore
             return out
         src = getattr(other, "_lazy_T", None)
         if src is not None and self.ndim == 2 and getattr(src, "ndim", 0) == 2:
@@ -1218,6 +1228,8 @@ class Tensor:
                         else:
                             _acc(grads, _src, rt.gemm_tn(g, _a))
                 out._backward = bw
+                if _ac_restore is not None:
+                    rt.fp16_gemm = _ac_restore
                 return out
             buf_t = rt.transpose2d(src._gpu)
             other = Tensor._from_gpu(
@@ -1230,7 +1242,11 @@ class Tensor:
             other._backward = bw_t
         if self.ndim != 2 or other.ndim != 2:
             if self.ndim >= 2 and other.ndim >= 2:
-                return self._matmul_cuda_nd(other)
+                try:
+                    return self._matmul_cuda_nd(other)
+                finally:
+                    if _ac_restore is not None:
+                        rt.fp16_gemm = _ac_restore
             raise NotImplementedError("CUDA matmul 目前只支持至少 2D，收到 %dD x %dD"
                                       % (self.ndim, other.ndim) + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
         buf = rt.sgemm(self._gpu, other._gpu)
@@ -1245,6 +1261,8 @@ class Tensor:
             if other.requires_grad:
                 _acc(grads, other, rt.gemm_tn(a, g))
         out._backward = bw
+        if _ac_restore is not None:
+            rt.fp16_gemm = _ac_restore
         return out
 
     def _materialize_lazy_T(self):

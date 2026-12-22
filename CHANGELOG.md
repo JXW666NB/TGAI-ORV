@@ -69,6 +69,7 @@
 - **M3 Qwen25 host MLP_AUTOCAST（R90）**：`cfg["MLP_AUTOCAST"]="fp16"|"bf16"|"fp32"`（默认关；仅 CPU 前向启用）把 FFN 切到 `autocast_mlp_tensor`；tiny Qwen25 vs fp32 基线：fp16 loss rel 1.1e-6 / logits rel 1.8e-4 / 梯度 max rel 6.3e-4；bf16 loss rel 5.1e-5 / logits rel 1.4e-3；`tests/test_qwen_mlp_autocast_cpu.py` 3 passed；Qwen25/Qwen3 既有测试 13 passed。**CPU host 参考；CUDA 未启用；无显存/速度收益；未接 V3。**
 - **M3 autocast op 策略名单对拍 torch（R91）**：以 `torch.autocast('cpu', bf16)` 实测 20+ op 输出 dtype 校正 `autocast_dtype_for` 名单：low-precision `matvec`(`x@1D`) 加入；fp32-only 增 `softplus/gelu/silu`；记录 `torch.mv/addmv` 在 CPU autocast 下仍 fp32（不同于 `x@1D`）。`tests/test_autocast_policy.py` 增 torch oracle 测试 → **6 passed**。
 - **M3 真实 Tensor `@` 消费 autocast policy（R92）**：CPU 2D×2D `Tensor.__matmul__` 在 `T.autocast_policy(dtype="fp16"/"bf16")` 作用域内走 fp16/bf16 舍入操作数 matmul（fp32 累加/输出、ORV autograd）；作用域外/`fp32`/退出/嵌套恢复均保留原 fp32 逐位行为；CUDA 分支不变。`tests/test_autocast_sim.py` 10 passed。**仅 CPU host 参考 matmul；无显存节省；CUDA/linear/conv 未接入 policy。**
+- **M3 CUDA matmul 消费 autocast policy（R93）**：`Tensor._matmul_cuda` 在 `autocast_policy(dtype="fp16")` 作用域内临时开 `rt.fp16_gemm`（2D×2D K/N≥512 走 fp16-input GEMM；反向 use16；不满足自动回 fp32），所有分支恢复状态；**V100 实测** K=N=512：调用期间 fp16 路径 rel 5.1e-7 vs fp16-operand fp32-accum 参考，作用域外/退出后 fp32 恢复一致。**仅 matmul 前向路径；bf16/linear/conv 未接 policy；无激活显存节省/速度/显存对照。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
