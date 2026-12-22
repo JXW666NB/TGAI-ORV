@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
-"""Nearest-neighbour `F.interpolate` for 3D/4D/5D inputs (R52 / M2).
+"""`F.interpolate` for 3D/4D/5D inputs: nearest, nearest-exact, linear, bilinear, trilinear.
 
-Supported modes: ``nearest`` and ``nearest-exact`` only; unsupported modes
-(bilinear/bicubic/area/trilinear) raise explicitly (no silent fallback).
-Semantics follow PyTorch:
+R52 / M2. Semantics follow PyTorch:
+* mode ``linear`` is for 3D (N,C,L), ``bilinear`` for 4D (N,C,H,W), ``trilinear``
+  for 5D (N,C,D,H,W), ``nearest`` / ``nearest-exact`` for any of 3D/4D/5D.
+* ``align_corners``: only valid for linear modes (PyT errors for nearest);
+  default None -> False.
+* ``size`` given: coordinates use in/out scale.
+* ``scale_factor`` given with recompute_scale_factor not True: uses 1/sf
+  (PyT behavior); with recompute_scale_factor=True uses in/out; output size is
+  floor(in*sf).
+* nearest: floor(i * scale); nearest-exact: floor((i+0.5) * scale).
+* linear modes (align_corners=False): src = (i+0.5)*scale - 0.5; (True):
+  src = i*(in-1)/(out-1); linearly interpolate 2^n corners.
 
-* ``size`` given: nearest uses floor(i * in/out); nearest-exact uses
-  floor((i+0.5) * in/out).
-* ``scale_factor`` given, recompute_scale_factor not True: output=floor(in*sf);
-  nearest uses floor(i / sf); nearest-exact uses floor((i+0.5) / sf).
-* ``recompute_scale_factor=True``: ratio in/out is used with the size formula.
-
-Implementation: build a flat gather index and call the existing differentiable
-``indexing.gather_flat`` (CPU and CUDA paths; backward is scatter-add).
+Implementation: flat gather indices + `indexing.gather_flat` (differentiable;
+CPU and CUDA paths).  Non-optimal (2^nd gathers + weight multiplies); first
+correctness, then optimize.  Unsupported modes (bicubic/area/...) error.
 """
+import itertools
 import math
 
 import numpy as np
@@ -21,6 +26,9 @@ import numpy as np
 from . import Tensor, _as_tensor
 
 __all__ = ["interpolate", "Upsample"]
+
+_LINEAR_ND = {"linear": 1, "bilinear": 2, "trilinear": 3}
+_NEAREST = ("nearest", "nearest-exact")
 
 
 def _as_tuple(v, n, name):
@@ -45,25 +53,31 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
     if x.ndim not in (3, 4, 5):
         raise NotImplementedError("interpolate 只支持 3D/4D/5D 输入（N,C,*spatial），收到 shape=%s"
                                   % (x.shape,))
-    if mode not in ("nearest", "nearest-exact"):
-        raise NotImplementedError("interpolate 目前只支持 nearest / nearest-exact；收到 mode=%r。"
-                                  "修法：bilinear/bicubic/area 等需另行实现，不能静默回退" % (mode,))
-    if align_corners is not None:
-        raise ValueError("nearest 模式不能设置 align_corners（PyT 同样报错）。修法：传 None")
+    nd = x.ndim - 2
+    if mode in _LINEAR_ND:
+        if _LINEAR_ND[mode] != nd:
+            raise ValueError("interpolate mode=%r 需要 %dD input（N,C,*spatial），收到 ndim=%d。"
+                             "修法：3D→linear、4D→bilinear、5D→trilinear"
+                             % (mode, _LINEAR_ND[mode] + 2, x.ndim))
+    elif mode not in _NEAREST:
+        raise NotImplementedError("interpolate 只支持 nearest / nearest-exact / linear / "
+                                  "bilinear / trilinear；收到 mode=%r。修法：bicubic/area 等需另行实现"
+                                  % (mode,))
     if antialias:
         raise NotImplementedError("interpolate antialias=True 尚未支持。修法：传 antialias=False")
+    if mode in _NEAREST and align_corners is not None:
+        raise ValueError("nearest 模式不能设置 align_corners（PyT 同样报错）。修法：传 None")
     if (size is None) == (scale_factor is None):
         raise ValueError("interpolate 必须且只能传 size 或 scale_factor 之一。修法：二选一")
     spatial_in = tuple(int(v) for v in x.shape[2:])
-    nd = len(spatial_in)
     N, C = int(x.shape[0]), int(x.shape[1])
+    sf = None
 
     if size is not None:
         out_spatial = _as_tuple(size, nd, "size")
         if any(s <= 0 for s in out_spatial):
             raise ValueError("interpolate size 必须全为正，收到 %r" % (out_spatial,))
         ratios = [float(i) / float(o) for i, o in zip(spatial_in, out_spatial)]
-        use_exact_scale = False
     else:
         sf = _as_float_tuple(scale_factor, nd, "scale_factor")
         if any(s <= 0 for s in sf):
@@ -72,12 +86,53 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
                             for i, s in zip(spatial_in, sf))
         if recompute_scale_factor is True:
             ratios = [float(i) / float(o) for i, o in zip(spatial_in, out_spatial)]
-            use_exact_scale = False
         else:
             ratios = [1.0 / float(s) for s in sf]
-            use_exact_scale = True
 
-    # per-spatial-dim source index arrays
+    strides = []
+    acc = 1
+    for s in reversed(spatial_in):
+        strides.append(acc)
+        acc *= s
+    strides = list(reversed(strides))
+    plane = np.arange(N * C, dtype=np.int64).reshape((N * C,) + (1,) * nd) * int(acc)
+    from .indexing import gather_flat
+
+    if mode in _LINEAR_ND:
+        ac = bool(align_corners) if align_corners is not None else False
+        coords = []
+        for d, (in_s, out_s) in enumerate(zip(spatial_in, out_spatial)):
+            if ac:
+                sc = (float(in_s - 1) / float(out_s - 1)) if out_s > 1 else 0.0
+            else:
+                sc = (1.0 / sf[d]) if (sf is not None and recompute_scale_factor is not True) \
+                    else (float(in_s) / float(out_s))
+            i = np.arange(out_s, dtype=np.float64)
+            src = (i * sc) if ac else ((i + 0.5) * sc - 0.5)
+            src = np.clip(src, 0.0, float(in_s - 1))
+            i0 = np.floor(src).astype(np.int64)
+            i1 = np.minimum(i0 + 1, in_s - 1)
+            w1 = (src - i0).astype(np.float32)
+            coords.append((i0, i1, w1))
+        out = None
+        for bits in itertools.product((0, 1), repeat=nd):
+            spatial_flat = np.zeros(out_spatial, dtype=np.int64)
+            weight = np.ones(out_spatial, dtype=np.float32)
+            for d, bit in enumerate(bits):
+                sh = [1] * nd
+                sh[d] = out_spatial[d]
+                idx = coords[d][1] if bit else coords[d][0]
+                w = coords[d][2] if bit else (1.0 - coords[d][2])
+                spatial_flat = spatial_flat + idx.reshape(sh) * int(strides[d])
+                weight = weight * w.reshape(sh)
+            flat_idx = (plane + spatial_flat[None, ...]).reshape(-1)
+            yy = gather_flat(x.reshape(-1), flat_idx).reshape((N, C) + tuple(out_spatial))
+            wt = _as_tensor(weight.reshape((1, 1) + tuple(out_spatial))).to(x.device)
+            term = yy * wt
+            out = term if out is None else out + term
+        return out
+
+    # nearest / nearest-exact
     idxs = []
     for d, (in_s, out_s, r) in enumerate(zip(spatial_in, out_spatial, ratios)):
         i = np.arange(out_s, dtype=np.float64)
@@ -87,37 +142,26 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
             src = np.floor(i * r)
         src = np.clip(src.astype(np.int64), 0, in_s - 1)
         idxs.append(src)
-
-    # combine into one flat index over x.reshape(-1): plane=(n*C+c), offset=spatial flat
     spatial_flat = np.zeros(out_spatial, dtype=np.int64)
-    strides = []
-    acc = 1
-    for s in reversed(spatial_in):
-        strides.append(acc)
-        acc *= s
-    strides = list(reversed(strides))
     for d in range(nd):
         sh = [1] * nd
         sh[d] = out_spatial[d]
         spatial_flat = spatial_flat + idxs[d].reshape(sh) * int(strides[d])
-    plane = np.arange(N * C, dtype=np.int64).reshape((N * C,) + (1,) * nd)
-    flat_idx = (plane * int(acc) + spatial_flat[None, ...]).reshape(-1)
-
-    from .indexing import gather_flat
+    flat_idx = (plane + spatial_flat[None, ...]).reshape(-1)
     y = gather_flat(x.reshape(-1), flat_idx)
     return y.reshape((N, C) + tuple(out_spatial))
 
 
 class Upsample(object):
-    """Minimal `torch.nn.Upsample` equivalent for nearest modes (R52 / M2)."""
+    """Minimal `torch.nn.Upsample` equivalent (nearest/nearest-exact/linear/bilinear/trilinear)."""
 
     def __init__(self, size=None, scale_factor=None, mode="nearest", align_corners=None,
                  recompute_scale_factor=None):
         if (size is None) == (scale_factor is None):
             raise ValueError("Upsample 必须且只能传 size 或 scale_factor 之一")
-        if mode not in ("nearest", "nearest-exact"):
-            raise NotImplementedError("Upsample 目前只支持 nearest / nearest-exact；收到 %r" % (mode,))
-        if align_corners is not None:
+        if mode not in _NEAREST and mode not in _LINEAR_ND:
+            raise NotImplementedError("Upsample 不支持 mode=%r" % (mode,))
+        if mode in _NEAREST and align_corners is not None:
             raise ValueError("nearest 模式不能设置 align_corners")
         self.size, self.scale_factor = size, scale_factor
         self.mode, self.align_corners = mode, align_corners
