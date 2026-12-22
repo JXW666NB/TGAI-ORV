@@ -291,6 +291,42 @@ class GradScaler:
         global AMP_GRAD_SCALE
         AMP_GRAD_SCALE = self.scale
 
+    def get_scale(self):
+        return float(self.scale)
+
+    def state_dict(self):
+        """Serialisable scaler state (same role as torch.cuda.amp.GradScaler.state_dict)."""
+        return {"scale": float(self.scale), "growth": float(self.growth),
+                "backoff": float(self.backoff), "growth_interval": int(self.growth_interval),
+                "max_scale": float(self.max_scale), "good": int(self.good),
+                "skipped": int(self.skipped)}
+
+    def load_state_dict(self, state):
+        """Restore scaler state; validate fully before mutating self (no partial state)."""
+        if not isinstance(state, dict):
+            raise TypeError("amp_mlp.GradScaler state 必须是 dict")
+        need = ("scale", "growth", "backoff", "growth_interval", "max_scale", "good", "skipped")
+        missing = [k for k in need if k not in state]
+        if missing:
+            raise ValueError("amp_mlp.GradScaler state 缺字段: %r" % (missing,))
+        try:
+            scale = float(state["scale"]); growth = float(state["growth"])
+            backoff = float(state["backoff"]); max_scale = float(state["max_scale"])
+            gi = int(state["growth_interval"]); good = int(state["good"])
+            skipped = int(state["skipped"])
+        except Exception as exc:
+            raise ValueError("amp_mlp.GradScaler state 字段类型非法: %r" % (exc,))
+        if not np.isfinite(scale) or scale < 1.0 or scale > max_scale:
+            raise ValueError("amp_mlp.GradScaler state: scale 非法 %r" % (scale,))
+        if not (np.isfinite(growth) and growth > 0) or not (np.isfinite(backoff) and 0 < backoff <= 1):
+            raise ValueError("amp_mlp.GradScaler state: growth/backoff 非法")
+        if gi < 1 or good < 0 or skipped < 0 or not np.isfinite(max_scale) or max_scale < 1:
+            raise ValueError("amp_mlp.GradScaler state: counters/max_scale 非法")
+        self.scale, self.growth, self.backoff = scale, growth, backoff
+        self.growth_interval, self.max_scale = gi, max_scale
+        self.good, self.skipped = good, skipped
+        return self
+
     def _grads_finite(self, params):
         rt = _rt()
         flag = rt.zeros((1,), dtype=np.int32)

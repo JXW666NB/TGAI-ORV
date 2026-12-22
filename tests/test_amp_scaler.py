@@ -93,3 +93,23 @@ def test_end_does_not_unscale_again_after_mlp_internal_unscale():
     assert s.end([]) is True
     assert s._rt_for_test.unscaled == [], "end() 不应再次 unscale 梯度（mlp 已内部还原）"
     assert s.good == 1 and s.scale == 256.0
+
+
+def test_state_dict_roundtrip_and_validation():
+    s = amp_mlp.GradScaler(init_scale=512.0, growth=2.0, backoff=0.5,
+                           growth_interval=3, max_scale=4096.0)
+    s.good, s.skipped = 2, 5
+    sd = s.state_dict()
+    s2 = amp_mlp.GradScaler(init_scale=1.0)
+    assert s2.load_state_dict(sd) is s2
+    assert s2.state_dict() == sd
+    assert s2.get_scale() == 512.0
+    bad = dict(sd); bad["scale"] = 0.0
+    with pytest.raises(ValueError, match="scale"):
+        s2.load_state_dict(bad)
+    bad = dict(sd); bad["growth_interval"] = 0
+    with pytest.raises(ValueError, match="counters"):
+        s2.load_state_dict(bad)
+    with pytest.raises(ValueError, match="缺字段"):
+        s2.load_state_dict({"scale": 2.0})
+    assert s2.state_dict() == sd, "非法 load 不能污染当前 state"
