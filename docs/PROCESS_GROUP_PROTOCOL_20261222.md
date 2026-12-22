@@ -103,3 +103,20 @@ TP 只覆盖单个 linear 的数学，不含 sequence parallel / vocab parallel 
   （≤1e-6）；m/v shard 拼接（trim padding）== 全量 m/v；step=1、chunk=6、total=11；
   每 rank m/v 长度 6（1/world）。
 - **边界**：CPU + host 内存多进程参考；未接 ORV autograd/GPU/NCCL；参数仍全量、无梯度分区/通信重叠。
+
+## R72 追加：FSDP/ZeRO-3 风格参数分片参考（`fsdp.py`）
+
+- `flat_param_shard(params, rank, world)`：全参数 flatten+pad，返回本 rank 连续参数 shard
+  （长度 `ceil(total/world)`）。
+- `fsdp_adam_step(param_shard, shapes, local_grads, lr, group, state=None, ...)`：
+  1. `all_gather(param_shard)` 重建 padded 全参数（供 forward/backward 用；函数不保留全参数）；
+  2. 本地全梯度 pad → `reduce_scatter(mean)` 得本 rank 梯度 shard；
+  3. 仅用本地 param shard + m/v shard 做 Adam 更新；
+  4. 返回 `(new_local_param_shard, new_state)`，可接续多步；state 含 m,v,step,chunk,total。
+- `tests/test_fsdp_shard.py` **4 passed**（world=1/2/3，两步 Adam）：
+  - shard 拼接（trim padding）== 全量初始参数；各 rank shard 长度 == ceil(total/world)；
+  - all_gather 重建的更新参数、m/v 拼接、step 对完整 Adam same-math（≤2e-6）；
+  - 错误 shard 长度 / grads 数量 / 形状 / step 校验。
+- **边界**：numpy + ThreadedProcessGroup 数学参考；**未接 ORV autograd / 真正的 FSDP hooks、
+  forward/backward prefetch、gradient checkpointing、CPU offload、GPU/NCCL**；
+  无多进程 FSDP 测试（参数通信本身经 multi-process PG 已验证）。
