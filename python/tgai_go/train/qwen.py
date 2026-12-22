@@ -203,6 +203,45 @@ def rope_tables(seq, dh, theta, scaling=None):
     return np.concatenate([c, c], axis=-1), np.concatenate([s, s], axis=-1)
 
 
+def alibi_slopes(n_heads):
+    """ALiBi slopes following the HuggingFace BLOOM `build_alibi_tensor` rule.
+
+    Power-of-two head counts: base = 2**(-(2**(-(log2(n)-3)))), slopes base**1..n.
+    Non-power-of-two: the closest lower power-of-two slopes plus slopes for the
+    remaining heads with the doubled base and odd powers (HF order).
+    """
+    n = int(n_heads)
+    if n <= 0:
+        raise ValueError("alibi_slopes 需要 n_heads > 0，收到 %r" % (n_heads,))
+    closest = 2 ** int(math.floor(math.log2(n)))
+    base = 2.0 ** (-(2.0 ** -(math.log2(closest) - 3.0)))
+    out = [base ** i for i in range(1, closest + 1)]
+    if closest != n:
+        extra_base = 2.0 ** (-(2.0 ** -(math.log2(2 * closest) - 3.0)))
+        rem = n - closest
+        out += [extra_base ** i for i in range(1, 2 * rem + 1, 2)]
+    return np.asarray(out, dtype=np.float32)
+
+
+def alibi_bias(seq_len, n_heads, causal=True, fut=-1e9):
+    """Additive causal ALiBi attention bias [n_heads, S, S] (float32).
+
+    lower triangle (i>=j): -slope[h] * (i-j); future positions (j>i) get `fut`
+    if causal else 0.0.  Feed to `T.functional.scaled_dot_product_attention(
+    ..., attn_mask=bias)` (or add manually).  Not wired into Qwen25 here.
+    """
+    S = int(seq_len)
+    if S <= 0:
+        raise ValueError("alibi_bias 需要 seq_len > 0")
+    slopes = alibi_slopes(n_heads)
+    pos = np.arange(S, dtype=np.float32)
+    dist = np.maximum(pos[:, None] - pos[None, :], 0.0)     # [S,S], i-j where i>=j
+    bias = -slopes[:, None, None] * dist[None, :, :]
+    if causal:
+        bias[:, np.triu(np.ones((S, S), dtype=bool), 1)] = float(fut)
+    return bias.astype(np.float32)
+
+
 class Qwen25:
     """引擎原生 Qwen2.5。参数用 T.nn.Parameter，融合核用 T.nn.RMSNorm。"""
 

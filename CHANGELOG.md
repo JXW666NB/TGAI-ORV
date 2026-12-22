@@ -37,6 +37,7 @@
 - **M3：amp_mlp.GradScaler 状态接口 + tiny Qwen25 整模型 MLP_FP16 实测**：新增 `get_scale/state_dict/load_state_dict`（`tests/test_amp_scaler.py` 8 passed）；V100 整模型（V=256,D=128,L=2,B=2,S=64）MLP_FP16 vs fp32：loss_rel 3.09e-6、logits_rel 1.26e-4、梯度 max_rel 4.67e-4；计时（V=2048,D=512,L=2,B=2,S=128）fp32 0.0069s vs MLP_FP16 0.0073s（小形状不加速）。仅 MLP 块 fp16 激活，全模型 autocast 未做；详见 ROUND54 §5。
 - **M2 MLA 可选 sigmoid 输出门**：`T.MLA(..., gated=True)` 增加 `W_gate: d_model→n_heads*v_head_dim`，输出乘 sigmoid gate 后 `W_o`；`tests/test_mla.py` **4 passed**；V100 gated fwd_rel 9.92e-8、xgrad_rel 3.24e-7、W_gate grad 2.27e-7。**通用门控变体，不声称等于某模型精确公式**。
 - **M2 MLA optional attention sink**：`T.MLA(..., sink=True)` 增加 per-head 可学习 `sink_logits`（softmax 分母多一项、value 贡献 0；manual attention 路径）；`tests/test_mla.py` **5 passed**；V100 sink fwd_rel 1.177e-7、xgrad_rel 4.193e-7、sink_logits grad 1.832e-7。仅参考实现（未 fused / 未接 V3）。
+- **M2 ALiBi helper**：`qwen.alibi_slopes`（对 HF BLOOM `build_alibi_tensor` 9 种 n_heads 对拍，atol≤1e-7，含非 2 次幂）+ `alibi_bias(seq_len,n_heads,causal=True)`（[H,S,S] 下三角 -slope*(i-j)、上三角 -1e9）；`tests/test_alibi.py` **11 passed**；作为 SDPA additive mask CPU/V100 对拍（V100 rel 1.403e-7）。**仅 helper，未接 Qwen25/MLA attention。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
