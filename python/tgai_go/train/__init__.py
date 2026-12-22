@@ -6498,6 +6498,11 @@ run_multiprocess_tp_selftest = _tp_impl.run_multiprocess_tp_selftest
 column_parallel_linear_tensor = _tp_impl.column_parallel_linear_tensor
 row_parallel_linear_tensor = _tp_impl.row_parallel_linear_tensor
 run_multiprocess_tp_train_selftest = _tp_impl.run_multiprocess_tp_train_selftest
+from . import pp_schedule as _pp_impl                                # noqa: E402
+pp_stage_sequences = _pp_impl.pp_stage_sequences
+make_pp_schedule = _pp_impl.make_pp_schedule
+validate_pp_schedule = _pp_impl.validate_pp_schedule
+run_pp_same_math_selftest = _pp_impl.run_pp_same_math_selftest
 from . import zero1 as _zero1_impl                                  # noqa: E402
 zero1_adam_step = _zero1_impl.zero1_adam_step
 run_multiprocess_zero1_selftest = _zero1_impl.run_multiprocess_zero1_selftest
