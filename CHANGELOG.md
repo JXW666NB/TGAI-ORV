@@ -62,6 +62,7 @@
 - **M2 首批 PyTorch 对齐核心形状/索引原语（R83）**：`T.argsort/sort/gather/masked_select/split/chunk/narrow/cumsum/argmax/flip`（`indexing.py`，host numpy 参考；CUDA 明确 NotImplementedError）；NaN 升序排最后/非 NaN tie 稳定、gather 非 dim 前缀与重复下标梯度、split/chunk 空张量语义等按 torch 2.13 对拍；`tests/test_indexing_core_ops.py` **17 passed**。仅 CPU 参考，未优化；topk/where CUDA 等旧缺口仍在。
 - **M2 第二批 PyTorch 对齐归约/归一化原语（R84）**：`T.softmax/log_softmax/logsumexp/argmin`（host numpy 参考，CUDA 报错）；数值稳定 max-shift、keepdim、dim=None、±inf/-inf 边界、argmin ties；`tests/test_softmax_logsumexp_ops.py` **7 passed**。仍仅 CPU 参考；未做融合优化。
 - **M2 第三批 PyTorch 对齐索引/归约原语（R85）**：`T.nonzero/unique/scatter_add/scatter/index_put/prod/amax/amin`（`indexing.py`，host numpy 参考，CUDA 报错）；对拍 torch：nonzero/unique(inverse,counts)/scatter_add 前向+双向梯度/scatter 覆盖与 reduce=add/index_put accumulate/prod（含 0 元素 exclude-self 梯度）/amax/amin；`tests/test_indexing_ops_batch3.py` **9 passed**（与前两批合计 40 passed）。仅 CPU 参考；index_put values 梯度等部分反向未实现。
+- **M3 autocast 逐算子策略契约**：`T.autocast_policy(enabled,dtype)` + `T.autocast_dtype_for(op,dtype=None)`（low-precision / fp32-only 表可查询；嵌套/异常恢复/别名/校验）；`tests/test_autocast_policy.py` **5 passed**（+ amp 测试 27 passed）。**只是 policy 查询层，尚未接 ORV kernel dispatch / 自动混合精度执行。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。

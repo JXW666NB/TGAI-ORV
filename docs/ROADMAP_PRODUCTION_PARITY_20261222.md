@@ -74,6 +74,7 @@
 - 先写契约/自动生成 micro-parity tests（与 PyT amp fp16 对照：前向/反向误差、overflow 分支、dtype 规则）；再集成 `v3_pretrain`，跑 5090 上同初值：质量与 fp32 路径的差在容差内、峰值显存显著下降、速度相对 plain-fp32 提升；与 PyT amp16 比速度/显存。
 - 当前 R51 的 `amp` 仅 GEMM cast，**不算**真 AMP；文档不得混称。是否保留它作为 `amp=gemm`，另设 `amp=autocast`。
 - **R82 进展（M3 基础设施）**：`T.GradScaler`(amp_api) 增加只读 `is_finite(params)`；新增 `T.clip_grad_norm_amp(params,max_norm,scaler)`（先 unscale 再 L2 裁剪；非有限梯度返回 `ok=False` 且回退 scale/不计 step）。`tests/test_amp_api.py` 补 NaN/-inf/+inf 跳过、连续 skip 回退与恢复、裁剪正确性测试（CPU；22 passed 含 amp_scaler）。**仍非 PyT 逐算子 autocast：GEMM-cast amp + MLP_FP16 激活低精是现有两条路径；逐算子 autocast、全模型显存/速度对照、v3_pretrain 集成仍待做。**
+- **R86 进展（M3 策略契约）**：新增 `T.autocast_policy(enabled=True, dtype="fp16"|"bf16"|"fp32")` 上下文与 `T.autocast_dtype_for(op, dtype=None)` 查询：low-precision 表 {matmul,mm,bmm,addmm,linear,gemm,conv1d/2d/3d,conv_transpose2d} → autocast dtype；fp32 表 {softmax,log_softmax,layer_norm,group_norm,rms_norm,cross_entropy,logsumexp,sum,mean,norm,var,std,exp,log,sqrt,sigmoid,tanh} → fp32；其它 → fp32；支持嵌套/异常退出恢复/显式 dtype 覆盖/别名与非法值报错。`tests/test_autocast_policy.py` 5 passed（+ amp 22 = 27 passed）。**仍只是 policy/query 契约层：ORV kernel dispatch 尚未自动消费它；现有 GEMM-cast amp + amp_mlp MLP_FP16 仍是实际低精路径；全模型 autocast 显存/速度未验证。**
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

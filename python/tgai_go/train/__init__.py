@@ -6560,6 +6560,8 @@ amp_state = _amp_api.amp_state
 amp_invalidate = _amp_api.amp_invalidate
 GradScaler = _amp_api.GradScaler
 clip_grad_norm_amp = _amp_api.clip_grad_norm_amp
+autocast_policy = _amp_api.autocast_policy
+autocast_dtype_for = _amp_api.autocast_dtype_for
 
 # ═══════════════════════════════════════════════════════════
 # 库内自省（0.9.97）：T.help() —— 这个库到底提供了什么

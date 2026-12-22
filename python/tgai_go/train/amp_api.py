@@ -37,7 +37,76 @@ import numpy as np
 from . import _as_tensor
 
 __all__ = ["amp", "amp_on", "amp_off", "amp_state", "amp_invalidate", "GradScaler",
-           "clip_grad_norm_amp"]
+           "clip_grad_norm_amp", "autocast_policy", "autocast_dtype_for",
+           "AUTOCAST_LOW_PRECISION_OPS", "AUTOCAST_FP32_OPS"]
+
+# ---------------------------------------------------------------------------
+# PyTorch-style autocast per-op dtype policy (M3 / R86, contract layer)
+# ---------------------------------------------------------------------------
+AUTOCAST_LOW_PRECISION_OPS = frozenset({
+    "matmul", "mm", "bmm", "addmm", "linear", "gemm",
+    "conv1d", "conv2d", "conv3d", "conv_transpose2d",
+})
+AUTOCAST_FP32_OPS = frozenset({
+    "softmax", "log_softmax", "layer_norm", "group_norm", "rms_norm",
+    "cross_entropy", "logsumexp", "sum", "mean", "norm", "var", "std",
+    "exp", "log", "sqrt", "pow", "sigmoid", "tanh",
+})
+_AUTOCAST_STACK = []
+
+
+def _norm_autocast_dtype(dtype):
+    d = "fp32" if dtype is None else str(dtype).lower()
+    if d in ("float16", "half", "fp16", "f16"):
+        return "fp16"
+    if d in ("bfloat16", "bf16", "b16"):
+        return "bf16"
+    if d in ("float32", "fp32", "f32", "float", "none"):
+        return "fp32"
+    raise ValueError("autocast dtype 只支持 fp16/bf16/fp32，收到 %r" % (dtype,))
+
+
+class autocast_policy(object):
+    """Minimal PyTorch `torch.autocast`-style dtype policy scope (contract layer).
+
+    Records the requested autocast dtype for a block of code and answer
+    ``autocast_dtype_for(op)`` for registered ops: low-precision ops
+    (matmul/mm/bmm/addmm/linear/gemm/conv*) resolve to the autocast dtype;
+    fp32 ops (softmax/layer_norm/group_norm/cross_entropy/reductions/exp/log...)
+    stay fp32; everything else resolves to fp32 (promote-to-widest per PyT).
+    This is a **policy/query helper**; ORV kernel dispatch does not yet read
+    it automatically (amp GEMM-cast + amp_mlp MLP_FP16 remain the active paths).
+    """
+
+    def __init__(self, enabled=True, dtype="fp16"):
+        self.enabled = bool(enabled)
+        self.dtype = _norm_autocast_dtype(dtype)
+
+    def __enter__(self):
+        _AUTOCAST_STACK.append(self.dtype if self.enabled else "fp32")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if _AUTOCAST_STACK:
+            _AUTOCAST_STACK.pop()
+        return False
+
+
+def autocast_dtype_for(op, dtype=None):
+    """Return the compute dtype name ('fp16'/'bf16'/'fp32') for op under autocast.
+
+    If dtype is None, use the innermost `autocast_policy` scope (or fp32 outside).
+    """
+    cur = _AUTOCAST_STACK[-1] if _AUTOCAST_STACK else "fp32"
+    dt = _norm_autocast_dtype(dtype) if dtype is not None else cur
+    if dt == "fp32":
+        return "fp32"
+    name = str(op).lower()
+    if name in AUTOCAST_LOW_PRECISION_OPS:
+        return dt
+    if name in AUTOCAST_FP32_OPS:
+        return "fp32"
+    return "fp32"
 
 
 def _rt():
