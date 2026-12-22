@@ -9060,6 +9060,89 @@ class CudaRuntime:
                                    B16, K, A16, N, C, K)
         return C
 
+    # ---- R97: fp16 batched GEMM (3D bmm) + non-transposed 2D GEMM ----
+    # 这两类 matmul 之前不消费 autocast policy（只有 lazy-T 2D 走了 fp16 路径）。
+    # 这里用 cublasGemmStridedBatchedEx（fp16 输入、fp32 输出/累加）+ 2D 的
+    # `_gemm_f16_raw` 包装，让 `p @ v`（attention 的 3D bmm）与一般 `A @ B` 也能走 fp16。
+    def _bind_gemm_ex_batched(self):
+        st = self._fp16_state()
+        if st.get("batched_inited"):
+            return
+        cb = self.cublas
+        # cublasStatus_t cublasGemmStridedBatchedEx(handle, transa, transb,
+        #   m, n, k, alpha, A, Atype, lda, strideA, B, Btype, ldb, strideB,
+        #   beta, C, Ctype, ldc, strideC, batchCount, computeType, algo)
+        cb.cublasGemmStridedBatchedEx.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_longlong,
+            ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_longlong,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_longlong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        cb.cublasGemmStridedBatchedEx.restype = ctypes.c_int
+        st["batched_inited"] = True
+
+    def _gemm_f16_batched_raw(self, opA, opB, m, n, k,
+                              A16, lda, strideA, B16, ldb, strideB,
+                              C, ldc, strideC, batch):
+        """公共实现：fp16 输入 + fp32 输出/累加 的 strided-batched GEMM（列主序语义）。"""
+        self._bind_gemm_ex_batched()
+        alpha = ctypes.c_float(1.0)
+        beta = ctypes.c_float(0.0)
+        self._activate()
+        self._chk_blas(self.cublas.cublasGemmStridedBatchedEx(
+            self.handle, int(opA), int(opB), int(m), int(n), int(k),
+            ctypes.byref(alpha),
+            ctypes.c_uint64(int(A16.ptr)), CUDA_R_16F, int(lda), ctypes.c_longlong(int(strideA)),
+            ctypes.c_uint64(int(B16.ptr)), CUDA_R_16F, int(ldb), ctypes.c_longlong(int(strideB)),
+            ctypes.byref(beta),
+            ctypes.c_uint64(int(C.ptr)), CUDA_R_32F, int(ldc), ctypes.c_longlong(int(strideC)),
+            int(batch), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT,
+        ), "cublasGemmStridedBatchedEx(fp16)")
+
+    def gemm_f16_batched_ab_raw(self, A16, B16, batch, M, K, N):
+        """C[b,M,N] = A16[b,M,K] @ B16[b,K,N]（行优先；fp16 输入，fp32 输出/累加）。"""
+        batch, M, K, N = int(batch), int(M), int(K), int(N)
+        C = self.empty((batch, M, N), dtype=np.float32)
+        if batch and M and N and K:
+            self._gemm_f16_batched_raw(CUDA_OP_N, CUDA_OP_N, N, M, K,
+                                       B16, N, K * N, A16, K, M * K,
+                                       C, N, M * N, batch)
+        return C
+
+    def gemm_f16_batched_nt_raw(self, A16, B16, batch, M, N, K):
+        """C[b,M,N] = A16[b,M,K] @ B16[b,N,K]^T。"""
+        batch, M, N, K = int(batch), int(M), int(N), int(K)
+        C = self.empty((batch, M, N), dtype=np.float32)
+        if batch and M and N and K:
+            self._gemm_f16_batched_raw(CUDA_OP_T, CUDA_OP_N, N, M, K,
+                                       B16, K, N * K, A16, K, M * K,
+                                       C, N, M * N, batch)
+        return C
+
+    def gemm_f16_batched_tn_raw(self, A16, B16, batch, M, N, K):
+        """C[b,N,K] = A16[b,M,N]^T @ B16[b,M,K]。"""
+        batch, M, N, K = int(batch), int(M), int(N), int(K)
+        C = self.empty((batch, N, K), dtype=np.float32)
+        if batch and N and K and M:
+            self._gemm_f16_batched_raw(CUDA_OP_N, CUDA_OP_T, K, N, M,
+                                       B16, K, M * K, A16, N, M * N,
+                                       C, K, N * K, batch)
+        return C
+
+    def gemm_f16_nn_ab_raw(self, A16, B16, M, K, N):
+        """2D 非转置：C[M,N] = A16[M,K] @ B16[K,N]（fp16 输入，fp32 输出/累加）。"""
+        M, K, N = int(M), int(K), int(N)
+        C = self.empty((M, N), dtype=np.float32)
+        if M and N and K:
+            self._gemm_f16_raw(CUDA_OP_N, CUDA_OP_N, N, M, K,
+                               B16, N, A16, K, C, N)
+        return C
+
     def _bind_gemm_ex(self):
         st = self._fp16_state()
         if st["inited"]:

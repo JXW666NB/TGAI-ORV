@@ -1155,16 +1155,49 @@ class Tensor:
             if self.shape[0] != other.shape[0]:
                 raise ValueError("3D matmul 需要相同 batch: %s vs %s"
                                  % (self.shape, other.shape) + "。修法：检查上面给出的形状：左边最后一维要等于右边倒数第二维；需要广播时先 reshape")
-            buf = rt.bmm(self._gpu, other._gpu)
+            # R97: 3D bmm 也消费 autocast policy（fp16 输入 / fp32 输出+累加）。
+            # 形状门槛来自 V100 sweep（v100_r97_bmm_sweep.py）：N=64 的 attention `p@v`
+            # 形状得不到收益（~1.0×；cast 开销主导），而 N>=256、MAC>=2^27 时 1.9–3.6×。
+            # 所以要求 N>=256 且总 MAC>=2^27；否则退回 fp32 bmm（行为与之前逐位一致）。
+            _b3, _M3, _K3 = (int(s) for s in self.shape)
+            _N3 = int(other.shape[2])
+            _use16_3d = (_ac_fp16
+                         and _K3 == int(other.shape[1])
+                         and _N3 >= 256
+                         and _b3 * _M3 * _N3 * _K3 >= (1 << 27))
+            if _use16_3d:
+                a16_3 = _fp16_scratch(self._gpu)
+                rt.cast_f32_to_f16_into(self._gpu, a16_3)
+                b16_3 = _fp16_scratch(other._gpu, 1)
+                rt.cast_f32_to_f16_into(other._gpu, b16_3)
+                buf = rt.gemm_f16_batched_ab_raw(a16_3, b16_3, _b3, _M3, _K3, _N3)
+            else:
+                buf = rt.bmm(self._gpu, other._gpu)
             rg = self.requires_grad or other.requires_grad
             out = Tensor._from_gpu(buf, requires_grad=rg, _parents=(self, other))
             a, b = self._gpu, other._gpu
 
-            def bw(g, grads):
-                if self.requires_grad:
-                    _acc(grads, self, rt.bmm(g, rt.swap_last2(b)))
-                if other.requires_grad:
-                    _acc(grads, other, rt.bmm(rt.swap_last2(a), g))
+            def bw(g, grads, _use16=_use16_3d, _b3=_b3, _M3=_M3, _N3=_N3, _K3=_K3):
+                if _use16:
+                    g16 = _fp16_scratch(g)
+                    rt.cast_f32_to_f16_into(g, g16)
+                    if self.requires_grad:
+                        b16b = _fp16_scratch(b, 1)
+                        rt.cast_f32_to_f16_into(b, b16b)
+                        # dA[M,K] = g[M,N] @ b[K,N]^T
+                        _acc(grads, self,
+                             rt.gemm_f16_batched_nt_raw(g16, b16b, _b3, _M3, _K3, _N3))
+                    if other.requires_grad:
+                        a16b = _fp16_scratch(a, 1)
+                        rt.cast_f32_to_f16_into(a, a16b)
+                        # dB[K,N] = a[M,K]^T @ g[M,N]
+                        _acc(grads, other,
+                             rt.gemm_f16_batched_tn_raw(a16b, g16, _b3, _M3, _K3, _N3))
+                else:
+                    if self.requires_grad:
+                        _acc(grads, self, rt.bmm(g, rt.swap_last2(b)))
+                    if other.requires_grad:
+                        _acc(grads, other, rt.bmm(rt.swap_last2(a), g))
             out._backward = bw
             if _ac_restore is not None:
                 rt.fp16_gemm = _ac_restore
@@ -1258,17 +1291,44 @@ class Tensor:
                         rt.fp16_gemm = _ac_restore
             raise NotImplementedError("CUDA matmul 目前只支持至少 2D，收到 %dD x %dD"
                                       % (self.ndim, other.ndim) + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
-        buf = rt.sgemm(self._gpu, other._gpu)
+        # R97: 非转置 2D `A @ B` 也消费 autocast policy（fp16 输入 / fp32 输出+累加）。
+        # 门槛来自 V100 sweep（v100_r97_2d_sweep.py）：MAC<2^28 时 cast 开销让 fp16
+        # 反而慢（0.58–0.86×）；MAC>=2^28 时 1.26–4.07×。所以 MAC>=2^28 才走 fp16。
+        _M2, _K2 = int(self.shape[0]), int(self.shape[1])
+        _N2 = int(other.shape[1])
+        _use16_2d = (_ac_fp16
+                     and _K2 == int(other.shape[0])
+                     and _M2 * _K2 * _N2 >= (1 << 28))
+        if _use16_2d:
+            a16_2 = _fp16_scratch(self._gpu)
+            rt.cast_f32_to_f16_into(self._gpu, a16_2)
+            b16_2 = _fp16_scratch(other._gpu, 1)
+            rt.cast_f32_to_f16_into(other._gpu, b16_2)
+            buf = rt.gemm_f16_nn_ab_raw(a16_2, b16_2, _M2, _K2, _N2)
+        else:
+            buf = rt.sgemm(self._gpu, other._gpu)
         rg = self.requires_grad or other.requires_grad
         out = Tensor._from_gpu(buf, requires_grad=rg, _parents=(self, other))
         a, b = self._gpu, other._gpu
 
-        def bw(g, grads):
+        def bw(g, grads, _use16=_use16_2d, _M2=_M2, _K2=_K2, _N2=_N2):
             # dA = g @ B^T ，dB = A^T @ g。和 CPU 的 g @ b.T / a.T @ g 同一套形状。
-            if self.requires_grad:
-                _acc(grads, self, rt.gemm_nt(g, b))
-            if other.requires_grad:
-                _acc(grads, other, rt.gemm_tn(a, g))
+            if _use16:
+                g16 = _fp16_scratch(g)
+                rt.cast_f32_to_f16_into(g, g16)
+                if self.requires_grad:
+                    b16b = _fp16_scratch(b, 1)
+                    rt.cast_f32_to_f16_into(b, b16b)
+                    _acc(grads, self, rt.gemm_f16_nt_raw(g16, b16b, _M2, _K2, _N2))
+                if other.requires_grad:
+                    a16b = _fp16_scratch(a, 1)
+                    rt.cast_f32_to_f16_into(a, a16b)
+                    _acc(grads, other, rt.gemm_f16_tn_raw(a16b, g16, _M2, _K2, _N2))
+            else:
+                if self.requires_grad:
+                    _acc(grads, self, rt.gemm_nt(g, b))
+                if other.requires_grad:
+                    _acc(grads, other, rt.gemm_tn(a, g))
         out._backward = bw
         if _ac_restore is not None:
             rt.fp16_gemm = _ac_restore
