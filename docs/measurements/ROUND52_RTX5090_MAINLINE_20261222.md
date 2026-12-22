@@ -112,6 +112,9 @@ _comb.backward()
   - step0 逐参数：大参数（attn 投影/专家/embed/router）ORV/PyT 比值多在 **0.998–1.003**；最大相对差项都是 ~1e-10–1e-9 的 `attn.gate`、以及 64 维 `q_norm/k_norm` 小参数。无单项大错位；gnorm 2.8e-4 是大量 0.1–0.3% 小差（MoE mask-vs-sorted / 累加顺序 / aux 梯度路径）累积。
   - step1：ORV gnorm **0.869090** vs PyT **0.860149**（+1.04%；与之前 3 步的 +1.07% 一致）。逐参数最大漂移：`attn.k_norm` 类别 1.293×（如 blocks.0.k_norm 1.294×）、router 0.928×、blocks.3 expert1 w1/w2/w3 ≈0.74×；多数大参数 ±1–5%。这是 step0 小差经一步 optimizer 更新放大的形态；下一步比较 **step0 后权重**（ORV vs PyT）以及 `ns_dtype=fp32` / `moe_impl=sorted` 的 A/B，不能凭此断言是 optimizer 还是路由。
 - **`ns_dtype=fp32` + `muon-state-dtype=fp32` A/B（同 PyT-init，3 步）**：CE 11.67114073 / 11.67268832 / 11.66515427；gnorm 0.804523 / **0.869303** / 0.827891（vs fp16 NS/state 的 0.804523 / 0.869090 / 0.827813）；step2 才出现极小幅差；step 用时 48.49 / 49.17 / 50.20s（比 fp16 慢 ~10s/步，peak live 20.71 GiB）。⇒ **NS/state fp16 精度不是 step1 漂移的原因**；fp16 NS/state 可继续作为生产默认（更快且不改变结果到可疑程度）。剩余漂移更可能来自梯度路径（MoE mask-vs-sorted / 累加顺序 / aux 统计）或优化器更新式本身；待 step0 权重级 A/B。
+- **PyT `--moe-impl mask` 1 步 A/B**（同数据/seed/PyT fp32）：loss **11.67114210**、gnorm **0.80409586**、aux 0.02705142、qkmax 43.121914、step 38.33s。 
+  - ORV（mask 路由）vs PyT mask：CE rel **1.2e-7**、gnorm rel **5.3e-4**；PyT mask vs PyT sorted 的 gnorm 本身差 **2.5e-4**（mask 0.8040959 < sorted 0.8042979）。
+  - ⇒ ORV 的前向/CE 与 PyT mask 更贴（1.2e-7），但 gnorm 残差仍 ~5e-4，且 ORV 更接近 sorted 而非 mask；**MoE mask-vs-sorted 不是唯一/主要解释**；残差更像 aux 梯度/归约顺序/浮点路径的 ~1e-4–1e-3 小差（非 gross bug）。下一步做 step0 权重级 A/B 与 aux-off 对照。
 
 ## 5. 5090 上 seq1024 B1 2-step strict parity（与 R36 同脚本：`parity_15b_seq1024_5090.py`）
 
@@ -158,7 +161,7 @@ _comb.backward()
 
 ## 8. 未闭合 / 下一步（不夸大）
 
-1. **满配置长程严格对齐**：修复后 step0 已很接近（CE 7e-7、gnorm 2.8e-4），但 step1 仍有 loss 1.3e-4 / gnorm 1.04–1.07% 漂移；exact CE 已排除（gnorm 逐位相同）、NS/state fp32 也已排除（不作改善且慢 ~10s/步）；step1 逐参数显示是 step0 小差经 optimizer 放大的形态（`attn.k_norm` 1.29×、router 0.93×、个别专家 0.74×，多数 ±1–5%）；下一步比较 step0 后权重与 `moe_impl=sorted`；不得宣称「满配置严格对齐」已完成。
+1. **满配置长程严格对齐**：修复后 step0 已很接近（CE 7e-7、gnorm 2.8e-4），但 step1 仍有 loss 1.3e-4 / gnorm 1.04–1.07% 漂移；exact CE 已排除（gnorm 逐位相同）、NS/state fp32 也已排除（不作改善且慢 ~10s/步）、PyT mask A/B 亦未解释（ORV CE vs mask 1.2e-7，gnorm rel 5.3e-4；mask 本身只差 sorted 2.5e-4）；step1 逐参数显示是 step0 小差经 optimizer 放大的形态（`attn.k_norm` 1.29×、router 0.93×、个别专家 0.74×，多数 ±1–5%）；下一步比较 step0 后权重与 aux-off；不得宣称「满配置严格对齐」已完成。
 2. **真正 AMP（autocast fp16 + GradScaler）**：ORV 仍 amp off/gemm（纯 fp32）；本轮 PyT fp16 与 fp32 都测了，但 ORV 没做真 AMP；这是速度/显存与生产配方对齐的主要缺口。
 3. **速度**：同精度 5090 上 ORV 仍慢 ~1.34×；V100 上差距更大；需要 CUDA Graph/更少 launch/AMP。R51 已修 detach/fastCE；剩余主要是 checkpoint 重算、Python/发射与 Muon NS。
 4. **数据范围**：5090 仅 2/1328 分片（真实子集）；全量 51.87GB 未上传；满配置 10 步只是稳定性，不是收敛性/质量评测。
