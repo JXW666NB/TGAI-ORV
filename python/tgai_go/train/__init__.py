@@ -6457,6 +6457,18 @@ roll = _indexing_impl.roll
 linspace = _indexing_impl.linspace
 logspace = _indexing_impl.logspace
 eye = _indexing_impl.eye
+from . import numeric_ops as _numeric_ops_impl                      # noqa: E402
+nan_to_num = _numeric_ops_impl.nan_to_num
+isnan = _numeric_ops_impl.isnan
+isinf = _numeric_ops_impl.isinf
+isfinite = _numeric_ops_impl.isfinite
+logcumsumexp = _numeric_ops_impl.logcumsumexp
+diff = _numeric_ops_impl.diff
+bincount = _numeric_ops_impl.bincount
+searchsorted = _numeric_ops_impl.searchsorted
+addmm = _numeric_ops_impl.addmm
+outer = _numeric_ops_impl.outer
+tensordot = _numeric_ops_impl.tensordot
 from . import conv as _conv_impl                                       # noqa: E402
 conv2d = _conv_impl.conv2d
 conv1d = _conv_impl.conv1d
