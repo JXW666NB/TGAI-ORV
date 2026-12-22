@@ -6562,6 +6562,11 @@ GradScaler = _amp_api.GradScaler
 clip_grad_norm_amp = _amp_api.clip_grad_norm_amp
 autocast_policy = _amp_api.autocast_policy
 autocast_dtype_for = _amp_api.autocast_dtype_for
+from . import autocast_cpu as _autocast_cpu                          # noqa: E402
+autocast_cast = _autocast_cpu.autocast_cast
+autocast_matmul = _autocast_cpu.autocast_matmul
+autocast_softmax = _autocast_cpu.autocast_softmax
+autocast_layernorm_row = _autocast_cpu.autocast_layernorm_row
 
 # ═══════════════════════════════════════════════════════════
 # 库内自省（0.9.97）：T.help() —— 这个库到底提供了什么
