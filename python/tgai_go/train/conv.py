@@ -20,13 +20,21 @@ import numpy as np
 
 from . import Tensor, _as_tensor
 
-__all__ = ["conv2d", "conv1d", "Conv2d", "Conv1d"]
+__all__ = ["conv2d", "conv1d", "conv3d", "Conv2d", "Conv1d", "Conv3d"]
 
 
 def _pair(v):
     if isinstance(v, (tuple, list)):
         return int(v[0]), int(v[1])
     return int(v), int(v)
+
+
+def _triple(v):
+    if isinstance(v, (tuple, list)):
+        if len(v) != 3:
+            raise ValueError("Conv3d 的 stride/padding/dilation 需要 3 元组，收到 %r" % (v,))
+        return int(v[0]), int(v[1]), int(v[2])
+    return int(v), int(v), int(v)
 
 
 def _np(t):
@@ -312,4 +320,88 @@ class Conv1d(object):
 
     def __call__(self, x):
         return conv1d(x, self.weight, self.bias, self.stride, self.padding,
+                      self.dilation, self.groups)
+
+
+def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    """3D 卷积（NCDHW；weight ``[Cout, Cin/g, kD, kH, kW]``）。
+
+    R52 / M2：用**已有 conv2d + 可微切片/cat** 组合实现，不新写内核：
+    沿 depth 维展开输出位置，每个 kD 切片委托给 conv2d 后相加。因此
+    CPU 支持全部 groups；CUDA 沿用 conv2d CUDA 路径（groups>1 仍按 conv.py
+    既有约束明确报错，不静默算错）。这是可用/可对拍的基线，不是最快实现；
+    需 CUDA 实测后才能标 verified-cuda。
+    """
+    x = _as_tensor(x)
+    w = _as_tensor(weight)
+    if len(x.shape) != 5 or len(w.shape) != 5:
+        raise ValueError("conv3d 期望 x=[N,C,D,H,W]、weight=[Cout,Cin/g,kD,kH,kW]，收到 %s / %s"
+                         % (x.shape, w.shape))
+    sd, sh, sw = _triple(stride)
+    pd, ph, pw = _triple(padding)
+    dd, dh, dw = _triple(dilation)
+    g = int(groups)
+    N, Cin, D, H, W = [int(v) for v in x.shape]
+    Cout, Cg, kD, kH, kW = [int(v) for v in w.shape]
+    if g <= 0 or Cin % g or Cout % g or Cg * g != Cin:
+        raise ValueError("groups=%d 与通道数不匹配（Cin=%d Cout=%d, 每组 %d 通道）"
+                         % (g, Cin, Cout, Cg))
+    OD = (D + 2 * pd - dd * (kD - 1) - 1) // sd + 1
+    OH = (H + 2 * ph - dh * (kH - 1) - 1) // sh + 1
+    OW = (W + 2 * pw - dw * (kW - 1) - 1) // sw + 1
+    if OD <= 0 or OH <= 0 or OW <= 0:
+        raise ValueError("conv3d 输出尺寸非正（OD=%d OH=%d OW=%d）。修法：减小 padding/dilation 或增大输入"
+                         % (OD, OH, OW))
+    xp = x
+    if pd:
+        z = Tensor(np.zeros((N, Cin, pd, H, W), np.float32), requires_grad=False)
+        if getattr(x, "device", "cpu") == "cuda":
+            z = z.to("cuda")
+        xp = T_cat([z, x, z], dim=2)
+    outs = []
+    for od in range(OD):
+        acc = None
+        for kd in range(kD):
+            z0 = od * sd + kd * dd
+            xsl = xp[:, :, z0, :, :]
+            wsl = w[:, :, kd, :, :]
+            y2 = conv2d(xsl, wsl, None, stride=(sh, sw), padding=(ph, pw),
+                        dilation=(dh, dw), groups=g)
+            acc = y2 if acc is None else acc + y2
+        outs.append(acc)
+    from . import nn_ops as _nn_ops
+    out = _nn_ops.stack(outs, dim=2)       # [N,Cout,OD,OH,OW]
+    if bias is not None:
+        out = out + _as_tensor(bias).reshape(1, Cout, 1, 1, 1)
+    return out
+
+
+def T_cat(xs, dim=0):
+    from . import cat as _cat
+    return _cat(xs, dim=dim)
+
+
+class Conv3d(object):
+    """最小 Conv3d 模块（NCDHW）；参数命名与 PyT 一致：weight/bias。"""
+
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
+                 dilation=1, groups=1, bias=True):
+        from . import nn as _nn
+        kd, kh, kw = _triple(kernel_size)
+        self.in_channels, self.out_channels = int(in_channels), int(out_channels)
+        self.kernel_size = (kd, kh, kw)
+        self.stride, self.padding, self.dilation, self.groups = stride, padding, dilation, int(groups)
+        g = int(groups)
+        fan_in = (self.in_channels // g) * kd * kh * kw
+        bound = 1.0 / np.sqrt(float(fan_in))
+        w = np.random.uniform(-bound, bound,
+                              (self.out_channels, self.in_channels // g, kd, kh, kw)).astype(np.float32)
+        self.weight = _nn.Parameter(w)
+        self.bias = _nn.Parameter(np.zeros(self.out_channels, np.float32)) if bias else None
+
+    def parameters(self):
+        return [p for p in (self.weight, self.bias) if p is not None]
+
+    def __call__(self, x):
+        return conv3d(x, self.weight, self.bias, self.stride, self.padding,
                       self.dilation, self.groups)

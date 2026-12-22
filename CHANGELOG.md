@@ -19,6 +19,7 @@
 - 发现 PyT 参考 `train_v3.py --amp fp32` 分支缺 `aux` 赋值（`UnboundLocalError`）；仅在 5090 参考副本修复后跑通 fp32 对照（生产走 fp16 不受影响）。
 - 报告：`docs/measurements/ROUND52_RTX5090_MAINLINE_20261222.md`。**1.0.38 尚未发布**（1.0.37 已含此 bug，是否发布待定）。
 - **M2 首批通用算子**：新增 `T.group_norm` / `T.nn.functional.group_norm` / `T.nn.GroupNorm`（`norms.py`，纯组合可微算子，PyT `F.group_norm` 语义：per-(N,G) 有偏方差、eps、可选 affine；2D–5D）。测试 `tests/test_group_norm.py` 7 passed（CPU 对拍 PyT：前向 ≤1e-5；x-grad vs native kernel max_abs≤1e-5/rel≤5e-4，vs 同公式 composite max_abs≤5e-5/rel≤2e-4；affine 参数梯度 ≤5e-4；错误形状）。**CUDA 未实测**（组合路径，需 GPU 验证后再标 verified-cuda）。新增 `docs/OP_PARITY_MATRIX.md` 起步矩阵。
+- **M2 第二个通用算子**：新增 `T.conv3d` / `T.nn.functional.conv3d` / `T.nn.Conv3d`（`conv.py`，沿 depth 展开用已有 `conv2d` + 可微 slice/stack 组合，支持 stride/padding/dilation 三元组、groups、bias）。测试 `tests/test_conv3d.py` 5 passed（CPU 对拍 PyTorch `F.conv3d`：前向/x/w/bias 梯度 ≤1e-5 rel；groups=1/2；bias 开关；模块对拍；错误形状）。**CUDA 未实测；非最优实现（循环 conv2d，后续 fused 优化）**。
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
