@@ -6335,6 +6335,11 @@ Conv1d = _conv_impl.Conv1d
 Conv3d = _conv_impl.Conv3d
 _NNModule.Conv3d = Conv3d
 functional.conv3d = conv3d
+from . import interp as _interp_impl                                  # noqa: E402
+interpolate = _interp_impl.interpolate
+Upsample = _interp_impl.Upsample
+functional.interpolate = interpolate
+_NNModule.Upsample = Upsample
 from . import loader as _loader_impl                                 # noqa: E402
 # 注意：data 已经是「数据规范化」模块，这里把加载 API **挂到同一个模块对象上**，
 # 绝不能覆盖它（之前用 SimpleNamespace 覆盖过一次，直接打挂了 12 个数据层测试）。
