@@ -43,6 +43,16 @@ _PLACEHOLDER_CFG = dict(
 )
 _SCALARS = (type(None), bool, int, float, str, bytes, bytearray)
 
+# Safety limits for the safe OBJ codec (R52/M1 hardening).  They bound
+# recursion/Nodes/allocation from corrupt or hostile archives, and also stop
+# users accidentally serialising giant trees through the JSON manifest path
+# (PKL mode remains available explicitly via allow_objects=True).
+_MAX_DEPTH = 64
+_MAX_NODES = 2_000_000
+_MAX_ARRAY_BYTES = 8 * 1024 ** 3       # single array: 8 GiB
+_MAX_BLOB_BYTES = 32 * 1024 ** 3       # all arrays: 32 GiB
+_MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+
 
 class TGArchiveError(ValueError):
     """Corrupt/unsupported TGArchive content (never includes unpickled data)."""
@@ -70,8 +80,15 @@ def _to_numpy(x):
     return np.array(x.detach().cpu().numpy(), copy=True)
 
 
-def _enc_value(x, active):
+def _enc_value(x, active, depth=0, counter=None):
     """Encode one safe object.  Raises TypeError for unsupported/cyclic input."""
+    if depth > _MAX_DEPTH:
+        raise ValueError("safe TG object 嵌套深度超过上限 %d（请改用 PKL/allow_objects=True）"
+                         % _MAX_DEPTH)
+    if counter is not None:
+        counter[0] += 1
+        if counter[0] > _MAX_NODES:
+            raise ValueError("safe TG object 节点数超过上限 %d" % _MAX_NODES)
     t = type(x)
     if t in _SCALARS:
         if t is bytearray:
@@ -91,6 +108,8 @@ def _enc_value(x, active):
         if arr.ndim:
             arr = np.ascontiguousarray(arr)
         n = int(arr.nbytes)
+        if n > _MAX_ARRAY_BYTES:
+            raise ValueError("safe TG array 过大：%d bytes > 上限 %d" % (n, _MAX_ARRAY_BYTES))
         return {"t": "array", "dtype": arr.dtype.str, "shape": shape,
                 "nbytes": n, "raw": arr.tobytes(order="C")}
     # containers: check cycles via active id set
@@ -100,20 +119,21 @@ def _enc_value(x, active):
     if t is dict:
         active.add(oid)
         try:
-            return {"t": "dict", "items": [[_enc_value(k, active), _enc_value(v, active)]
+            return {"t": "dict", "items": [[_enc_value(k, active, depth + 1, counter),
+                                            _enc_value(v, active, depth + 1, counter)]
                                           for k, v in x.items()]}
         finally:
             active.discard(oid)
     if t is list:
         active.add(oid)
         try:
-            return {"t": "list", "items": [_enc_value(v, active) for v in x]}
+            return {"t": "list", "items": [_enc_value(v, active, depth + 1, counter) for v in x]}
         finally:
             active.discard(oid)
     if t is tuple:
         active.add(oid)
         try:
-            return {"t": "tuple", "items": [_enc_value(v, active) for v in x]}
+            return {"t": "tuple", "items": [_enc_value(v, active, depth + 1, counter) for v in x]}
         finally:
             active.discard(oid)
     try:
@@ -121,7 +141,8 @@ def _enc_value(x, active):
         if t is OrderedDict:
             active.add(oid)
             try:
-                return {"t": "odict", "items": [[_enc_value(k, active), _enc_value(v, active)]
+                return {"t": "odict", "items": [[_enc_value(k, active, depth + 1, counter),
+                                                 _enc_value(v, active, depth + 1, counter)]
                                                 for k, v in x.items()]}
             finally:
                 active.discard(oid)
@@ -133,7 +154,7 @@ def _enc_value(x, active):
 
 def _encode_safe(obj):
     """Return (manifest_dict, blob_bytes).  No pickle is used."""
-    tree = _enc_value(obj, set())
+    tree = _enc_value(obj, set(), 0, [0])
     blob = bytearray()
 
     def freeze(node):
@@ -151,6 +172,8 @@ def _encode_safe(obj):
                 freeze(v)
 
     freeze(tree)
+    if len(blob) > _MAX_BLOB_BYTES:
+        raise ValueError("safe TG blob 总大小 %d > 上限 %d" % (len(blob), _MAX_BLOB_BYTES))
     manifest = {
         "format": "tg_archive/1", "mode": "safe", "requires_objects": False,
         "root": tree, "blob_len": len(blob),
@@ -158,7 +181,15 @@ def _encode_safe(obj):
     return manifest, bytes(blob)
 
 
-def _dec_value(node, blob, memo):
+def _dec_value(node, blob, memo, depth=0, counter=None):
+    if depth > _MAX_DEPTH:
+        raise TGArchiveError("OBJ 嵌套深度超过上限 %d" % _MAX_DEPTH)
+    if counter is not None:
+        counter[0] += 1
+        if counter[0] > _MAX_NODES:
+            raise TGArchiveError("OBJ 节点数超过上限 %d" % _MAX_NODES)
+    if not isinstance(node, dict) or "t" not in node:
+        raise TGArchiveError("malformed OBJ node")
     typ = node["t"]
     if typ == "scalar":
         return node["v"]
@@ -169,21 +200,31 @@ def _dec_value(node, blob, memo):
     if typ == "array":
         off, nb = int(node["off"]), int(node["nbytes"])
         shape = tuple(int(s) for s in node["shape"])
+        if nb < 0 or nb > _MAX_ARRAY_BYTES:
+            raise TGArchiveError("OBJ array size out of bounds: %d" % nb)
         if off < 0 or nb < 0 or off + nb > len(blob):
             raise TGArchiveError("OBJ array out of bounds")
-        if nb != int(np.prod(shape, dtype=np.int64)) * np.dtype(node["dtype"]).itemsize:
+        if len(shape) > 16 or any(s < 0 for s in shape):
+            raise TGArchiveError("OBJ array shape invalid")
+        prod = 1
+        for s in shape:
+            prod *= s
+            if prod * max(1, np.dtype(node["dtype"]).itemsize) > _MAX_ARRAY_BYTES:
+                raise TGArchiveError("OBJ array shape too large")
+        if nb != prod * np.dtype(node["dtype"]).itemsize:
             raise TGArchiveError("OBJ array byte length mismatch")
         arr = np.frombuffer(blob, dtype=np.dtype(node["dtype"]), count=nb // np.dtype(node["dtype"]).itemsize,
                             offset=off).reshape(shape).copy()
         return arr
     if typ in ("list", "tuple"):
-        vals = [_dec_value(ch, blob, memo) for ch in node["items"]]
+        vals = [_dec_value(ch, blob, memo, depth + 1, counter) for ch in node["items"]]
         return vals if typ == "list" else tuple(vals)
     if typ in ("dict", "odict"):
         from collections import OrderedDict
         d = OrderedDict() if typ == "odict" else {}
         for k, v in node["items"]:
-            d[_dec_value(k, blob, memo)] = _dec_value(v, blob, memo)
+            d[_dec_value(k, blob, memo, depth + 1, counter)] = _dec_value(
+                v, blob, memo, depth + 1, counter)
         return d
     raise TGArchiveError("unknown OBJ node type %r" % (typ,))
 
@@ -195,7 +236,7 @@ def _decode_safe(payload):
         raise TGArchiveError("truncated OBJ payload")
     (jlen,) = _HDR.unpack_from(payload, len(_OBJ_MAGIC))
     js = len(_OBJ_MAGIC) + _HDR.size
-    if jlen > 64 * 1024 * 1024 or js + jlen > len(payload):
+    if jlen > _MAX_MANIFEST_BYTES or js + jlen > len(payload):
         raise TGArchiveError("OBJ manifest length out of bounds")
     try:
         manifest = json.loads(payload[js:js + jlen].decode("utf-8"))
@@ -206,7 +247,13 @@ def _decode_safe(payload):
         raise TGArchiveError("unsupported OBJ manifest")
     if int(manifest.get("blob_len", -1)) != len(blob):
         raise TGArchiveError("OBJ blob length mismatch")
-    return _dec_value(manifest["root"], blob, {}), manifest
+    try:
+        return _dec_value(manifest["root"], blob, {}, 0, [0]), manifest
+    except TGArchiveError:
+        raise
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise TGArchiveError("malformed OBJ manifest: %s: %s"
+                             % (type(exc).__name__, str(exc)[:160]))
 
 
 def _kind_of(obj):
@@ -261,8 +308,11 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None):
                    "python": sys.version.split()[0], "pickle_protocol": pickle.HIGHEST_PROTOCOL}
             extras = [(tg4.SEC_PICKLE, pkl)]
         else:
-            payload = _OBJ_MAGIC + _HDR.pack(len(json.dumps(manifest, ensure_ascii=False).encode("utf-8"))) \
-                + json.dumps(manifest, ensure_ascii=False).encode("utf-8") + blob
+            js_bytes = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+            if len(js_bytes) > _MAX_MANIFEST_BYTES:
+                raise ValueError("safe TG manifest 过大：%d > 上限 %d"
+                                 % (len(js_bytes), _MAX_MANIFEST_BYTES))
+            payload = _OBJ_MAGIC + _HDR.pack(len(js_bytes)) + js_bytes + blob
             arc = {"kind": "tg_archive", "schema": 1, "mode": "safe",
                    "requires_objects": False, "kind_hint": _kind_of(obj), "metadata": meta}
             extras = [(tg4.SEC_OBJ, payload)]
