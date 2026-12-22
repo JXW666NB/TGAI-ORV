@@ -6340,6 +6340,14 @@ logsumexp = _indexing_impl.logsumexp
 softmax = _indexing_impl.softmax
 log_softmax = _indexing_impl.log_softmax
 argmin = _indexing_impl.argmin
+nonzero = _indexing_impl.nonzero
+unique = _indexing_impl.unique
+scatter_add = _indexing_impl.scatter_add
+scatter = _indexing_impl.scatter
+index_put = _indexing_impl.index_put
+prod = _indexing_impl.prod
+amax = _indexing_impl.amax
+amin = _indexing_impl.amin
 from . import conv as _conv_impl                                       # noqa: E402
 conv2d = _conv_impl.conv2d
 conv1d = _conv_impl.conv1d

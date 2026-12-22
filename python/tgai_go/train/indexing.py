@@ -21,7 +21,9 @@ from . import Tensor, _as_tensor, _cuda
 __all__ = ["index_select", "gather_flat", "scatter_flat",
            "argsort", "sort", "gather", "masked_select", "split", "chunk",
            "narrow", "cumsum", "argmax", "flip",
-           "logsumexp", "softmax", "log_softmax", "argmin"]
+           "logsumexp", "softmax", "log_softmax", "argmin",
+           "nonzero", "unique", "scatter_add", "scatter", "index_put",
+           "prod", "amax", "amin"]
 
 
 def _is_cuda(t):
@@ -587,3 +589,295 @@ def argmin(input, dim=None, keepdim=False):
     if keepdim:
         r = np.expand_dims(r, axis=d)
     return Tensor(np.ascontiguousarray(r.astype(np.int64)), dtype=_int64_dtype())
+
+
+def nonzero(input, as_tuple=False):
+    """torch.nonzero 语义：[N, ndim] int64 或 as_tuple=True 时每维一个 1D int64 tensor。"""
+    a = _as_np(input)
+    nz = np.nonzero(a != 0)
+    if as_tuple:
+        return tuple(Tensor(np.ascontiguousarray(nz[d].astype(np.int64)), dtype=_int64_dtype())
+                     for d in range(a.ndim))
+    out = np.stack([nz[d] for d in range(a.ndim)], axis=1).astype(np.int64) if a.ndim else np.zeros((0, 0), np.int64)
+    return Tensor(np.ascontiguousarray(out), dtype=_int64_dtype())
+
+
+def unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None):
+    """torch.unique 语义（1-D 或按 dim；sorted=True 升序；返回唯一值/可选的 inverse/counts）。"""
+    a = _as_np(input)
+    if dim is None:
+        flat = a.reshape(-1)
+        vals = np.unique(flat)
+        if not sorted:
+            # torch sorted=False 未定义顺序；这里返回首次出现顺序
+            seen = []
+            for v in flat:
+                if not any(v == s for s in seen):
+                    seen.append(v)
+            vals = np.asarray(seen, dtype=a.dtype)
+        inv = np.searchsorted(vals, flat).astype(np.int64) if sorted else None
+        if not sorted:
+            inv = np.array([int(np.where(vals == v)[0][0]) for v in flat], np.int64)
+        counts = None
+        if return_counts:
+            if sorted:
+                counts = np.bincount(inv, minlength=len(vals)).astype(np.int64)
+            else:
+                counts = np.array([int(np.sum(flat == v)) for v in vals], np.int64)
+        res = [Tensor(np.ascontiguousarray(vals.astype(np.float32) if np.issubdtype(vals.dtype, np.floating) else vals))]
+        # keep original dtype for integer/float in ORV
+        if return_inverse:
+            res.append(Tensor(np.ascontiguousarray(inv), dtype=_int64_dtype()))
+        if return_counts:
+            res.append(Tensor(np.ascontiguousarray(counts), dtype=_int64_dtype()))
+        return tuple(res) if (return_inverse or return_counts) else res[0]
+    raise NotImplementedError("unique(dim=...) 暂未实现")
+
+
+def scatter_add(input, dim, index, src):
+    """torch.scatter_add 语义（不原地；沿 dim 把 src 加到 input 的 index 位置）。
+
+    CPU host reference；input/src 可为 Tensor，index 为整型 Tensor/ndarray。
+    返回新 Tensor；对 input/src 的梯度按 gather/scatter-add 对偶处理（浮点）。
+    """
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t).copy()
+    d = _norm_dim(dim, a.ndim, "dim")
+    idx = np.asarray(_as_np(index), np.int64)
+    s = _as_tensor(src)
+    sv = _np_of(s).astype(np.float32)
+    if idx.ndim != a.ndim or idx.shape != sv.shape:
+        raise ValueError("scatter_add: index 形状 %s 与 src %s 需为同维同形" % (idx.shape, sv.shape))
+    n = a.shape[d]
+    if idx.size and (int(idx.min()) < 0 or int(idx.max()) >= n):
+        raise IndexError("scatter_add index 越界 [0,%d)" % n)
+    out_np = a.copy()
+    # 用 numpy index 写回：按输出坐标的 (ctr) 逐元素累加
+    for ctr in np.ndindex(idx.shape):
+        coords = list(ctr)
+        coords[d] = int(idx[ctr])
+        out_np[tuple(coords)] += sv[ctr]
+    need = bool(getattr(t, "requires_grad", False)) or bool(getattr(s, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(out_np.astype(np.float32)), requires_grad=need,
+                 _parents=(t, s))
+
+    def bw(g, grads):
+        gg = np.asarray(g, np.float32)
+        # d/d input = g；d/d src = gather g along index
+        if getattr(t, "requires_grad", False):
+            old = grads.get(id(t)); grads[id(t)] = gg if old is None else old + gg
+        if getattr(s, "requires_grad", False):
+            gs = np.zeros_like(sv)
+            for ctr in np.ndindex(idx.shape):
+                coords = list(ctr); coords[d] = int(idx[ctr])
+                gs[ctr] += gg[tuple(coords)]
+            old = grads.get(id(s)); grads[id(s)] = gs if old is None else old + gs
+
+    out._backward = bw
+    return out
+
+
+def scatter(input, dim, index, src, reduce=None):
+    """torch.scatter 语义（不原地；reduce=None 覆盖 / 'add' 累加 / 'multiply'）。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t).copy()
+    d = _norm_dim(dim, a.ndim, "dim")
+    idx = np.asarray(_as_np(index), np.int64)
+    s = _as_tensor(src)
+    sv = _np_of(s).astype(np.float32)
+    if idx.ndim != a.ndim or idx.shape != sv.shape:
+        raise ValueError("scatter: index 形状 %s 与 src %s 需同维同形" % (idx.shape, sv.shape))
+    n = a.shape[d]
+    if idx.size and (int(idx.min()) < 0 or int(idx.max()) >= n):
+        raise IndexError("scatter index 越界 [0,%d)" % n)
+    out_np = a.copy()
+    if reduce is None:
+        for ctr in np.ndindex(idx.shape):
+            coords = list(ctr); coords[d] = int(idx[ctr])
+            out_np[tuple(coords)] = sv[ctr]
+    elif reduce == "add":
+        for ctr in np.ndindex(idx.shape):
+            coords = list(ctr); coords[d] = int(idx[ctr])
+            out_np[tuple(coords)] += sv[ctr]
+    elif reduce in ("multiply", "mul"):
+        for ctr in np.ndindex(idx.shape):
+            coords = list(ctr); coords[d] = int(idx[ctr])
+            out_np[tuple(coords)] *= sv[ctr]
+    else:
+        raise ValueError("scatter reduce 只支持 None/'add'/'multiply'")
+    need = bool(getattr(t, "requires_grad", False)) or bool(getattr(s, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(out_np.astype(np.float32)), requires_grad=need,
+                 _parents=(t, s))
+    # 简化反向：validate-only for now? implement only scatter-add like above for 'add'
+    def bw(g, grads):
+        gg = np.asarray(g, np.float32)
+        if reduce in ("add",):
+            if getattr(t, "requires_grad", False):
+                old = grads.get(id(t)); grads[id(t)] = gg if old is None else old + gg
+            if getattr(s, "requires_grad", False):
+                gs = np.zeros_like(sv)
+                for ctr in np.ndindex(idx.shape):
+                    coords = list(ctr); coords[d] = int(idx[ctr])
+                    gs[ctr] += gg[tuple(coords)]
+                old = grads.get(id(s)); grads[id(s)] = gs if old is None else old + gs
+        elif reduce is None:
+            if getattr(s, "requires_grad", False):
+                gs = np.zeros_like(sv)
+                for ctr in np.ndindex(idx.shape):
+                    coords = list(ctr); coords[d] = int(idx[ctr])
+                    gs[ctr] = gg[tuple(coords)]
+                old = grads.get(id(s)); grads[id(s)] = gs if old is None else old + gs
+            if getattr(t, "requires_grad", False):
+                # 覆盖位置对 input 梯度为 0，其余为 gg
+                dt = gg.copy()
+                for ctr in np.ndindex(idx.shape):
+                    coords = list(ctr); coords[d] = int(idx[ctr])
+                    dt[tuple(coords)] = 0.0
+                old = grads.get(id(t)); grads[id(t)] = dt if old is None else old + dt
+
+    out._backward = bw
+    return out
+
+
+def index_put(input, indices, values, accumulate=False):
+    """torch.index_put 语义（不原地；indices 为按维索引序列，从 0 开始广播）。
+
+    CPU host reference：支持 int 索引序列；accumulate=True 为 +=。
+    """
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t).astype(np.float32).copy()
+    v = _as_tensor(values)
+    vv = _np_of(v).reshape(-1).astype(np.float32) if not isinstance(values, (int, float, np.number)) \
+        else np.asarray(values, np.float32)
+    idx_tuple = []
+    for ix in indices:
+        ix = ix.to_numpy() if isinstance(ix, Tensor) else np.asarray(ix)
+        idx_tuple.append(np.asarray(ix, np.int64))
+    if len(idx_tuple) == 0:
+        raise ValueError("index_put: indices 不能为空")
+    target_shape = np.broadcast_shapes(*[ix.shape for ix in idx_tuple])
+    if accumulate:
+        np.add.at(a, tuple(np.broadcast_to(ix, target_shape) for ix in idx_tuple), vv)
+    else:
+        a[tuple(np.broadcast_to(ix, target_shape) for ix in idx_tuple)] = \
+            vv if vv.ndim == 0 else np.broadcast_to(vv.reshape(target_shape), target_shape)
+    need = bool(getattr(t, "requires_grad", False)) or bool(getattr(v, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(a), requires_grad=need, _parents=(t, v))
+    if getattr(t, "requires_grad", False):
+        def bw(g, grads):
+            gg = np.asarray(g, np.float32)
+            old = grads.get(id(t)); grads[id(t)] = gg if old is None else old + gg
+        out._backward = bw
+    return out
+
+
+def prod(input, dim=None, keepdim=False):
+    """torch.prod 语义（沿 dim 或全部；float 可微）。x=0 处用排除自身乘积比直接公式更稳，按 torch 梯度 = prod/x（0 处按定义 0 或 1 个零的 torch 反传）。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t).astype(np.float64)
+    if dim is None:
+        res = float(np.prod(a))
+        need = bool(getattr(t, "requires_grad", False))
+        out = Tensor(np.asarray(res, np.float32), requires_grad=need, _parents=(t,))
+        if need:
+            def bw(g, grads):
+                gg = float(np.asarray(g, np.float64).reshape(-1)[0])
+                # 逐元素乘积排除自身：用前缀/后缀累积（避免除零）
+                flat = a.reshape(-1); n = flat.size
+                pre = np.ones(n); suf = np.ones(n)
+                for i in range(1, n): pre[i] = pre[i - 1] * flat[i - 1]
+                for i in range(n - 2, -1, -1): suf[i] = suf[i + 1] * flat[i + 1]
+                dx = (pre * suf).reshape(a.shape) * gg
+                old = grads.get(id(t)); grads[id(t)] = dx.astype(np.float32) if old is None else old + dx.astype(np.float32)
+            out._backward = bw
+        return out
+    d = _norm_dim(dim, a.ndim, "dim")
+    res = np.prod(a, axis=d, keepdims=keepdim)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(res.astype(np.float32)), requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float64)
+            ad = np.expand_dims(a, d) if keepdim else a
+            # 排除自身：逐轴前缀/后缀
+            ax = d
+            n = a.shape[ax]
+            pre = np.ones_like(a); suf = np.ones_like(a)
+            for i in range(1, n):
+                pre[tuple(slice(None) if x != ax else i for x in range(a.ndim))] = \
+                    pre[tuple(slice(None) if x != ax else i - 1 for x in range(a.ndim))] * \
+                    a[tuple(slice(None) if x != ax else i - 1 for x in range(a.ndim))]
+            for i in range(n - 2, -1, -1):
+                suf[tuple(slice(None) if x != ax else i for x in range(a.ndim))] = \
+                    suf[tuple(slice(None) if x != ax else i + 1 for x in range(a.ndim))] * \
+                    a[tuple(slice(None) if x != ax else i + 1 for x in range(a.ndim))]
+            gge = np.expand_dims(g, d) if not keepdim else g
+            dx = (pre * suf) * gge
+            old = grads.get(id(t)); grads[id(t)] = dx.astype(np.float32) if old is None else old + dx.astype(np.float32)
+        out._backward = bw
+    return out
+
+
+def amax(input, dim=None, keepdim=False):
+    """torch.amax 语义（沿 dim/全部；与 max 不同：不返回索引）。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    if dim is None:
+        res = np.max(a)
+        need = bool(getattr(t, "requires_grad", False))
+        out = Tensor(np.asarray(res, np.float32), requires_grad=need, _parents=(t,))
+    else:
+        d = _norm_dim(dim, a.ndim, "dim")
+        res = np.max(a, axis=d, keepdims=keepdim)
+        need = bool(getattr(t, "requires_grad", False))
+        out = Tensor(np.ascontiguousarray(res.astype(np.float32)), requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float32)
+            # 梯度在第一个最大值位置（torch 语义）
+            if dim is None:
+                idx = np.unravel_index(int(np.argmax(a)), a.shape)
+                dx = np.zeros_like(a, np.float32); dx[idx] = gg.reshape(-1)[0]
+            else:
+                dx = np.zeros_like(a, np.float32)
+                idx = np.expand_dims(np.argmax(a, axis=d), d)
+                gge = gg if keepdim else np.expand_dims(gg, d)
+                np.put_along_axis(dx, idx, np.asarray(gge, np.float32), axis=d)
+            old = grads.get(id(t)); grads[id(t)] = dx if old is None else old + dx
+        out._backward = bw
+    return out if dim is None else out
+
+
+def amin(input, dim=None, keepdim=False):
+    """torch.amin 语义（不返回索引）。"""
+    t = _as_tensor(input)
+    _require_not_cuda(t)
+    a = _np_of(t)
+    if dim is None:
+        res = np.min(a)
+        need = bool(getattr(t, "requires_grad", False))
+        out = Tensor(np.asarray(res, np.float32), requires_grad=need, _parents=(t,))
+    else:
+        d = _norm_dim(dim, a.ndim, "dim")
+        res = np.min(a, axis=d, keepdims=keepdim)
+        need = bool(getattr(t, "requires_grad", False))
+        out = Tensor(np.ascontiguousarray(res.astype(np.float32)), requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float32)
+            if dim is None:
+                idx = np.unravel_index(int(np.argmin(a)), a.shape)
+                dx = np.zeros_like(a, np.float32); dx[idx] = gg.reshape(-1)[0]
+            else:
+                dx = np.zeros_like(a, np.float32)
+                idx = np.expand_dims(np.argmin(a, axis=d), d)
+                gge = gg if keepdim else np.expand_dims(gg, d)
+                np.put_along_axis(dx, idx, np.asarray(gge, np.float32), axis=d)
+            old = grads.get(id(t)); grads[id(t)] = dx if old is None else old + dx
+        out._backward = bw
+    return out
