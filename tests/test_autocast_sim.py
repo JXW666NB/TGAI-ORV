@@ -136,3 +136,41 @@ def test_autocast_mlp_tensor_forward_backward_matches_rounded_reference():
     np.testing.assert_allclose(y32.data, yref32.numpy(), rtol=1e-5, atol=1e-5)
     with pytest.raises(ValueError):
         T.autocast_mlp_tensor(ho2, a2, b2, T.tensor(np.zeros((D + 1, FF), np.float32)))
+
+
+@pytest.mark.parametrize("dt", ["fp16", "bf16"])
+def test_matmul_operator_consumes_autocast_policy_scope(dt):
+    """Autocast policy scope now drives real ORV `@` on CPU: outside=fp32 exact,
+    inside fp16/bf16 → rounded-operand matmul + autograd; nesting restores."""
+    rng = np.random.default_rng(5)
+    a = rng.normal(0, 1, (5, 4)).astype(np.float32)
+    b = rng.normal(0, 1, (4, 3)).astype(np.float32)
+    ta = T.tensor(a.copy(), requires_grad=True); tb = T.tensor(b.copy(), requires_grad=True)
+    y0 = ta @ tb
+    np.testing.assert_allclose(y0.data, a @ b, rtol=1e-6, atol=1e-6)
+    (y0 * y0).sum().backward()
+    g0a = ta.grad.copy(); g0b = tb.grad.copy()
+    ta.grad = None; tb.grad = None
+    with T.autocast_policy(dtype=dt):
+        y1 = ta @ tb
+        (y1 * y1).sum().backward()
+    al = T.autocast_cast(a, dtype=dt); bl = T.autocast_cast(b, dtype=dt)
+    yref = al @ bl; g = 2.0 * yref
+    np.testing.assert_allclose(y1.data, yref, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ta.grad, g @ bl.T, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(tb.grad, al.T @ g, rtol=1e-5, atol=1e-5)
+    # fp16/bf16 value differs from fp32 (sanity that rounding actually applied)
+    assert _rel(y1.data, y0.data) > 0
+    # after leaving scope: back to exact fp32
+    ta.grad = None; tb.grad = None
+    y2 = ta @ tb
+    np.testing.assert_allclose(y2.data, a @ b, rtol=1e-6, atol=1e-6)
+    # nested bf16 inside fp16 scope works
+    with T.autocast_policy(dtype="fp16"):
+        with T.autocast_policy(dtype="bf16"):
+            yn = ta @ tb
+        np.testing.assert_allclose(yn.data, T.autocast_cast(a, "bf16") @ T.autocast_cast(b, "bf16"),
+                                   rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose((ta @ tb).data,
+                                   T.autocast_cast(a, "fp16") @ T.autocast_cast(b, "fp16"),
+                                   rtol=1e-6, atol=1e-6)

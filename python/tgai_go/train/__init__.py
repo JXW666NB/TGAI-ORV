@@ -1086,6 +1086,13 @@ class Tensor:
             if self.device != "cuda" or other.device != "cuda":
                 raise RuntimeError("matmul 不能混用 CPU 和 CUDA 张量" + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
             return self._matmul_cuda(other)
+        # CPU host autocast 策略（R92）：T.autocast_policy(dtype="fp16"/"bf16") 作用域内，
+        # 2D×2D matmul 走 autocast_matmul_tensor（操作数舍入到低精、fp32 累加/输出、ORV autograd）。
+        # 默认无 policy 作用域 → 原 fp32 路径，行为逐位不变。
+        _ac_dt = _amp_api.autocast_dtype_for("matmul")
+        if _ac_dt != "fp32" and self.ndim == 2 and other.ndim == 2:
+            from .autocast_cpu import autocast_matmul_tensor
+            return autocast_matmul_tensor(self, other, dtype=_ac_dt)
         rg = self.requires_grad or other.requires_grad
         if self.ndim == 2 and other.ndim == 2:
             out = Tensor(self.data @ other.data, requires_grad=rg, _parents=(self, other))
