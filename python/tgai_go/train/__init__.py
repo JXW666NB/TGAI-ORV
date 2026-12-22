@@ -6351,6 +6351,8 @@ from . import mla as _mla_impl                                       # noqa: E40
 MLA = _mla_impl.MLA
 from . import linear_attn as _la_impl                               # noqa: E402
 gated_delta_attention = _la_impl.gated_delta_attention
+from . import ssm as _ssm_impl                                       # noqa: E402
+selective_ssm = _ssm_impl.selective_ssm
 from . import process_group as _pg_impl                              # noqa: E402
 ProcessGroup = _pg_impl.ProcessGroup
 ThreadedProcessGroup = _pg_impl.ThreadedProcessGroup
