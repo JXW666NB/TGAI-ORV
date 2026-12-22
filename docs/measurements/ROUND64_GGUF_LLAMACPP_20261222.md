@@ -1,0 +1,32 @@
+# R64 V100 — TG4→GGUF 写出：真实 llama.cpp 加载/生成验证
+
+> 目标：验证 `tg_export_gguf` 写出的 GGUF v3 不只是自家 GGUFReader 能读，而是被 llama.cpp 真正加载。
+> 环境：V100-PCIE-32GB（空闲），`D:\llama-cpp-cuda\llama-cli.exe` / `llama-tokenize.exe`；ORV `D:\orv_r58\python`。
+
+## 模型
+
+dense llama 小模型：D=32, L=2, NH=4, KV=2, head_dim=8, FF=64, vocab=64, max_seq=128；
+随机权重（仅验证加载/结构化，不评价生成质量）；ASCII 词表 `<pad>,<unk>,<bos>,<eos>` + 60 个字母数字；
+21 个 tensor，F32，GGUF bytes=93792（补 pre 字段后）。
+
+## 结果
+
+1. `llama-tokenize.exe -m tiny_llama_ascii.gguf -p abc` → **RC=0**：
+   - token ids：`a→4`, `b→5`, `c→6`，与 TG4 词表顺序一致；
+   - 初次无 `tokenizer.ggml.pre` 时有 warning “missing pre-tokenizer type, using 'default'”；
+     写入 `tokenizer.ggml.pre = "default"`（qwen2/qwen3 → "qwen2"）后该 warning 消失。
+2. `llama-cli.exe -m tiny_llama_ascii.gguf -p abc -n 4 -c 32 -t 2 --no-warmup --no-conversation --single-turn`
+   （stdin=DEVNULL）→ 成功退出并生成 4 token（随机权重输出如 `L4Qj` / `gslf`），
+   日志采样 `Prompt: 1011.6 t/s | Generation: 2392.3 t/s`。
+   - 注：第一次用 `-no-cnv --simple-io` 时进入交互 prompt 循环（非 GGUF 错误）；改成
+     `--no-conversation --single-turn` 后正常单轮退出。
+
+## 仍存在的 llama.cpp 警告（如实记录）
+
+- `model vocab missing newline token, using special_pad_id instead`：构建的 ASCII 测试词表不含换行 token，
+  不是 writer 的格式错误；真实 Qwen/llama 词表含换行 token。
+- `llama-tokenize` 里出现 `llama_context: n_ctx_seq (512) > n_ctx_train (0)`：llama-tokenize 的
+  context 视图下 n_ctx_train 报 0；自家 GGUFReader 正确读到 `context_length=128`。尚未定位/未修复。
+- Qwen2/Qwen3 的 `tokenizer.ggml.pre="qwen2"` 与 merges 尚未在 llama.cpp 实测；本轮只验证 llama arch、
+  空 merges 的 ASCII 词表。
+- 仅 F32；无 F16/量化。
