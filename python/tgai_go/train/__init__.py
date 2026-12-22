@@ -6592,3 +6592,5 @@ from .tg_archive import tg_save, tg_load, tg_inspect  # noqa: E402,F401
 # R52 / M1: TG4 → safetensors / dense HF directory export bridge
 from .tg_bridge import (tg_export_safetensors, tg_export_hf_dir, tg_export_gguf,  # noqa: E402,F401
                         orv_to_hf_name)
+# R79 / M2: group-limited MoE routing helper
+from .moe_routing import group_limited_topk  # noqa: E402,F401

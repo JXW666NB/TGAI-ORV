@@ -55,6 +55,7 @@
 - **M2 MoE 通用 E/top-k parity**：`tests/test_moe_generic_routing.py` **6 passed** —— E=5/K=3、3/1、7/4、4/2、6/2；softmax/sigmoid/softmax_topk；n_shared=0/1；前向 + x/router/专家/共享专家梯度 vs torch 参考 ≤5e-5。**仅 CPU 小形状；未做 group-limited routing / sorted-vs-mask / V100 大 E。**
 - **M2 AdaLN-Zero 调制层**：`T.nn.AdaLNZero` + `T.apply_adaln_gate`（zero_init 时 gate=0、mod=LN(x)；`mod=LN(x)*(1+scale)+shift`；cond 支持广播）；CPU `tests/test_adaln_zero.py` 2 passed（前向+全梯度 ≤5e-5）；V100 fwd 1.98e-7、gate 8.48e-8、全梯度 8.6e-8–1.8e-7。**纯组合；无完整 DiT block/2D adaLN；未接训练。**
 - **M2 通用 MoE E/top-k V100 CUDA parity**：E=5/K=3 softmax、E=4/K=2+sigmoid+shared、E=7/K=4 softmax_topk、E=6/K=2+shared；fwd/xgrad/router grad/专家 wgrad 均 **1e-7–8.2e-7**（`v100_gpu_verify_moe_generic.py`）。仍仅小形状；group-limited routing / sorted-vs-mask 未做。
+- **M2 group-limited MoE routing helper**：`T.group_limited_topk(logits,top_k,n_groups,topk_groups,score="max"|"top2sum"|"mean")`（`moe_routing.py`；返回 idx + 组外 -inf 的 masked_logits；平局小下标；`top_k ≤ topk_groups*(E/n_groups)` 校验）；`tests/test_moe_group_limited_routing.py` **6 passed**（torch 参考）。**纯 numpy 索引 helper；未接 T.nn.MoE；仅 CPU。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。
