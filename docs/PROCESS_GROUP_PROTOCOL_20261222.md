@@ -34,3 +34,21 @@
 - **未接入**现有 `dist.DataParallel`，也未实现 FSDP/ZeRO、TP、PP、CP/Ring、EP 的层。
 - 后续：把 host/NCCL DP 包装成同一 ProcessGroup 实现，补 2 进程 CPU 测试；再加 ZeRO/TP/PP 的
   `ProcessGroup` 消费者和 same-math 验收。
+
+## R62 追加：张量并行 column/row linear 参考（`parallel_linear.py`）
+
+在 `ThreadedProcessGroup` 上实现两套 TP 线性层前后向数学（numpy；未接 ORV autograd）：
+
+| 函数 | 语义 |
+|---|---|
+| `column_parallel_linear(x,W,b,group)` | W 按输出维切分；本地 `x@W_r.T (+b_r)` |
+| `column_parallel_backward(x,W,g_local,group)` | `grad_x = all_reduce(g_r@W_r, sum)`；本地 `grad_W_r=g_r.T@x`、`grad_b_r=sum(g_r)` |
+| `row_parallel_linear(x_local,W_local,b,group)` | `y=all_reduce(x_r@W_r.T,sum)+b`（bias 各 rank 复制） |
+| `row_parallel_backward(x_local,W_local,g,group)` | 本地 `grad_x_r=g@W_r`、`grad_W_r=g.T@x_r`；`grad_b` 仅 rank0 返回 |
+
+`tests/test_parallel_linear.py` **7 passed**：world=1/2/4 的 column forward+backward、
+row forward+backward 与完整线性层 same-math（输出 / grad_x / grad_W / grad_b，≤1e-5 rel）；
+不整除/最后一维不匹配明确报错。
+
+**边界**：线程模拟、numpy 参考；未接 ORV 张量/autograd、无真实多进程/多卡/NCCL 实测；
+TP 只覆盖单个 linear 的数学，不含 sequence parallel / vocab parallel / 通信重叠。
