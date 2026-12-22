@@ -6495,6 +6495,9 @@ column_parallel_backward = _tp_impl.column_parallel_backward
 row_parallel_linear = _tp_impl.row_parallel_linear
 row_parallel_backward = _tp_impl.row_parallel_backward
 run_multiprocess_tp_selftest = _tp_impl.run_multiprocess_tp_selftest
+column_parallel_linear_tensor = _tp_impl.column_parallel_linear_tensor
+row_parallel_linear_tensor = _tp_impl.row_parallel_linear_tensor
+run_multiprocess_tp_train_selftest = _tp_impl.run_multiprocess_tp_train_selftest
 from . import zero1 as _zero1_impl                                  # noqa: E402
 zero1_adam_step = _zero1_impl.zero1_adam_step
 run_multiprocess_zero1_selftest = _zero1_impl.run_multiprocess_zero1_selftest
