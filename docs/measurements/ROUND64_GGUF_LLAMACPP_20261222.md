@@ -44,3 +44,16 @@ dense llama 小模型：D=32, L=2, NH=4, KV=2, head_dim=8, FF=64, vocab=64, max_
   （`tests/test_tg_gguf_export.py` 3 passed）。
 - 实测仍有 1 条 `W load` 警告（同为测试词表缺 newline token）；未用真实 Qwen 词表/merges。
 - V100 上仍在 `D:\orv_r58` 测试包，未改 V100 已安装的旧 tgai_go。
+
+## R66 追加：F16 混合精度 GGUF（norm/bias 保 F32）
+
+- `tg_export_gguf(..., dtype="f16")`：**norm 权重 + 所有 `.bias` 保持 F32，其余 tensor F16**
+  （`general.file_type=1`；tensor 按各自 ggml type 0/1 写）。
+- 第一次「全部转 F16」的版本：`llama-tokenize` RC=0，但 `llama-cli` CUDA 崩在
+  `ggml-cuda/binbcast.cu:293 GGML_ASSERT(nb10 % sizeof(src1_t) == 0)`；改为上述混合精度后：
+  - `llama-tokenize` **RC=0**；
+  - `llama-cli ... -p abc -n 4 --no-conversation --single-turn` **RC=0、Exiting、无 error/assert**，
+    生成 4 token（random weights），`Prompt ~972 t/s | Generation ~2224 t/s`。
+- GGUF bytes：F32 93,792 → F16 混合 48,736（约 0.52×）；`tests/test_tg_gguf_export.py` **4 passed**
+  （混合类型 roundtrip：norm/bias 按 F32、其余按 F16 与 load_tg 值逐元素相等）。
+- 仍只验证 tiny llama arch；Qwen2/3 的 F16 未实加载；无量化。

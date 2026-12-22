@@ -300,7 +300,7 @@ def _gguf_tensor_name(hf_name):
     return ("blk.%s.%s" % (i, t)) if t else None
 
 
-def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None,
+def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None, dtype="f32",
                    pad_id=None, bos_id=None, eos_id=None, unk_id=None):
     """Export dense TG4 (Llama/Qwen2/Qwen3) to a GGUF v3 file (F32 tensors).
 
@@ -308,9 +308,12 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None,
     Tensor names follow llama.cpp (token_embd / blk.i.attn_q / ffn_gate / ...);
     weights come from checkpoints.load_tg (already RoPE-layout depermuted).
     Tokenizer metadata: tokens + merges (if present) + special ids; basic GPT-2
-    BPE model tag.  F32 only (no quantisation/F16); not yet verified with
-    llama.cpp inference — roundtrip is verified with tools/gguf_to_tg.py reader.
+    BPE model tag.  dtype: "f32" (ggml type 0) or "f16" (ggml type 1); no
+    quantisation.  Roundtrip verified with tools/gguf_to_tg.py reader and
+    llama.cpp (llama-tokenize/llama-cli).
     """
+    if dtype not in ("f32", "f16"):
+        raise ValueError("tg_export_gguf dtype 只支持 'f32'/'f16'，收到 %r" % (dtype,))
     r = tg4.TG4(tg_path)
     try:
         h = r.header
@@ -351,6 +354,15 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None,
         if not np.array_equal(tensors["output.weight"], tensors["token_embd.weight"]):
             raise C.CheckpointError("tie_embeddings=True 但 lm_head 与 embedding 不一致")
         tensors.pop("output.weight")
+    if dtype == "f16":
+        # llama.cpp's usual "mostly F16" convention: norms and biases stay F32
+        # (all-F16 norm/bias triggers CUDA binbcast asserts in llama.cpp).
+        tensors = {k: np.ascontiguousarray(
+            v, np.float32 if ("norm" in k or k.endswith(".bias")) else np.float16)
+            for k, v in tensors.items()}
+        file_type = 1
+    else:
+        file_type = 0
     if not toks:
         raise ValueError("TG4 无 TOK 分词段（tokens 为空），无法写 GGUF tokenizer 元数据；"
                          "修法：先用 export.save_tg 等带词表的路径导出")
@@ -378,7 +390,7 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None,
     kv = [
         ("general.architecture", garch),
         ("general.name", "tgai-orv-dense"),
-        ("general.file_type", 0),           # ALL_F32
+        ("general.file_type", file_type),   # ALL_F32=0 / MOSTLY_F16=1
         ("general.alignment", _GGUF_ALIGN),
         ("%s.context_length" % garch, int(max_seq or 4096)),
         ("%s.embedding_length" % garch, n_embd),
@@ -409,26 +421,27 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None,
     for name in names:
         arr = tensors[name]
         dims = list(reversed(arr.shape))
-        infos.append((name, dims, off))
+        typ = 1 if arr.dtype == np.float16 else 0
+        infos.append((name, dims, typ, off))
         off = ((off + int(arr.nbytes)) + _GGUF_ALIGN - 1) // _GGUF_ALIGN * _GGUF_ALIGN
     with open(out_path, "wb") as f:
         f.write(struct.pack("<IIQQ", 0x46554747, 3, len(names), len(kv)))
         for k, v in kv:
             f.write(_gguf_kv(k, v))
-        for name, dims, o in infos:
+        for name, dims, typ, o in infos:
             f.write(_gguf_pack_str(name))
             f.write(struct.pack("<I", len(dims)))
             for d in dims:
                 f.write(struct.pack("<Q", int(d)))
-            f.write(struct.pack("<IQ", 0, int(o)))   # ggml type 0 = F32, offset
+            f.write(struct.pack("<IQ", typ, int(o)))   # ggml type 0=F32, 1=F16
         pad = (-f.tell()) % _GGUF_ALIGN
         f.write(b"\0" * pad)
         base = f.tell()
         cur = 0
-        for name, dims, o in infos:
+        for name, dims, typ, o in infos:
             assert o == cur
             arr = tensors[name]
-            raw = arr.astype("<f4", copy=False).tobytes(order="C")
+            raw = arr.tobytes(order="C")
             f.write(raw)
             cur += len(raw)
             p = (-cur) % _GGUF_ALIGN
@@ -436,4 +449,4 @@ def tg_export_gguf(tg_path, out_path, *, max_layers=None, eps=None,
             cur += p
     return {"path": out_path, "arch": arch, "gguf_architecture": garch,
             "n_tensors": len(names), "tensors": names, "bytes": os.path.getsize(out_path),
-            "gguf_reader_data_start": base, "dtype": "f32"}
+            "gguf_reader_data_start": base, "dtype": dtype}

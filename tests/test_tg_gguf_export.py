@@ -137,3 +137,33 @@ def test_tg_to_gguf_qwen2_bias_metadata(tmp_path):
         assert r.read_tensor_data("blk.0.attn_q.bias") is not None
     finally:
         r.close()
+
+
+def test_tg_to_gguf_f16_roundtrip(tmp_path):
+    tgp = _make_tg(tmp_path)
+    out = str(tmp_path / "m16.gguf")
+    info = tg_export_gguf(tgp, out, dtype="f16")
+    assert info["dtype"] == "f16" and info["n_tensors"] == 21
+    r = GGUFReader(out)
+    try:
+        assert r.metadata["general.file_type"] == 1
+        ck = C.load_tg(tgp)
+        expected = {}
+        for n, arr in ck.weights.items():
+            if ".rope." in n:
+                continue
+            gn = _gguf_tensor_name(orv_to_hf_name(n))
+            if gn:
+                is_f32 = ("norm" in gn or gn.endswith(".bias"))
+                expected[gn] = (np.asarray(arr, np.float32 if is_f32 else np.float16).reshape(-1),
+                                is_f32)
+        assert set(r.tensors) == set(expected)
+        for gn, (exp, is_f32) in expected.items():
+            assert r.tensors[gn]["dtype"] == (0 if is_f32 else 1)
+            got = np.frombuffer(r.read_tensor_data(gn),
+                                dtype=np.float32 if is_f32 else np.float16)
+            np.testing.assert_array_equal(got, exp, err_msg=gn)
+        with pytest.raises(ValueError, match="f32.*f16"):
+            tg_export_gguf(tgp, str(tmp_path / "bad.gguf"), dtype="q4")
+    finally:
+        r.close()
