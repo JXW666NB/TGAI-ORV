@@ -120,3 +120,14 @@ TP 只覆盖单个 linear 的数学，不含 sequence parallel / vocab parallel 
 - **边界**：numpy + ThreadedProcessGroup 数学参考；**未接 ORV autograd / 真正的 FSDP hooks、
   forward/backward prefetch、gradient checkpointing、CPU offload、GPU/NCCL**；
   无多进程 FSDP 测试（参数通信本身经 multi-process PG 已验证）。
+
+## R73 追加：FSDP 参数分片的真实 2 进程 same-math
+
+- `run_multiprocess_fsdp_selftest(world_size=2)`：spawn 2 个 CPU 进程；
+  每 rank 由 `flat_param_shard` 只拿本地参数 shard → `fsdp_adam_step`（内部 all_gather 参数、
+  reduce_scatter 梯度、本地 Adam）→ 再 all_gather 新 shard 重建完整参数。
+  seed 79：params [(5,),(2,3)]、各 rank 本地梯度 = base + 噪声。
+- `tests/test_fsdp_shard_mp.py` **1 passed**（0.73s）：all_gather 重建参数（trim 11）= 完整 Adam
+  （≤1e-6）；m/v shard 拼接 == 全量 m/v；shard 大小 6、step=1、chunk=6、total=11。
+- **边界**：CPU host-copy 多进程数学参考；未接 ORV autograd/FSDP hooks/offload/GPU/NCCL；
+  无通信重叠；每步都全量 all_gather 参数（没有按层/预取优化）。

@@ -50,6 +50,7 @@
 - **M4 ZeRO-1 Adam 分片优化器状态 same-math**：`zero1_adam_step`（梯度 reduce_scatter(mean)→本地 shard Adam→all_gather 参数；m/v 仅 1/world；多步 state）；`tests/test_zero1_adam.py` 4 passed（world=1/2/3 两步，对完整 Adam ≤2e-6）。**修复 ThreadedProcessGroup 连续 collective 竞态（_exchange 加第二道 barrier）。** 仅 numpy/线程组参考；未接 autograd/GPU/NCCL；未分片参数。
 - **M4 ZeRO-1 多进程 same-math**：`run_multiprocess_zero1_selftest`（2 spawn CPU 进程，MultiProcessGroup 上跑 zero1_adam_step）；`tests/test_zero1_adam_mp.py` **1 passed**（更新参数、m/v shard 对完整 Adam ≤1e-6）。仅 CPU 参考；未接 autograd/GPU/NCCL；参数仍全量复制。
 - **M4 FSDP/ZeRO-3 风格参数分片参考**：`flat_param_shard` + `fsdp_adam_step`（all_gather 参数→reduce_scatter(mean) 梯度→仅用本地 param/m/v shard 做 Adam）；`tests/test_fsdp_shard.py` **4 passed**（world=1/2/3 两步 same-math ≤2e-6；shard 长度 ceil(total/world)）。**numpy/线程组参考；未接 autograd、FSDP hooks、offload、GPU/NCCL；无多进程 FSDP 测试。**
+- **M4 FSDP 多进程 same-math**：`run_multiprocess_fsdp_selftest`（2 spawn CPU 进程，每 rank 只持参数 shard+m/v shard，fsdp_adam_step + all_gather 重建）；`tests/test_fsdp_shard_mp.py` **1 passed**（对完整 Adam ≤1e-6）。**CPU 数学参考；未接 autograd/FSDP hooks/offload/GPU/NCCL；无通信重叠。**
 
 ### `.TG` 双模化（通用对象 + 推理容器）设计/起步
 - 用户定调（2026-12-22）：`.TG` 需同时支持通用对象序列化（state_dict/整模型/优化器/任意对象）与推理引擎 TG4 模型容器，并转 GGUF/HF；设计任务书见 `docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md`。

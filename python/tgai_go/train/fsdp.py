@@ -15,7 +15,7 @@ gradient checkpointing / CPU offload and not wired to ORV autograd or GPUs.
 """
 import numpy as np
 
-__all__ = ["flat_param_shard", "fsdp_adam_step"]
+__all__ = ["flat_param_shard", "fsdp_adam_step", "run_multiprocess_fsdp_selftest"]
 
 
 def _chunk(total, world):
@@ -98,3 +98,67 @@ def fsdp_adam_step(param_shard, shapes, local_grads, lr, group, state=None, step
     p_new = ps - np.float32(lr) * mhat / (np.sqrt(vhat) + np.float32(eps))
     return np.ascontiguousarray(p_new), {"m": m, "v": v, "step": st, "chunk": chunk,
                                         "total": total}
+
+
+def _mp_fsdp_worker(rank, world, queues, barrier, out_q, data):
+    try:
+        from .process_group import MultiProcessGroup
+        gp = MultiProcessGroup(rank, world, queues, barrier)
+        params, shapes, gs = data
+        shard = flat_param_shard(params, rank, world)
+        ns, st = fsdp_adam_step(shard, shapes, gs[rank], 0.01, gp)
+        full = np.concatenate([np.asarray(c, np.float32) for c in gp.all_gather(ns)])
+        gp.barrier()
+        out_q.put((rank, {"ok": True, "full": full.tolist(),
+                          "m": st["m"].tolist(), "v": st["v"].tolist(),
+                          "step": st["step"], "chunk": st["chunk"],
+                          "total": st["total"], "shard_size": int(shard.size)}))
+    except BaseException as exc:                     # noqa: BLE001
+        out_q.put((rank, {"ok": False, "err": "%s: %s" % (type(exc).__name__, str(exc)[:200])}))
+
+
+def run_multiprocess_fsdp_selftest(world_size=2, timeout=60.0):
+    """Spawn CPU processes; run one fsdp_adam_step over MultiProcessGroup.
+
+    Deterministic data (seed 79): params [(5,), (2,3)], per-rank grads = base + noise.
+    Each rank returns the all-gathered full (padded-trimmed by caller) new params plus
+    its local m/v shard and metadata.
+    """
+    import multiprocessing as mp
+    world_size = int(world_size)
+    if world_size < 1:
+        raise ValueError("world_size 必须 >= 1")
+    rng = np.random.default_rng(79)
+    shapes = [(5,), (2, 3)]
+    params = [rng.normal(0, .5, s).astype(np.float32) for s in shapes]
+    base = [rng.normal(0, .5, s).astype(np.float32) for s in shapes]
+    gs = [[base[i] + rng.normal(0, .1, s).astype(np.float32) for i, s in enumerate(shapes)]
+          for _ in range(world_size)]
+    data = (params, shapes, gs)
+    ctx = mp.get_context("spawn")
+    queues = [ctx.Queue() for _ in range(world_size)]
+    barrier = ctx.Barrier(world_size)
+    out_q = ctx.Queue()
+    ps = [ctx.Process(target=_mp_fsdp_worker,
+                      args=(r, world_size, queues, barrier, out_q, data))
+          for r in range(world_size)]
+    for p in ps:
+        p.start()
+    for p in ps:
+        p.join(timeout)
+    alive = [p for p in ps if p.is_alive()]
+    if alive:
+        for p in alive:
+            p.terminate()
+        for p in alive:
+            p.join(5)
+        raise RuntimeError("FSDP multiprocess selftest 超时（%ss）" % timeout)
+    out = {}
+    for _ in range(world_size):
+        try:
+            r, v = out_q.get(timeout=5)
+        except Exception as exc:                     # noqa: BLE001
+            raise RuntimeError("FSDP multiprocess selftest 未收到结果: %r；exitcodes=%s"
+                               % (exc, [p.exitcode for p in ps]))
+        out[int(r)] = v
+    return [out[r] for r in range(world_size)]
