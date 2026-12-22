@@ -1,0 +1,122 @@
+# ORV 生产力路线（2026-12-22 用户定调）
+
+> 目标：资源受限（当前只有 1×V100 32GB 本地、1×RTX 5090 32GB AutoDL）下，先建成**理论/接口/实现上能承接前沿架构、可随 TGAI 后续模型训练逐步点亮**的通用 LLM 训练引擎；有资源时能扩展到 K3/V4.1 级训练。
+> 根本原则：**PyTorch 是语义参考（oracle）**；缺的通用算子/模块**先照搬 PyT 语义与边界行为，再优化**；只做通用原语，不写论文硬编码；保持精简、可插件扩展；任何加速不得以质量/数学对齐为代价。
+> 本文件是工程路线，不是能力声明；状态以 `docs/CAPABILITY_AUDIT.md` / `docs/OP_COVERAGE.md` / 实测报告为准。
+
+## 0. 现在缺什么（R52 后的诚实盘点）
+
+已验证：
+- 1.5B V3 配方（16L/16E top2/CSA/global/AttnRes、Muon、QK-clip、fast CE、grad ckpt、fp32 主路径）单卡满配置 B4×48 seq1024 可多步（5090 10 步）且 step0 同初值 CE rel 7.1e-7 / gnorm rel 2.8e-4；seq1024 B1 strict 2-step loss rel ~1e-7。
+- R51 速度修复、R52 accum>1 checkpoint aux 梯度缩放修复。
+
+尚未有的能力（按影响排序）：
+1. **通用算子/语义覆盖**：只有精选子集；无完整 dtype/broadcast/alias/边界契约；大量前沿原语缺失（见 §2）。
+2. **真 AMP**：当前 `amp` 只 cast GEMM 输入，参数/激活/梯度仍 fp32，不省激活显存、无 GradScaler/overflow skip；不是 PyT autocast。
+3. **多卡并行**：DP 有代码与单卡双进程验证；无 FSDP/ZeRO、TP、PP、CP/Ring、EP；无 NCCL；单卡以外没有已验证路径。
+4. **`.TG` 通用序列化**：目前主要是推理引擎模型容器（TG4）；不能像 `torch.save` 那样无缝保存 state_dict / 整个模型 / 优化器状态 / 任意对象；TG↔GGUF/HF 转换链不完整。
+5. **速度**：5090 同 fp32 满配置 37.5–39.4s/步 vs PyT fp32 29.34s/步（慢 ~1.28–1.34×）；峰值 32.1GB vs 25.9GB；bwd 24.84s 占 66%，fwd 11.19s 占 30%，opt 1.45s。
+6. **后端抽象**：CUDA 耦合仍多；ROCm/Vulkan 仅探索/预研阶段，不能作为当前可依赖能力。
+7. **验证/质量**：step1 仍有 gnorm 1.04–1.07% 漂移；需要权重级/优化器级 A/B；没有覆盖全算子的自动 parity 套件。
+
+## 1. `.TG`：通用对象序列化 + 推理专用模型容器（双模）
+
+用户定调：`.TG` 必须同时是：
+1. **通用对象序列化格式**：支持 `state_dict`、整个模型、优化器状态、超参、任意 Python 对象（对标 `torch.save` 的通用性）；
+2. **推理引擎专用模型容器**：TGAI GO 可直接加载、安全、快速、向后兼容现有 TG4；支持转 GGUF/HF。
+
+建议把“一个文件格式”做成**两层级、同一容器规范**（不破坏现有 TG4 推理路径）：
+
+- **TGModel 容器（inference-safe）**：
+  - 现状 TG4（magic + section table + name table + 内置 tokenizer）保留；只允许张量/配置/分词器，解析不执行任意代码；
+  - 加 schema 版本、可选 checksum；继续支持 `weights.tg` 直接推理；补齐 `TGModel → GGUF`、`TGModel → HF 目录(safetensors+config+tokenizer)`、`HF → TGModel`。
+- **TGArchive 通用对象容器（new）**：
+  - 一个自描述归档：`manifest`（格式版本、对象种类：state_dict/whole_model/optimizer/aribitrary、类路径、键/形状/dtype、元数据、依赖/版本）+ `tensors` 大块二进制区 + 可选 `pickle` 对象图区；
+  - `weights_only`/`safe` 模式拒载对象代码，只允许张量+基础类型（对标 `torch.load(weights_only=True)`）；
+  - `allow_objects=True` 时支持任意 Python 对象（与 `torch.load(weights_only=False)` 同样信任边界，文档明确安全警告）；
+  - 统一 `save/load(obj, path)`；张量使用 ORV/numpy 张量原生存储（可零拷贝/按需加载），不是依赖 PyT pickle 的 torch storage tag；
+  - 优化器状态、RNG、scheduler、data cursor 等可以装进同一个 TGArchive，不再散落 `train_state.json` + 多文件。
+  - **兼容性**：`load` 按 magic/schema 分派 TG4 / TGArchive；旧 TG4 文件不改；`.pt`/`.safetensors` 通过 interop 读取，不把 `.pt` 直接当 `.TG`。
+
+交付物（按顺序）：
+1. `docs/TG_FORMAT_V2.md` 规范 + 兼容矩阵 + 安全边界 + 迁移规则。
+2. `tg_archive.py`：`save/load`、safe/allow_objects 两模式、manifest/校验、roundtrip 测试（state_dict、optimizer、任意 dataclass/对象图、共享引用/循环、NaN/Inf、空张量、非连续、dtype）。
+3. TGModel ↔ TGArchive 桥：`TGArchive(kind="model")` 导出 `TGModel`；TGModel→GGUF/HF；HF/GGUF→TGModel（跑通已有工具）。
+4. 推理侧：TGAI GO 只打开 TGModel 路径，不进入 pickle；回归现有模型加载/生成。
+5. 文档与测试：损坏文件/截断/版本过高/错误 magic/缺依赖类的可读错误。
+
+## 2. 通用算子库 + 严格 PyT 对齐（先抄语义，再优化）
+
+### 2.1 工作协议
+- 从 PyT 源码/文档**逐函数照语义**（shape/dtype promotion/广播/非连续/空张量/NaN/Inf/边界/别名/在-place/autograd 梯度/高阶/错误类型）；先通过 parity，再谈融合/加速。
+- 不是全抄：只补“通用、复用高、前沿架构需要的原语”；每个 op 保持最小 backend 接口，支持 plugin 注册/替换。
+- 每个 op 有：参考 PyT 函数、ORV 实现、parity 测试（逐位或明确容差）、dtype/边界矩阵、状态标记（已验证/已实现未验证/未实现）。
+- PyT 是 BSD-3；照搬源码必须保留版权/许可声明并集中记录到 `NOTICE_THIRD_PARTY.md`。
+- 修改核心 op 前必须有当前 baseline 的 parity 数值；禁止用“快”换质量。
+
+### 2.2 首批缺口（按前沿架构 + 当前 V3 需要）
+- **规范/索引/线性代数**：完整 broadcasting、view/reshape/permute（零拷贝视图语义）、高级索引/布尔 mask、gather/scatter 通用化、einsum 边界；`svd/eigh/linalg`、FFT 系列。
+- **注意力/位置**：通用 SDPA（任意 head_dim/变长 mask/因果+块对角、flash/lowmem 等价）、GQA/MQA 完整化、MLA/Gated MLA、KDA/DeltaNet/线性注意力、Mamba-2/SSM、RoPE/YaRN/LongRoPE/partial RoPE、ALiBi、注意力 mask 组合 API。
+- **MoE**：任意 E/top-k/共享专家、group-limited routing、aux-free bias、容量/丢弃、sorted vs mask 两条路径 Math parity（当前 ORV 仅 mask/quantile 路由、PyT sorted 未逐位等同）；MTP。
+- **序列化/卷积/归一化**：GroupNorm、Conv3d、ConvTranspose、upsample、depthwise/grouped conv、LayerNorm/RMSNorm 全 dtype、AdaIN/adaLN、时间/位置编码（扩散基础）。
+- **扩散**：noise schedule、masked corruption/loss、时间嵌入、EMA、CFG、sampler 接口、标准 eval（独立于推理）。
+- **优化器/精度**：AdamW/Adam 全语义（fused/foreach/state dict/capturable）、Muon 等已有；true autocast/GradScaler；loss scaling；bf16/fp16 state；梯度累积/裁剪语义（含 R52 此类 side-path 的全覆盖测试）。
+- **视觉/多模态**：ViT/vision patch embed、2D/3D RoPE、multimodal projector、图像预处理；native vision 是 K3/V4.1 级必须具备的。
+
+### 2.3 Parity 基础设施
+- `tools/op_parity_matrix.py`：扫描 ORV API 与 PyT 对应函数，输出 `{op, ORV状态, PyT映射, tests, last_result, tolerance, owner}` → 生成 `docs/OP_PARITY_MATRIX.md`。
+- 统一容差/判定：数学应逐位或 ≤1e-6（fp32），明确 fp16/bf16 容差；自动生成 shape×dtype×edge 用例；梯度用 `torch.autograd.gradcheck` 类似参考。
+- 每周门禁：新增/修改 op 必须带 parity test；数据集/seed/环境/commit 记入证据。
+
+## 3. 真 AMP（autocast + GradScaler）
+
+- 目标：与 `torch.autocast` 等价的行为（GEMM/conv 等降精，norm/softmax/sum/CE 等保留 fp32；权重/优化器状态 fp32 master；激活可按 dtype 存放→省显存），加 PyT 式 `GradScaler`：动态 loss scale、overflow 检测、skip step、scale 更新、scheduler/state_dict 保存、resume。
+- 先写契约/自动生成 micro-parity tests（与 PyT amp fp16 对照：前向/反向误差、overflow 分支、dtype 规则）；再集成 `v3_pretrain`，跑 5090 上同初值：质量与 fp32 路径的差在容差内、峰值显存显著下降、速度相对 plain-fp32 提升；与 PyT amp16 比速度/显存。
+- 当前 R51 的 `amp` 仅 GEMM cast，**不算**真 AMP；文档不得混称。是否保留它作为 `amp=gemm`，另设 `amp=autocast`。
+
+## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
+
+先做最小可用、然后扩展（当前只有单机单卡真机；无 2-GPU 可用资源，先做协议/模拟/单机多进程测试）：
+1. **保留已验证的 DP**（共享内存/文件屏障；单卡双进程已验证）；把它纳入统一 `ProcessGroup` 后端接口。
+2. **FSDP / ZeRO-1/2/3**（分片优化器→分片梯度→分片参数）优先（直接解决显存，收益最大）：参数 all-gather、梯度 reduce-scatter、优化器分片、checkpoint 分片、prefetch/overlap。
+3. **TP**（按 head/hidden 切分 + 行列并行 fused）；**PP**（分阶段、微批调度、激活收发）；**CP/Ring**（长上下文：序列分块、KV 环传、Ulysses/ZigZag）；**EP**（MoE 专家分片、all-to-all、容量路由）。
+4. 通信后端抽象：先接 NCCL（CUDA）/RCCL（ROCm）或自家传输；没有硬件时用单机多进程模拟；所有集合通信有正确性判据（如梯度/参数与单卡等价）。
+5. 验收：2 卡（当获取资源后）DP/FSDP 与单卡 same math；通信/显存账本；大规模配置（如 30B/100B 模拟/分片）的显存估算与启动测试。
+
+## 5. 后端抽象（为 ROCm / Vulkan 铺垫）
+
+- 先约束，不急着做第二个后端：核心 `Tensor/autograd` 与 `Backend` 接口解耦（allocator、stream/event、GEMM、kernel registry、op dispatch、dtype/layout/capabilities、错误语义）；CUDA 特有代码收口到 `backend_cuda`；**禁止向核心层继续泄漏 cuda 符号**。
+- Op registry 带后端/arch/dtype capability；插件 6 轴继续保留；缺后端时“明确报不可用”，不得静默回退错误语义。
+- 契约测试（后端无关）：CPU 作为语义参考之一，CUDA 为性能/数值参考；ROCm 先做推理→训练，Vulkan 先做推理/小模型，按用户时间安排。
+
+## 6. 速度（在 parity 之后；用 PyT 逻辑作 oracle）
+
+当前 5090 满配置 phase：fwd 11.19s / bwd 24.84s / opt 1.45s（total 37.52s；PyT fp32 29.34s）。  
+按用户建议：“先套用 PyT 的计算图/逻辑链，再在逻辑上找相同数据少算”：
+1. **Checkpoint 重算缓存**：forward 与 backward recompute 的 QKV、QK-norm、RoPE 数值逐位相同；在显存预算内（当前只余 ~0.5GB，需按层/按比例）缓存这些中间量，跳过重算的 QKV 投影。要求：loss/gnorm/权重与不缓存逐位或 ≤当前容差一致；实测时间/显存。
+2. **精确同值复用**：共享常量、公共注意力 mask/plan、RoPE 表、router top-k 结果、同层多分支相同 projection 等；只接受可证明等价。
+3. **Python/launch 开销**：R51 cProfile 显示 Python launch 与 checkpoint bw 是大头；推进 CUDA Graph（静态形状、参数/激活复用）、更少/更融合 kernel、避免逐参数 Python 循环；先在小步测验证再上满配置。
+4. **fast CE 继续保留**（已验证：6.55× 速、gnorm 逐位同、loss 差 2.2e-5）；严格对拍可切 exact。
+5. **AMP** 是结构性收益（显存/算力），按 §3 单独验证；不能用 grad_ckpt 滥用/量化替代质量。
+6. PyT fp32 对照（29.34s）作为同精度 speed oracle；PyT amp16 只作生产配方参考，不能混比宣称达标。
+
+## 7. 里程碑（建议 6 阶段，先做 1–3）
+
+| 阶段 | 交付 | 验收 |
+|---|---|---|
+| M0 收口（本轮） | R52 aux fix、step1 定位、report | exact CE 对照；step1 per-param；回归 |
+| M1 通用序列化 | TGArchive 规范+实现+测试；TGModel↔HF/GGUF 打通 | roundtrip/ safe-mode/旧 TG4 回归/推理 GO 跑通 |
+| M2 Parity 基座 | `op_parity_matrix` + 首批 20–30 通用 op（含前沿注意力/位置/归一化/MoE）+ 统一容差 | 每 op 用例与数值证据；无回归 |
+| M3 真 AMP | autocast+GradScaler 契约/实现/集成；5090 对照 PyT amp16 质量/显存/速度 | overflow/skip/resume；显存降、误差在容差 |
+| M4 并行 | 统一 ProcessGroup + FSDP/ZeRO + TP/PP/CP/EP/Ring 设计/单机测试 | 有 2+卡时 same math + 显存/吞吐 |
+| M5 前沿架构复现 | 用通用原语复现 small K3/V4.1 关键块（KDA/Gated MLA/LatentMoE/稀疏 KV/视觉）；不硬编码论文 | ORV vs PyT 同实现误差；非“支持全规模”声明 |
+| M6 后端 | ROCm/Vulkan 契约与首个后端路径 | 后端无关测试；性能/精度记录 |
+
+## 8. 当前下一步（本轮后立即做）
+
+1. 关闭 step1 剩余漂移：dump step0 后 ORV/PyT 权重，A/B `ns_dtype=fp32`、`moe_impl=sorted`；明确是 optimizer 还是路由/aux 路径；保持 R52 fix 的回归。
+2. 写 `TG_FORMAT_V2.md` 规范 → 建 `tg_archive.py` 原型与测试（把 `.TG` 双模落地为可运行代码，先不破坏 TG4 推理）。
+3. 建立 `OP_PARITY_MATRIX` 工具与首批 op（MLA/KDA/GroupNorm/Conv3d/YaRN/高级索引/FFT 等按实际依赖排序）。
+4. 开始 autocast/GradScaler 设计；与用户确认资源（何时有 2-GPU 可测并行）。
+
+> 说明：本路线由 2026-12-22 用户指示“通用算子 + 严格 PyT 对齐 + 真 AMP + 多卡并行；TG 通用序列化；先抄 PyT 再优化；后端抽象铺垫”整理。执行中以实测更新；不把规划当已完成。
