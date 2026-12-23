@@ -2915,11 +2915,33 @@ def cat(tensors, dim=0):
 
 
 def stack(tensors, dim=0):
-    ts = [_as_tensor(t) for t in tensors]
+    ts = [t if isinstance(t, Tensor) else _as_tensor(t) for t in tensors]
     if not ts:
         raise ValueError("stack 至少需要一个张量" + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
     if any(getattr(t, "device", "cpu") == "cuda" for t in ts):
-        raise NotImplementedError("CUDA stack 尚未实现" + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
+        # R112: CUDA stack = cat([t.reshape(t.shape[:dim] + (1,) + t.shape[dim:]) ...], dim)
+        # 用 ORV 已有的 reshape + cat（都支持 CUDA 且可微），无需新内核。
+        if not all(getattr(t, "device", "cpu") == "cuda" for t in ts):
+            raise RuntimeError("stack 不能混用 CPU 和 CUDA 张量"
+                               + "。修法：把所有输入放到同一设备（.cuda()/.cpu()）")
+        sh0 = tuple(ts[0].shape)
+        for t in ts[1:]:
+            if tuple(t.shape) != sh0:
+                raise RuntimeError("stack: 所有张量的形状必须相同（收到 %s 和 %s）"
+                                   % (sh0, tuple(t.shape)) + "。修法：先 reshape 成同形")
+        nd = len(sh0)
+        ax = int(dim)
+        if ax < 0:
+            ax += nd + 1
+        if ax < 0 or ax > nd:
+            raise IndexError("stack: dim=%d 越界（ndim=%d）" % (int(dim), nd)
+                             + "。修法：dim 取 [-(ndim+1), ndim]")
+        parts = []
+        for t in ts:
+            shape = tuple(int(v) for v in t.shape)
+            ns = shape[:ax] + (1,) + shape[ax:]
+            parts.append(t.reshape(ns))
+        return cat(parts, dim=ax)
     axis = int(dim)
     data = np.stack([t.data for t in ts], axis=axis)
     floating = all(np.issubdtype(t.data.dtype, np.floating) for t in ts)

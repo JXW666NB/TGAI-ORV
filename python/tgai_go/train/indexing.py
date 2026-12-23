@@ -461,11 +461,19 @@ def argmax(input, dim=None, keepdim=False):
 
 
 def flip(input, dims):
-    """torch.flip 语义：沿给定 dims 反转；可微（梯度同样 flip）。"""
+    """torch.flip 语义：沿给定 dims 反转；可微（梯度同样 flip）。CUDA 走负步长切片。"""
     t = _as_tensor(input)
-    a = _as_np(t)
     if isinstance(dims, int):
         dims = [dims]
+    if _is_cuda(t):
+        # R112: CUDA getitem 支持负步长切片且反向可微（梯度即同 dims 再 flip 一次）
+        nd = len(tuple(t.shape))
+        ds = sorted(set(_norm_dim(d, nd, "dims") for d in dims))
+        idx = [slice(None)] * nd
+        for d in ds:
+            idx[d] = slice(None, None, -1)
+        return t[tuple(idx)]
+    a = _as_np(t)
     ds = sorted(set(_norm_dim(d, a.ndim, "dims") for d in dims))
     need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
     out = Tensor(np.ascontiguousarray(np.flip(a, axis=tuple(ds))), requires_grad=need,
@@ -958,6 +966,15 @@ def _triangle_mask(shape, diagonal, upper):
 
 def _triangle(input, diagonal, upper, name):
     t = _as_tensor(input)
+    if _is_cuda(t):
+        # R112: CUDA 组合 —— 生成同形 0/1 mask 的 CUDA 张量再逐元素乘（可微，梯度自动带 mask）
+        import tgai_go.train as T
+        shape = tuple(int(s) for s in t.shape)
+        if len(shape) < 2:
+            raise RuntimeError("%s: 输入至少需要 2 维，收到 %dD" % (name, len(shape)))
+        m = _triangle_mask(shape, diagonal, upper).astype(np.float32)
+        mt = T.tensor(np.ascontiguousarray(m)).cuda()
+        return t * mt
     _require_not_cuda(t)
     a = _np_of(t)
     if a.ndim < 2:
@@ -983,13 +1000,68 @@ def tril(input, diagonal=0):
     return _triangle(input, diagonal, False, "tril")
 
 
+def _diagonal_cuda(t, off, d1, d2):
+    """CUDA diagonal: permute(d1,d2 -> last two) + 对每个前导指标做 getitem 取对角，最后 stack。
+
+    用切片组合实现（前导维逐 index 取 (i, i+off) 位置再 cat），反向经 getitem 自动聚合。
+    """
+    import tgai_go.train as T
+    nd = len(tuple(t.shape))
+    shape = tuple(int(s) for s in t.shape)
+    if d1 == d2:
+        raise RuntimeError("diagonal: dim1 与 dim2 不能相同 (%d, %d)" % (d1, d2))
+    # move d1,d2 to the last two axes
+    rest = [i for i in range(nd) if i not in (d1, d2)]
+    perm = tuple(rest + [d1, d2])
+    mv = t.permute(perm)
+    mshape = tuple(int(s) for s in mv.shape)
+    r, c = mshape[-2], mshape[-1]
+    i0, j0 = (0, off) if off >= 0 else (-off, 0)
+    length = max(0, min(r - i0, c - j0))
+    lead = mshape[:-2]
+    # for each leading index, take diag slice then cat/stack along new last axis
+    def _take_diag(block):
+        # block shape (r, c)
+        rr = tuple(range(i0, i0 + length))
+        cc = tuple(range(j0, j0 + length))
+        # take rows then per-row pick cols via getitem list not supported; do loop on rows
+        rows = []
+        for a_, b_ in zip(rr, cc):
+            rows.append(block[a_, b_])          # scalar tensor ()
+        return T.stack(rows) if rows else T.zeros(0, device="cuda")
+    if not lead:
+        return _take_diag(mv)
+    lead_num = int(np.prod(lead)) if lead else 1
+    parts = []
+    for li in range(lead_num):
+        idx = []
+        rem = li
+        for s in reversed(lead):
+            idx.append(rem % s)
+            rem //= s
+        idx = list(reversed(idx))
+        block = mv[tuple(idx)] if idx else mv
+        parts.append(_take_diag(block))
+    out = T.stack(parts) if parts else T.zeros(tuple(lead) + (length,), device="cuda")
+    if lead:
+        out = out.reshape(tuple(lead) + (length,))
+    return out
+
+
 def diagonal(input, offset=0, dim1=0, dim2=1):
     """torch.diagonal 语义：取 dim1/dim2 的对角线，其余维按原顺序 + diag 维放最后。
 
     offset>0 取上对角（j-i=offset），<0 取下对角；越界返回长度 0 的空张量（不报错）。
-    反向按位置 scatter 回原形状。
+    反向按位置 scatter 回原形状。CUDA 路径走 permute + getitem 组合（R112）。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        nd = len(tuple(t.shape))
+        if nd < 2:
+            raise RuntimeError("diagonal: 输入至少需要 2 维，收到 %dD" % nd)
+        d1 = _norm_dim(dim1, nd, "dim1")
+        d2 = _norm_dim(dim2, nd, "dim2")
+        return _diagonal_cuda(t, int(offset), d1, d2)
     _require_not_cuda(t)
     a = _np_of(t)
     nd = a.ndim
@@ -1023,9 +1095,50 @@ def diagonal(input, offset=0, dim1=0, dim2=1):
     return out
 
 
+def _roll_cuda_1d_axis(t, sh, d):
+    """CUDA：沿 dim d 滚 sh（正向右），用 cat 两段切片组合；反向由 cat/slice 自动可微。"""
+    import tgai_go.train as T
+    nd = len(tuple(t.shape))
+    n = int(tuple(t.shape)[d])
+    if n == 0:
+        return t
+    k = int(sh) % n
+    if k == 0:
+        return t
+    idx_a = [slice(None)] * nd
+    idx_b = [slice(None)] * nd
+    idx_a[d] = slice(n - k, n)
+    idx_b[d] = slice(0, n - k)
+    return T.cat([t[tuple(idx_a)], t[tuple(idx_b)]], dim=d)
+
+
+def _roll_cuda_flat(t, sh):
+    """CUDA：压平后滚 sh，再 reshape 回原形。"""
+    shape = tuple(t.shape)
+    flat = t.reshape(-1)
+    y = _roll_cuda_1d_axis(flat, sh, 0)
+    return y.reshape(shape)
+
+
 def roll(input, shifts, dims=None):
-    """torch.roll 语义：dims=None 时先压平再滚；shifts/dims 长度必须一致（逐维顺序 roll）。"""
+    """torch.roll 语义：dims=None 时先压平再滚；shifts/dims 长度必须一致（逐维顺序 roll）。CUDA 用切片+cat 组合。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        nd = len(tuple(t.shape))
+        if dims is None:
+            if isinstance(shifts, (tuple, list)):
+                raise RuntimeError("roll: dims=None 时 shifts 必须是单个整数（shifts and dimensions must align）")
+            return _roll_cuda_flat(t, int(shifts))
+        shl = list(shifts) if isinstance(shifts, (tuple, list)) else [shifts]
+        dl = list(dims) if isinstance(dims, (tuple, list)) else [dims]
+        if len(shl) != len(dl):
+            raise RuntimeError("roll: shifts 与 dims 长度必须一致（shifts: %d, dims: %d）"
+                               % (len(shl), len(dl)))
+        ds = [_norm_dim(x, nd, "dim") for x in dl]
+        out = t
+        for s, d in zip(shl, ds):
+            out = _roll_cuda_1d_axis(out, int(s), d)
+        return out
     _require_not_cuda(t)
     a = _np_of(t)
     if dims is None:
