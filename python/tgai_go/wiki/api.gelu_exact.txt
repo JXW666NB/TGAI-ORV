@@ -1,0 +1,38 @@
+# R105/R108：精确 GELU 顶层别名（erf 版）；R108 补 V100 CUDA 内核
+[ID] api:gelu_exact
+[分类] compute
+[中文名] 精确 GELU（erf 版，顶层别名）
+[英文名] Exact GELU (erf form, top-level alias)
+[作者] ORV
+
+=== 中文 ===
+`T.gelu_exact(x)`：`x·0.5·(1+erf(x/√2))`，等价 `T.functional.gelu(x)` 的默认（`approximate="none"`）。
+
+只挂在顶层 `T.gelu_exact`（**不**在 `functional`/`Tensor` 上占名）—— 因为 contrib 插件
+与示例插件里已有同名 `gelu_exact`，挂上去会让 `contrib.autoload()` / `ops_plugin.load_plugin_file`
+报「与核心算子重名」。要用「方法 / functional」写法请直接 `x.gelu()` 或 `T.functional.gelu(x)`。
+
+- 反传：`Φ(x)+x·φ(x)`；CUDA（V100）走 `ewise_gelu_exact` 内核，前向/反向与 torch 逐位一致。
+- `approximate` 只接受 `"none"`/`None`；要 tanh 近似用 `T.functional.gelu(x, approximate="tanh")`。
+
+=== English ===
+`T.gelu_exact(x)`: `x*0.5*(1+erf(x/sqrt(2)))`, the same as `T.functional.gelu(x)` default
+(`approximate="none"`).
+
+Exposed only as top-level `T.gelu_exact` (deliberately NOT on `functional`/`Tensor`) because
+contrib and example plugins already register a `gelu_exact`; claiming those names would make
+`contrib.autoload()` / `ops_plugin.load_plugin_file` fail with a core-name clash.
+For the method/functional spelling use `x.gelu()` / `T.functional.gelu(x)`.
+
+- Backward: `Φ(x)+x·φ(x)`; on CUDA (V100) it runs the `ewise_gelu_exact` kernel and matches
+  torch bitwise for forward and backward.
+
+=== 示例 ===
+y = T.gelu_exact(x)
+y = T.functional.gelu(x)       # same (default approximate="none")
+y = x.gelu()                   # same
+y = x.gelu(approximate="tanh") # old approx
+
+=== 见也 ===
+op:gelu
+op:erf

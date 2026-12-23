@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""M2 batch 6 (R105): elementwise math primitives — PyTorch-aligned CPU host refs.
+"""M2 batch 6 (R105) + R108 CUDA-first kernels: elementwise math primitives.
 
 Ops: erf, erfc, sigmoid, log1p, expm1, log2, log10, rsqrt, square, sign,
 trunc, round, sinh, cosh, leaky_relu, isclose, allclose.
 Plus: exact (erf-based) GELU — `nn_ops.gelu(x)` default now matches torch
 (F.gelu default approximate='none') instead of silently tanh.
 
-All CPU host (numpy, vectorized; erf/erfc via math.erf since numpy has no erf);
-CUDA: explicit NotImplementedError (they are composed-elementwise CPU ops here).
+R108 (strategy: CUDA first): CUDA tensors run the elementwise kernels defined in
+`cuda.py` (`_R108_ELEMENTWISE_KERNELS` + CudaRuntime methods) for all of the
+above except isclose/allclose; CPU numpy path remains as the reference fallback.
 Non-floating inputs are converted to float32 (PyTorch would promote most of
 these to float32); output is float32.
 """
@@ -33,7 +34,7 @@ def _is_cuda(t):
 def _require_cpu(t):
     if isinstance(t, Tensor) and _is_cuda(t):
         raise NotImplementedError(
-            "该 elementwise 数学算子目前只支持 CPU 张量（host 参考实现）"
+            "该 elementwise 算子（isclose/allclose）目前只支持 CPU 张量（host 参考实现）"
             + "。修法：在 CPU 上算（.cpu()），或等 CUDA 内核补上")
 
 
@@ -55,6 +56,38 @@ def _as_tensor(x):
     return _tensor(np.asarray(x, dtype=_F32))
 
 
+def _cuda_unary(input, fwd, bwd, bwd_on_y=False, slope=None):
+    """CUDA-first path: run the R108 elementwise kernel in cuda.py.
+
+    Returns the output Tensor, or None when input is not a CUDA tensor
+    (caller falls back to the CPU-numpy path).
+    """
+    if not (isinstance(input, Tensor) and getattr(input, "device", "cpu") == "cuda"):
+        return None
+    from . import _cuda
+    rt = _cuda()
+    buf = getattr(rt, fwd)(input._gpu) if slope is None else getattr(rt, fwd)(input._gpu, float(slope))
+    need = bool(input.requires_grad)
+    out = Tensor._from_gpu(buf, requires_grad=need, _parents=(input,) if need else ())
+    if need:
+        if bwd is None:          # sign/trunc/round: zero grad (same as CPU path)
+            def bw0(g, grads):
+                rt2 = _cuda()
+                _acc(grads, input, rt2.zeros(input._gpu.shape))
+            out._backward = bw0
+        else:
+            def bw(g, grads):
+                rt2 = _cuda()
+                base = out._gpu if bwd_on_y else input._gpu
+                if slope is None:
+                    dx = getattr(rt2, bwd)(base, g)
+                else:
+                    dx = getattr(rt2, bwd)(base, g, float(slope))
+                _acc(grads, input, dx)
+            out._backward = bw
+    return out
+
+
 def _erf64(x):
     """vectorized erf in float64 (math.erf; numpy has no erf)."""
     x = np.asarray(x, dtype=np.float64)
@@ -67,7 +100,7 @@ def _erf64(x):
     return out
 
 
-def _unary_op(name, fwd, bwd_deriv):
+def _unary_op(name, fwd, bwd_deriv, bwd_on_y=False):
     """Build an elementwise op `op(x)`: fwd(x)->y array; bwd_deriv(x, y, g)->dx.
 
     Inputs: Tensor or array-like. Returns float32 Tensor with custom backward
@@ -75,6 +108,10 @@ def _unary_op(name, fwd, bwd_deriv):
     `tensor()` but not tracked for grads (consistent with other ORV ops).
     """
     def op(input):
+        _cu_bwd = None if name in ("sign", "trunc", "round") else name + "_bwd"
+        cu = _cuda_unary(input, name, _cu_bwd, bwd_on_y=bwd_on_y)
+        if cu is not None:
+            return cu
         t = _as_tensor(input)
         _require_cpu(t)
         x = np.asarray(t.data if isinstance(t, Tensor) else t, dtype=_F32)
@@ -103,6 +140,9 @@ def _unary_op(name, fwd, bwd_deriv):
 
 def erf(input):
     """torch.erf：误差函数 erf(x) = 2/sqrt(pi) * ∫_0^x e^{-t^2} dt。"""
+    cu = _cuda_unary(input, "erf", "erf_bwd")
+    if cu is not None:
+        return cu
     t = _as_tensor(input)
     _require_cpu(t)
     x = np.asarray(t.data, dtype=_F32) if isinstance(t, Tensor) else _as_f32(t)
@@ -122,6 +162,9 @@ def erf(input):
 
 def erfc(input):
     """torch.erfc：互补误差函数 1 - erf(x)（大 x 时避免 1-erf 的抵消）。"""
+    cu = _cuda_unary(input, "erfc", "erfc_bwd")
+    if cu is not None:
+        return cu
     t = _as_tensor(input)
     _require_cpu(t)
     x = np.asarray(t.data, dtype=_F32) if isinstance(t, Tensor) else _as_f32(t)
@@ -142,6 +185,9 @@ def erfc(input):
 
 def sigmoid(input):
     """torch.sigmoid：1/(1+exp(-x))。浮点 dtype 下走 float64 稳定计算，返回 float32。"""
+    cu = _cuda_unary(input, "sigmoid", "sigmoid_bwd", bwd_on_y=True)
+    if cu is not None:
+        return cu
     t = _as_tensor(input)
     _require_cpu(t)
     x = np.asarray(t.data, dtype=_F32) if isinstance(t, Tensor) else _as_f32(t)
@@ -191,7 +237,7 @@ def log10(input):
 def rsqrt(input):
     """torch.rsqrt：1/sqrt(x)。"""
     return _unary_op("rsqrt", lambda x: 1.0 / np.sqrt(x),
-                     lambda x, y, g: -0.5 * g * y * y * y)(input)
+                     lambda x, y, g: -0.5 * g * y * y * y, bwd_on_y=True)(input)
 
 
 def square(input):
@@ -247,6 +293,9 @@ def leaky_relu(input, negative_slope=0.01, inplace=False):
     if inplace:
         raise NotImplementedError("leaky_relu: inplace=True 未实现"
                                   + "。修法：用 inplace=False 并以返回值重新赋值")
+    cu = _cuda_unary(input, "leaky_relu", "leaky_relu_bwd", slope=negative_slope)
+    if cu is not None:
+        return cu
     ns = float(negative_slope)
     return _unary_op("leaky_relu", lambda x: np.where(x > 0, x, ns * x),
                      lambda x, y, g: g * np.where(x > 0, 1.0, ns))(input)
@@ -298,6 +347,9 @@ def gelu_exact(x, approximate="none"):
     if approximate not in ("none", None):
         raise ValueError("gelu_exact 只对应 approximate='none'（收到 %r）" % (approximate,)
                          + "。修法：用 approximate='tanh' 时改用 gelu(x, approximate='tanh')")
+    cu = _cuda_unary(x, "gelu_exact", "gelu_exact_bwd")
+    if cu is not None:
+        return cu
     t = _as_tensor(x)
     _require_cpu(t)
     xv = np.asarray(t.data, dtype=_F32) if isinstance(t, Tensor) else _as_f32(t)

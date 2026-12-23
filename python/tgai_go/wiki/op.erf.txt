@@ -1,0 +1,39 @@
+# R105/R108：erf 族（R105 加 CPU host 实现，R108 补 V100 CUDA 内核）
+[ID] op:erf
+[分类] compute
+[中文名] 误差函数 erf / erfc
+[英文名] Error function erf / erfc
+[作者] ORV
+
+=== 中文 ===
+`x.erf()` / `T.erf(x)` 与 `x.erfc()`：误差函数 `erf(x) = 2/√π ∫₀ˣ e^{−t²} dt` 与互补 `erfc(x)=1−erf(x)`。
+**R105 起是核心算子**（之前只在可选 `contrib` 插件里）；R108 起 CUDA 张量走 `cuda.py` 的
+`ewise_erf` 内核（前向 + 解析反向 `2/√π·e^{−x²}`），CPU 走 numpy/`math.erf` 的 host 参考。
+
+- `erf` 的梯度是 `2/√π·e^{−x²}`，`erfc` 是它的相反数。
+- 精确 GELU 就靠它：`F.gelu(x)` 的默认 `approximate="none"` = `x·0.5·(1+erf(x/√2))`（见 `op:gelu`）。
+- `half = x.erf()`；`x.erf()` 会自动处理 `requires_grad` 的 `x`。
+
+⚠️ CPU host 实现的 `erf/erfc` 是逐元素 `math.erf`（float64），大张量时慢；CUDA 上是内核。
+CUDA 上与 torch 2.6 实测前向/反向逐位一致（V100，见 ROUND108 文档）。
+
+=== English ===
+`x.erf()` / `T.erf(x)` and `x.erfc()`: error function and its complement.
+Core since R105 (was optional `contrib`-only before); since R108 CUDA tensors run the
+`cuda.py` `ewise_erf` kernel (forward + analytic backward `2/sqrt(pi)*e^{-x^2}`) while CPU
+falls back to the numpy/`math.erf` host reference.
+
+- Exact GELU uses it: `F.gelu(x)` default `approximate="none"` is `x*0.5*(1+erf(x/sqrt(2)))`.
+- ⚠️ the CPU host path uses scalar `math.erf` (float64) -> slow on big tensors; CUDA uses a kernel.
+  On V100 the CUDA path is bitwise-identical to torch 2.6 for forward/backward (see ROUND108).
+
+=== 示例 ===
+y = x.erf()
+g = x.erf().sum().backward()
+gx = T.functional.erf(x)          # same, functional spelling
+gx = T.erfc(x)                    # 1 - erf(x), no cancellation for large x
+
+=== 见也 ===
+op:gelu
+api:gelu_exact
+op:sigmoid

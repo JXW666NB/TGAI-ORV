@@ -4403,12 +4403,142 @@ extern "C" __global__ void rmsnorm_vecnorm_bwd_dw(const float* dy, const float* 
 '''
 
 
+# ===========================================================================
+# R108: elementwise math kernels (erf family, gelu_exact, sigmoid, log1p, ...)
+# 一个 kernel 一对前向/反向；标量写法与同文件其它 ewise_* 内核一致（block 256）。
+# ===========================================================================
+_R108_ELEMENTWISE_KERNELS = r"""
+extern "C" __global__ void ewise_erf(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = erff(a[i]);
+}
+extern "C" __global__ void ewise_erf_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = g[i] * (2.0f / 1.7724538509055160f) * expf(-x * x); }
+}
+extern "C" __global__ void ewise_erfc(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = erfcf(a[i]);
+}
+extern "C" __global__ void ewise_erfc_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = g[i] * (-2.0f / 1.7724538509055160f) * expf(-x * x); }
+}
+extern "C" __global__ void ewise_sigmoid(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = 1.0f / (1.0f + expf(-a[i]));
+}
+extern "C" __global__ void ewise_sigmoid_bwd(const float* y, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float v = y[i]; c[i] = g[i] * v * (1.0f - v); }
+}
+extern "C" __global__ void ewise_log1p(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = log1pf(a[i]);
+}
+extern "C" __global__ void ewise_log1p_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = g[i] / (1.0f + a[i]);
+}
+extern "C" __global__ void ewise_expm1(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = expm1f(a[i]);
+}
+extern "C" __global__ void ewise_expm1_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = g[i] * expf(a[i]);
+}
+extern "C" __global__ void ewise_log2(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = log2f(a[i]);
+}
+extern "C" __global__ void ewise_log2_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = g[i] / (a[i] * 0.6931471805599453f);
+}
+extern "C" __global__ void ewise_log10(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = log10f(a[i]);
+}
+extern "C" __global__ void ewise_log10_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = g[i] / (a[i] * 2.302585092994046f);
+}
+extern "C" __global__ void ewise_rsqrt(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = rsqrtf(a[i]);
+}
+extern "C" __global__ void ewise_rsqrt_bwd(const float* y, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float v = y[i]; c[i] = -0.5f * g[i] * v * v * v; }
+}
+extern "C" __global__ void ewise_square(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = a[i] * a[i];
+}
+extern "C" __global__ void ewise_square_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = 2.0f * g[i] * a[i];
+}
+extern "C" __global__ void ewise_sign(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : x); }
+}
+extern "C" __global__ void ewise_trunc(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = truncf(a[i]);
+}
+extern "C" __global__ void ewise_round(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = rintf(a[i]);
+}
+extern "C" __global__ void ewise_sinh(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = sinhf(a[i]);
+}
+extern "C" __global__ void ewise_sinh_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = g[i] * coshf(a[i]);
+}
+extern "C" __global__ void ewise_cosh(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = coshf(a[i]);
+}
+extern "C" __global__ void ewise_cosh_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = g[i] * sinhf(a[i]);
+}
+extern "C" __global__ void ewise_leaky_relu(const float* a, float* c, int n, float slope) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = (x > 0.0f) ? x : slope * x; }
+}
+extern "C" __global__ void ewise_leaky_relu_bwd(const float* a, const float* g, float* c, int n, float slope) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = (a[i] > 0.0f) ? g[i] : slope * g[i];
+}
+extern "C" __global__ void ewise_gelu_exact(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = 0.5f * x * (1.0f + erff(x * 0.7071067811865476f)); }
+}
+extern "C" __global__ void ewise_gelu_exact_bwd(const float* a, const float* g, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = a[i];
+        float cdf = 0.5f * (1.0f + erff(x * 0.7071067811865476f));
+        float pdf = 0.3989422804014327f * expf(-0.5f * x * x);
+        c[i] = g[i] * (cdf + x * pdf);
+    }
+}
+"""
+
+
 def _device_source():
     return (_CE_AND_HELPERS + "\n" + _M2_KERNELS + "\n" + _M3_KERNELS + "\n"
             + _M5_KERNELS + "\n" + _MOE_KERNELS + "\n" + _CAT_KERNELS + "\n"
             + _FP16_KERNELS + "\n" + _FUSED_KERNELS + "\n" + _VEC4_KERNELS
             + "\n" + _RMSNORM_VECNORM_KERNELS
-            + "\n" + _RMSNORM_VECNORM_BWD_KERNELS)
+            + "\n" + _RMSNORM_VECNORM_BWD_KERNELS
+            + "\n" + _R108_ELEMENTWISE_KERNELS)
 
 
 # Adafactor 扁平内核里每个线程处理几个元素。**必须等于 CUDA 源码里的 `ADA_PER`**
@@ -8734,6 +8864,127 @@ class CudaRuntime:
         return out
 
     # ---- 0.9.16：abs / relu / clamp / div 的 C 端入口 ----
+    # -------------------------------------------------------------- R108
+    # elementwise math (erf/sigmoid/log1p/... + gelu_exact); CUDA 优先实现
+    def _ewise1(self, kname, a, c=None):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch(kname, grid, block, [
+                self._ptr(a), self._ptr(out), (int(a.n), ctypes.c_int),
+            ])
+        return out
+
+    def _ewise1_bwd(self, kname, a, g):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch(kname, grid, block, [
+                self._ptr(a), self._ptr(g), self._ptr(out), (int(a.n), ctypes.c_int),
+            ])
+        return out
+
+    def erf(self, a):
+        return self._ewise1("ewise_erf", a)
+
+    def erf_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_erf_bwd", a, g)
+
+    def erfc(self, a):
+        return self._ewise1("ewise_erfc", a)
+
+    def erfc_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_erfc_bwd", a, g)
+
+    def sigmoid(self, a):
+        return self._ewise1("ewise_sigmoid", a)
+
+    def sigmoid_bwd(self, y, g):
+        return self._ewise1_bwd("ewise_sigmoid_bwd", y, g)
+
+    def log1p(self, a):
+        return self._ewise1("ewise_log1p", a)
+
+    def log1p_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_log1p_bwd", a, g)
+
+    def expm1(self, a):
+        return self._ewise1("ewise_expm1", a)
+
+    def expm1_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_expm1_bwd", a, g)
+
+    def log2(self, a):
+        return self._ewise1("ewise_log2", a)
+
+    def log2_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_log2_bwd", a, g)
+
+    def log10(self, a):
+        return self._ewise1("ewise_log10", a)
+
+    def log10_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_log10_bwd", a, g)
+
+    def rsqrt(self, a):
+        return self._ewise1("ewise_rsqrt", a)
+
+    def rsqrt_bwd(self, y, g):
+        return self._ewise1_bwd("ewise_rsqrt_bwd", y, g)
+
+    def square(self, a):
+        return self._ewise1("ewise_square", a)
+
+    def square_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_square_bwd", a, g)
+
+    def sign(self, a):
+        return self._ewise1("ewise_sign", a)
+
+    def trunc(self, a):
+        return self._ewise1("ewise_trunc", a)
+
+    def round(self, a):
+        return self._ewise1("ewise_round", a)
+
+    def sinh(self, a):
+        return self._ewise1("ewise_sinh", a)
+
+    def sinh_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_sinh_bwd", a, g)
+
+    def cosh(self, a):
+        return self._ewise1("ewise_cosh", a)
+
+    def cosh_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_cosh_bwd", a, g)
+
+    def leaky_relu(self, a, slope=0.01):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch("ewise_leaky_relu", grid, block, [
+                self._ptr(a), self._ptr(out), (int(a.n), ctypes.c_int),
+                (float(slope), ctypes.c_float),
+            ])
+        return out
+
+    def leaky_relu_bwd(self, a, g, slope=0.01):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch("ewise_leaky_relu_bwd", grid, block, [
+                self._ptr(a), self._ptr(g), self._ptr(out), (int(a.n), ctypes.c_int),
+                (float(slope), ctypes.c_float),
+            ])
+        return out
+
+    def gelu_exact(self, a):
+        return self._ewise1("ewise_gelu_exact", a)
+
+    def gelu_exact_bwd(self, a, g):
+        return self._ewise1_bwd("ewise_gelu_exact_bwd", a, g)
+
     def abs(self, a):
         out = self.empty(a.shape, dtype=np.float32)
         if a.n:

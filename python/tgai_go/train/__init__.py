@@ -6739,6 +6739,55 @@ except Exception:                          # noqa: BLE001 - 注册表只是给 c
     pass
 del _n
 
+# R107 / M2 batch 8: comparisons / logic / order stats / NaN-aware reductions / *_like
+from . import stats_ops as _stats_ops_impl                              # noqa: E402
+gt = _stats_ops_impl.gt
+ge = _stats_ops_impl.ge
+lt = _stats_ops_impl.lt
+le = _stats_ops_impl.le
+eq = _stats_ops_impl.eq
+ne = _stats_ops_impl.ne
+logical_and = _stats_ops_impl.logical_and
+logical_or = _stats_ops_impl.logical_or
+logical_xor = _stats_ops_impl.logical_xor
+logical_not = _stats_ops_impl.logical_not
+any = _stats_ops_impl.any
+all = _stats_ops_impl.all
+nanmean = _stats_ops_impl.nanmean
+nansum = _stats_ops_impl.nansum
+kthvalue = _stats_ops_impl.kthvalue
+median = _stats_ops_impl.median
+nanmedian = _stats_ops_impl.nanmedian
+nanquantile = _stats_ops_impl.nanquantile
+quantile = _stats_ops_impl.quantile
+equal = _stats_ops_impl.equal
+zeros_like = _stats_ops_impl.zeros_like
+ones_like = _stats_ops_impl.ones_like
+full_like = _stats_ops_impl.full_like
+empty_like = _stats_ops_impl.empty_like
+_stats_functional_masked_fill = _stats_ops_impl.masked_fill
+for _n in ("gt", "ge", "lt", "le", "eq", "ne", "logical_and", "logical_or",
+           "logical_xor", "logical_not", "any", "all", "nanmean", "nansum",
+           "kthvalue", "median", "nanmedian", "nanquantile", "quantile",
+           "equal", "zeros_like", "ones_like", "full_like", "empty_like"):
+    setattr(functional, _n, globals()[_n])
+    setattr(Tensor, _n, _elem_method(globals()[_n]))
+functional.masked_fill = _stats_functional_masked_fill
+try:
+    from . import ops_plugin as _ops_plugin_r107                          # noqa: E402
+    _ops_plugin_r107._CORE_NAMES = None
+    for _n in ("gt", "ge", "lt", "le", "eq", "ne", "logical_and", "logical_or",
+               "logical_xor", "logical_not", "any", "all", "nanmean", "nansum",
+               "kthvalue", "median", "nanmedian", "nanquantile", "quantile",
+               "equal", "zeros_like", "ones_like", "full_like", "empty_like"):
+        _ops_plugin_r107._REGISTRY.setdefault(
+            _n, dict(kind="tensor", fn=globals()[_n], backward=None,
+                     doc="core stats/compare op (R107)", source="core",
+                     replaced_core=False))
+except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
+    pass
+del _n
+
 # R106 / M2 batch 7: shape / view / stack / diagonal / mesh utilities
 from . import shape_view as _shape_view_impl                            # noqa: E402
 squeeze = _shape_view_impl.squeeze

@@ -1,0 +1,47 @@
+# R105 起 gelu 默认改为精确 erf 版（对齐 torch）；旧 tanh 近似需显式参数
+[ID] op:gelu
+[分类] compute
+[中文名] GELU（精确 erf 版为默认）
+[英文名] GELU (exact erf default)
+[作者] ORV
+
+=== 中文 ===
+`x.gelu()` / `T.functional.gelu(x)`：Gaussian Error Linear Unit。
+
+**R105 起默认是精确 erf 版**（`x·0.5·(1+erf(x/√2))`），与 `torch.nn.functional.gelu(x)` 默认
+（`approximate="none"`）一致。旧行为（tanh 近似）保留但须显式传：`gelu(x, approximate="tanh")`
+→ `x·0.5·(1+tanh(√(2/π)·(x+0.044715x³)))`。
+
+- 精确版反传：`Φ(x) + x·φ(x)`（`Φ=0.5(1+erf(x/√2))`，`φ=e^{−x²/2}/√(2π)`）；tanh 版走原组合式。
+- 顶层另有 `T.gelu_exact(x)`（不占 `functional`/`Tensor` 名，避免与 contrib 的 `gelu_exact` 冲突）；
+  `contrib.autoload()` 的 `gelu_exact` 与精确 gelu 同数学。
+- R108 起 CUDA 张量走 `ewise_gelu_exact` 内核（V100 与 torch 逐位一致）。
+
+⚠️ 与 torch 的 fp32 舍入：精确 gelu 与 torch 的实现在个别点差 1–2 ulp（相向误差 ~3.5e-6），
+测试容差用 rtol=1e-5 而不是 1e-6。
+
+=== English ===
+`x.gelu()` / `T.functional.gelu(x)`: GELU.
+
+Since R105 the **default is the exact erf form** `x*0.5*(1+erf(x/sqrt(2)))`, matching
+`torch.nn.functional.gelu(x)` default (`approximate="none"`). The old behaviour (tanh
+approximation) is kept but must be explicit: `gelu(x, approximate="tanh")`.
+
+- Exact backward: `Φ(x) + x·φ(x)`; tanh path uses the old composition.
+- Top-level `T.gelu_exact(x)` also exists (not on `functional`/`Tensor`, to avoid clashing with
+  contrib's `gelu_exact`); `contrib.autoload()`'s `gelu_exact` is mathematically the same.
+- Since R108 CUDA tensors run the `ewise_gelu_exact` kernel (bitwise identical to torch on V100).
+
+⚠️ fp32 rounding: exact gelu differs from torch by 1-2 ulp at a few points (rel ~3.5e-6);
+tests use rtol=1e-5, not 1e-6.
+
+=== 示例 ===
+y = x.gelu()                          # exact erf GELU (torch default)
+y = x.gelu(approximate="tanh")        # old tanh approximation
+y = T.functional.gelu(x)              # functional spelling
+y = T.gelu_exact(x)                   # top-level exact alias
+
+=== 见也 ===
+op:erf
+api:gelu_exact
+op:sigmoid
