@@ -7,7 +7,7 @@
 ## 1. 做了什么
 
 **CUDA 内核**（`cuda.py` 新增 `_R108_ELEMENTWISE_KERNELS` 源码字面量，挂进 `_device_source()`；
-`CudaRuntime` 新增对应方法）：16 个 elementwise op 的前向 + 解析反向（共 30 个 kernel）：
+`CudaRuntime` 新增对应方法）：16 个 elementwise op 的前向 + 解析反向（共 29 个 kernel：13 对 fwd/bwd + sign/trunc/round 3 个单向）：
 
 | 前向 | 反向 | 说明 |
 |---|---|---|
@@ -57,6 +57,16 @@ sign/trunc/round/sinh/cosh）都走这条路；**CPU numpy 路径保留为参考
 未写词条的 `op:tanh`——因为 `op:gelu` 现在已 documented；该测试文件在 tests/ 下未入库）。
 `T.help` 还会自动把新 CUDA 内核识别为 `kernel:ewise_erf` / `kernel:ewise_gelu_exact` … 等条目
 （`documented=False`，待写）。
+
+**R108b（同轮补，按 skill「先自省」：新内核/新算子要能在 `T.help` 里查到、带说明）**：
+1. `apilist._EN/_CN` 给 29 个 R108 内核补了中英双语说明 → `T.help(tag="内核", s="ewise_erf")`
+   现在显示「逐元素 erf(x)（CUDA erff）。/ Elementwise erf(x) via CUDA erff.」+ 参数签名。
+2. `_elem_method` 原来没把原函数 `__doc__` 带给 Tensor 方法 → `T.help(tag="算子")` 对 R105/R106/R107
+   的新方法显示空说明；R108b 补 `meth.__doc__ = fn.__doc__` → `T.help(tag="算子", s="gt")` /
+   `T.help(tag="算子", s="median")` 都能显示说明。
+3. 自审数错：实际 **29 个 kernel**（13 对 fwd/bwd + sign/trunc/round 3 个单向），不是 30；
+   CHANGELOG / ROADMAP / OP_PARITY_MATRIX / 本文档已改正。
+4. `tests/test_help_*.py` 7 个文件 **91 passed**；`T.help.check()` 仍 ok=True。
 注意：`functional`/`Tensor` 的 `gelu_exact` 未挂（避免与 contrib/示例插件同名冲突，见 R105），
 词条 `api:gelu_exact` 即顶层 `T.gelu_exact`。
 
@@ -64,10 +74,10 @@ sign/trunc/round/sinh/cosh）都走这条路；**CPU numpy 路径保留为参考
 
 - 本机相关套件（batch6/batch7/batch8/einsum/numeric/contrib/op_plugins/api/nn_ops/reductions...）
   **157 passed, 19 skipped**。
-- 全量（本机）：**1655 passed, 89 skipped, 23 failed** —— 23 个为同一批 pre-existing；较 R106 的 1646
-  增加 9（R107 batch8 测试），skipped 72→89（+17 = `test_elementwise_math_cuda.py` 在本机无 CUDA 自动 skip）。
+- 全量（本机，含 R108b）：**1659 passed, 89 skipped, 23 failed** —— 23 个为同一批 pre-existing；较 R106 的 1646
+  增加 9（R107 batch8）+ 4（R108b `tests/test_help_ops_r108.py`）；skipped 72→89（+17 = `test_elementwise_math_cuda.py` 在本机无 CUDA 自动 skip）。
   新增 wiki 词条曾让 `test_help_wiki_packaged` 2 项红（根 wiki 与包内副本不一致），把词条放到根 `wiki/` 并
-  `sync_wiki_package.py` 后恢复（37 passed）。
+  `sync_wiki_package.py` 后恢复（37 passed）；`tests/test_help_*.py` 7 文件 **91 passed**。
 - V100：见 §2 的 28 passed。
 
 ## 5. 边界

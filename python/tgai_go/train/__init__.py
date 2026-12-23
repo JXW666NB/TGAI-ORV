@@ -6716,6 +6716,8 @@ def _elem_method(fn):
     def meth(self, *a, **kw):
         return fn(self, *a, **kw)
     meth.__name__ = fn.__name__
+    # R108b: 把原函数 docstring 带过来，T.help(tag="算子") 才能显示说明（原本显示空）
+    meth.__doc__ = getattr(fn, "__doc__", None)
     return meth
 for _n in ("erf", "erfc", "sigmoid", "log1p", "expm1", "log2", "log10", "rsqrt",
            "square", "sign", "trunc", "round", "sinh", "cosh", "leaky_relu",
