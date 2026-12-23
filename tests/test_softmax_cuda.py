@@ -92,3 +92,15 @@ def test_cuda_cumsum():
 def torch_cumsum(t, d):
     import torch
     return torch.cumsum(t, d)
+
+@CUDA
+def test_cuda_functional_softmax_any_dim():
+    """R114: T.functional.softmax / log_softmax 在 CUDA 上支持任意 dim（非 lastdim 走组合回退，lastdim 走原生）。"""
+    X = _data()
+    for d in (0, 1, 2, -1):
+        _chk("F.softmax dim=%s" % d, X, lambda t, d=d: T.functional.softmax(t, dim=d),
+             lambda t, d=d: torch_softmax(t, d))
+        _chk("F.log_softmax dim=%s" % d, X, lambda t, d=d: T.functional.log_softmax(t, dim=d),
+             lambda t, d=d: torch_log_softmax(t, d))
+        _chk("F.softmax axis=%s" % d, X, lambda t, d=d: T.functional.softmax(t, axis=d),
+             lambda t, d=d: torch_softmax(t, d))

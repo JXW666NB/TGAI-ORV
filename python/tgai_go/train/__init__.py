@@ -3264,7 +3264,12 @@ class _Functional:
         if dim is not None:
             axis = dim
         if getattr(x, "device", "cpu") == "cuda":
-            return _softmax_cuda(x, axis)
+            nd = len(tuple(x.shape))
+            if nd >= 1 and int(axis) % nd == nd - 1:
+                return _softmax_cuda(x, axis)          # 原生 lastdim 内核（快）
+            # R114: 非 lastdim → 通用组合路径（indexing._cuda_softmax_core），支持任意 dim
+            from . import indexing as _ix114
+            return _ix114.softmax(x, dim=int(axis))
         m = x.data.max(axis=axis, keepdims=True)
         z = x - Tensor(m)                     # 常数，不参与求导
         e = z.exp()
@@ -3275,7 +3280,11 @@ class _Functional:
         if dim is not None:
             axis = dim
         if getattr(x, "device", "cpu") == "cuda":
-            return _log_softmax_cuda(x, axis)
+            nd = len(tuple(x.shape))
+            if nd >= 1 and int(axis) % nd == nd - 1:
+                return _log_softmax_cuda(x, axis)       # 原生 lastdim 内核（快）
+            from . import indexing as _ix114
+            return _ix114.log_softmax(x, dim=int(axis))
         m = x.data.max(axis=axis, keepdims=True)
         z = x - Tensor(m)
         e = z.exp()
