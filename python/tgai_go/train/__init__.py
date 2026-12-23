@@ -6519,6 +6519,13 @@ from . import context_parallel as _cp_impl                           # noqa: E40
 ring_kv_order = _cp_impl.ring_kv_order
 ring_blockwise_attention = _cp_impl.ring_blockwise_attention
 ring_attention_same_math_selftest = _cp_impl.ring_attention_same_math_selftest
+from . import expert_parallel as _ep_impl                           # noqa: E402
+ep_expert_range = _ep_impl.ep_expert_range
+ep_init_params = _ep_impl.ep_init_params
+ep_local_partial = _ep_impl.ep_local_partial
+ep_dense_reference_torch = _ep_impl.ep_dense_reference_torch
+run_ep_same_math_selftest = _ep_impl.run_ep_same_math_selftest
+run_multiprocess_ep_selftest = _ep_impl.run_multiprocess_ep_selftest
 from . import zero1 as _zero1_impl                                  # noqa: E402
 zero1_adam_step = _zero1_impl.zero1_adam_step
 run_multiprocess_zero1_selftest = _zero1_impl.run_multiprocess_zero1_selftest
