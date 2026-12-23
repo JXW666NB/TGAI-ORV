@@ -80,13 +80,23 @@ def tanh(x):
     return sigmoid(x * 2.0) * 2.0 - 1.0
 
 
-def gelu(x, approximate="tanh"):
-    """GELU。目前只支持 tanh 近似（精确版需要 erf）。"""
-    if approximate not in ("tanh", None, "none"):
-        raise ValueError("gelu: 只支持 approximate='tanh'（精确版需要 erf 算子，尚未实现）" + "。修法：传 approximate=「tanh」；要精确版需先实现 erf 算子")
-    c = float(np.sqrt(2.0 / np.pi))
-    inner = (x + (x * x * x) * 0.044715) * c
-    return x * 0.5 * (_ones_like(x) + tanh(inner))
+def gelu(x, approximate="none"):
+    """GELU，与 torch.nn.functional.gelu 默认语义一致（R105 起）。
+
+    approximate="none"（默认，与 torch 默认一致）→ 精确 erf 版（R105 新增 erf 原语）；
+    approximate="tanh" → tanh 近似（旧行为，保留以兼容旧调用）。
+    """
+    ap = "none" if approximate is None else str(approximate).lower()
+    if ap == "none":
+        from .elementwise_math import gelu_exact
+        return gelu_exact(x)
+    if ap == "tanh":
+        c = float(np.sqrt(2.0 / np.pi))
+        inner = (x + (x * x * x) * 0.044715) * c
+        return x * 0.5 * (_ones_like(x) + tanh(inner))
+    raise ValueError(
+        "gelu: approximate 只能是 'none' 或 'tanh'（收到 %r）" % (approximate,)
+        + "。修法：approximate='none'（精确）或 approximate='tanh'（近似）")
 
 
 def linear(x, weight, bias=None):

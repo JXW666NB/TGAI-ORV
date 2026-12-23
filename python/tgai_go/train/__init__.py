@@ -2308,7 +2308,7 @@ class Tensor:
         from . import nn_ops as _O
         return _O.tanh(self)
 
-    def gelu(self, approximate="tanh"):
+    def gelu(self, approximate="none"):
         from . import nn_ops as _O
         return _O.gelu(self, approximate=approximate)
 
@@ -3203,7 +3203,7 @@ class _Functional:
         return _O.tanh(x)
 
     @staticmethod
-    def gelu(x: Tensor, approximate: str = "tanh") -> Tensor:
+    def gelu(x: Tensor, approximate: str = "none") -> Tensor:
         from . import nn_ops as _O
         return _O.gelu(x, approximate=approximate)
 
@@ -6690,3 +6690,51 @@ from .tg_bridge import (tg_export_safetensors, tg_export_hf_dir, tg_export_gguf,
                         orv_to_hf_name)
 # R79 / M2: group-limited MoE routing helper
 from .moe_routing import group_limited_topk  # noqa: E402,F401
+
+# R105 / M2 batch 6: elementwise math primitives (CPU host, custom backward)
+from . import elementwise_math as _elem_impl                            # noqa: E402
+erf = _elem_impl.erf
+erfc = _elem_impl.erfc
+sigmoid = _elem_impl.sigmoid
+log1p = _elem_impl.log1p
+expm1 = _elem_impl.expm1
+log2 = _elem_impl.log2
+log10 = _elem_impl.log10
+rsqrt = _elem_impl.rsqrt
+square = _elem_impl.square
+sign = _elem_impl.sign
+trunc = _elem_impl.trunc
+round = _elem_impl.round
+sinh = _elem_impl.sinh
+cosh = _elem_impl.cosh
+leaky_relu = _elem_impl.leaky_relu
+isclose = _elem_impl.isclose
+allclose = _elem_impl.allclose
+gelu_exact = _elem_impl.gelu_exact
+def _elem_method(fn):
+    """把 elementwise 函数挂成 Tensor 方法（x.erf() 等），与 contrib 之前的行为一致。"""
+    def meth(self, *a, **kw):
+        return fn(self, *a, **kw)
+    meth.__name__ = fn.__name__
+    return meth
+for _n in ("erf", "erfc", "sigmoid", "log1p", "expm1", "log2", "log10", "rsqrt",
+           "square", "sign", "trunc", "round", "sinh", "cosh", "leaky_relu",
+           "isclose", "allclose"):
+    setattr(functional, _n, globals()[_n])
+    setattr(Tensor, _n, _elem_method(globals()[_n]))
+# gelu_exact 只挂顶层 T.gelu_exact（不在 functional/Tensor 上占名），
+# 避免与 contrib / 示例插件里同名的 gelu_exact 冲突。
+try:
+    from . import ops_plugin as _ops_plugin_r105                          # noqa: E402
+    _ops_plugin_r105._CORE_NAMES = None   # 让已缓存的 core 名集合重新计算（含新方法）
+    for _n in ("erf", "erfc", "sigmoid", "log1p", "expm1", "log2", "log10", "rsqrt",
+               "square", "sign", "trunc", "round", "sinh", "cosh", "leaky_relu",
+               "isclose", "allclose"):
+        _fn = globals()[_n]
+        _ops_plugin_r105._REGISTRY.setdefault(
+            _n, dict(kind="tensor", fn=_fn, backward=None,
+                     doc="core elementwise math (R105)", source="core",
+                     replaced_core=False))
+except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
+    pass
+del _n
