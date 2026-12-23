@@ -60,9 +60,55 @@ def _norm_dim(dim, ndim, name="dim"):
 # comparisons
 # ---------------------------------------------------------------------------
 
+# ---- R111: CUDA bool tensors（comparisons / logical / any / all） ----
+_CMP_OPCODE = {"gt": 0, "ge": 1, "lt": 2, "le": 3, "eq": 4, "ne": 5}
+_CMP_FLIP = {"gt": "lt", "ge": "le", "lt": "gt", "le": "ge", "eq": "eq", "ne": "ne"}
+_LOGIC_OPCODE = {"logical_and": 0, "logical_or": 1, "logical_xor": 2}
+
+
+def _is_cuda_t(x):
+    return isinstance(x, Tensor) and getattr(x, "device", "cpu") == "cuda"
+
+
+def _bool_cuda_tensor(buf):
+    """float 0/1 的 CUDA buffer → dtype=torch.bool 的 CUDA Tensor（R111 dtype 跟踪）。"""
+    from . import _wrap_dtype
+    return Tensor._from_gpu(buf, dtype=_wrap_dtype(np.dtype("bool")))
+
+
+def _cuda_broadcast_pair(ta, tb):
+    """shape 不同的两个 CUDA 张量用 +zeros 广播到共同 shape（ORV CUDA 支持 broadcast add）。"""
+    import tgai_go.train as T
+    bs = tuple(np.broadcast_shapes(tuple(ta.shape), tuple(tb.shape)))
+    z = T.zeros(*bs, device="cuda")
+    return ta + z, tb + z
+
+
+def _cuda_cmp(ta, b, name):
+    """ta 是 CUDA Tensor；b 为 CUDA Tensor / 标量 / numpy 数组 / CPU 0-d 张量。"""
+    from . import _cuda
+    rt = _cuda()
+    op = _CMP_OPCODE[name]
+    if _is_cuda_t(b):
+        if tuple(ta.shape) == tuple(b.shape):
+            return _bool_cuda_tensor(rt.cmp_tt(ta._gpu, b._gpu, op))
+        ta2, b2 = _cuda_broadcast_pair(ta, b)
+        return _bool_cuda_tensor(rt.cmp_tt(ta2._gpu, b2._gpu, op))
+    bnp = _np(b) if isinstance(b, Tensor) else np.asarray(b)
+    if bnp.ndim == 0:
+        return _bool_cuda_tensor(rt.cmp_ts(ta._gpu, float(bnp), op))
+    import tgai_go.train as T
+    tb = T.tensor(np.asarray(bnp, np.float32)).cuda()
+    return _cuda_cmp(ta, tb, name)
+
+
 def _cmp(a, b, op, name):
     ta = _t(a)
     tb = _t(b)
+    if _is_cuda_t(ta):
+        return _cuda_cmp(ta, tb, name)
+    if _is_cuda_t(tb):
+        return _cuda_cmp(tb, ta, _CMP_FLIP[name])
     _require_cpu(ta, tb)
     av = np.asarray(_np(ta), dtype=np.float64)
     bv = np.asarray(_np(tb), dtype=np.float64)
@@ -106,6 +152,24 @@ def ne(input, other):
 def _logical(a, b, op, name):
     ta = _t(a)
     tb = _t(b)
+    if _is_cuda_t(ta) and _is_cuda_t(tb):
+        from . import _cuda
+        rt = _cuda()
+        if tuple(ta.shape) != tuple(tb.shape):
+            ta, tb = _cuda_broadcast_pair(ta, tb)
+        return _bool_cuda_tensor(rt.logical_tt(ta._gpu, tb._gpu, _LOGIC_OPCODE[name]))
+    if _is_cuda_t(ta) != _is_cuda_t(tb):
+        # 标量 other 可提升为 CUDA 全量张量；其它混用明确报错
+        if _is_cuda_t(ta) and np.ndim(_np(tb)) == 0:
+            import tgai_go.train as T
+            tb = T.full(tuple(ta.shape), float(_np(tb)), device="cuda")
+            return _logical(ta, tb, op, name)
+        if _is_cuda_t(tb) and np.ndim(_np(ta)) == 0:
+            import tgai_go.train as T
+            ta = T.full(tuple(tb.shape), float(_np(ta)), device="cuda")
+            return _logical(ta, tb, op, name)
+        raise NotImplementedError(
+            "logical_* 不能混用 CPU 和 CUDA 张量" + "。修法：把两个张量放到同一设备（.cuda()/.cpu()）")
     _require_cpu(ta, tb)
     return _bool_tensor(op(np.asarray(_np(ta)).astype(bool),
                            np.asarray(_np(tb)).astype(bool)))
@@ -129,6 +193,9 @@ def logical_xor(input, other):
 def logical_not(input):
     """torch.logical_not → bool Tensor。"""
     t = _t(input)
+    if _is_cuda_t(t):
+        from . import _cuda
+        return _bool_cuda_tensor(_cuda().logical_not(t._gpu))
     _require_cpu(t)
     return _bool_tensor(np.logical_not(np.asarray(_np(t)).astype(bool)))
 
@@ -142,6 +209,15 @@ def any(input=None, dim=None, keepdim=False):
     if not isinstance(input, Tensor):
         return _b.any(input)
     t = _t(input)
+    if _is_cuda_t(t):
+        if dim is None:
+            return bool(np.any(np.asarray(_np(t)).astype(bool)))
+        from . import _cuda
+        rt = _cuda()
+        d = _norm_dim(dim, len(tuple(t.shape)), "dim")
+        bm = _bool_cuda_tensor(rt.cmp_ts(t._gpu, 0.0, 5))          # x != 0
+        sres = bm.sum(axis=d, keepdims=bool(keepdim))
+        return _bool_cuda_tensor(rt.cmp_ts(sres._gpu, 0.0, 0))     # sum > 0
     _require_cpu(t)
     a = np.asarray(_np(t)).astype(bool)
     if dim is None:
@@ -157,6 +233,17 @@ def all(input=None, dim=None, keepdim=False):
     if not isinstance(input, Tensor):
         return _b.all(input)
     t = _t(input)
+    if _is_cuda_t(t):
+        if dim is None:
+            return bool(np.all(np.asarray(_np(t)).astype(bool)))
+        from . import _cuda
+        rt = _cuda()
+        shp = tuple(t.shape)
+        d = _norm_dim(dim, len(shp), "dim")
+        n_along = int(shp[d])
+        bm = _bool_cuda_tensor(rt.cmp_ts(t._gpu, 0.0, 5))          # x != 0
+        sres = bm.sum(axis=d, keepdims=bool(keepdim))
+        return _bool_cuda_tensor(rt.cmp_ts(sres._gpu, float(n_along), 4))  # sum == n
     _require_cpu(t)
     a = np.asarray(_np(t)).astype(bool)
     if dim is None:
@@ -471,6 +558,22 @@ def nanquantile(input, q, dim=None, keepdim=False):
 def masked_fill(input, mask, value):
     """torch.masked_fill(input, mask, value)：mask True 位置填 value（返回新 Tensor，可微）。"""
     t = _t(input)
+    if _is_cuda_t(t):
+        # CUDA：组合实现 x*(1-m) + m*v（同 Tensor.masked_fill 的 CUDA 分支）；bool CUDA/CPU mask 均可
+        import tgai_go.train as T
+        m = (mask.to_numpy() if isinstance(mask, Tensor) else np.asarray(mask, dtype=bool))
+        m = np.asarray(m, dtype=bool)
+        if tuple(m.shape) != tuple(t.shape):
+            try:
+                m = np.broadcast_to(m, tuple(t.shape))
+            except Exception:
+                raise ValueError("masked_fill: mask 形状 %s 不能广播到输入 %s"
+                                 % (m.shape, tuple(t.shape)) + "。修法：mask 与 input 同形或可广播")
+        mt = T.tensor(np.ascontiguousarray(m.astype(np.float32))).cuda()
+        # CUDA 上标量减张量/标量加张量不支持（_add_cuda 要求两个 CUDA tensor）→
+        # 用 ones + mt*(-1) 构造 1-m（都是 CUDA 同形张量）。
+        notm = T.ones(*tuple(t.shape), device="cuda") + mt * (-1.0)
+        return t * notm + mt * float(value)
     _require_cpu(t)
     mv = _np(mask) if not isinstance(mask, Tensor) else _np(mask)
     m = np.asarray(mv, dtype=bool)

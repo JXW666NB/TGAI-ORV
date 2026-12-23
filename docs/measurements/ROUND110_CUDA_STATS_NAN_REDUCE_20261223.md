@@ -55,9 +55,9 @@
 
 ## 5. 边界
 
-- 仅 **nansum / nanmean / `*_like` / equal** 上了 CUDA。
-- **仍 CPU-only**：`gt/ge/lt/le/eq/ne`、`logical_*`、`any/all`（需 CUDA bool dtype）、
-  `kthvalue/median/nanmedian/quantile/nanquantile`（需排序）、`masked_fill`（需 bool mask）。
+- R110 把 **nansum / nanmean / `*_like` / equal** 上了 CUDA；**R111 又补了** `gt/ge/lt/le/eq/ne`、`logical_*`、
+  `any/all`（CUDA bool dtype，见 `ROUND111_CUDA_BOOL_COMPARE_LOGICAL_20261223.md`）与 `masked_fill`。
+- **仍 CPU-only**：`kthvalue/median/nanmedian/quantile/nanquantile`（需排序）。
 - CUDA nanmean/nansum 是**组合实现**（nan_to_zero + sum + div，非单 fused reduction）；性能未测。
 - `equal` 在 CUDA 上会 d2h 同步（一次拷贝）；`*_like` 忽略 dtype/device 参数（恒 float32/cuda 同输入）。
 - 仅 float32。

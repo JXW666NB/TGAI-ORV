@@ -93,6 +93,11 @@ _EN = {
     "cast_bf16_to_f32": "bf16 -> fp32 widening (exact bit shift).",
     "index_gather8": "Gather rows by index.",
     "index_scatter_add8": "Scatter-add rows by index (atomic accumulate).",
+    # ---- R111 comparison / logical kernels (float 0/1 buffer -> bool CUDA Tensor) ----
+    "ewise_cmp_tt": "Elementwise comparison of two tensors (op: 0 gt,1 ge,2 lt,3 le,4 eq,5 ne) -> 0/1 buffer.",
+    "ewise_cmp_ts": "Elementwise comparison tensor vs scalar (op: 0 gt,1 ge,2 lt,3 le,4 eq,5 ne) -> 0/1.",
+    "ewise_logical_tt": "Elementwise logical op on two tensors (op: 0 and,1 or,2 xor), nonzero -> true.",
+    "ewise_logical_not": "Elementwise logical NOT: nonzero -> 0, else 1.",
     # ---- R110 NaN-aware reduction helper kernels ----
     "ewise_nan_to_zero": "NaN -> 0 (keeps other values); nansum/nanmean CUDA forward helper.",
     "ewise_nan_to_zero_bwd": "NaN-aware zeroing backward: dx = isnan ? g*0 : g (g=inf gives nan, matching torch nanmean all-NaN grad).",
@@ -187,6 +192,11 @@ _CN = {
     "compact_bf16": "把本张量改成 bf16 存储（省一半显存），读时临时升回 fp32。",
     "transpose": "二维转置；记录为惰性转置，供 matmul 走 gemm_nt 省一次拷贝。",
     "detach": "脱离计算图（注意：ORV 上是**拷贝**而非视图）。",
+    # ---- R111 比较 / 逻辑内核（float 0/1 缓冲 → bool CUDA Tensor）----
+    "ewise_cmp_tt": "逐元素比较两个张量（op：0 gt、1 ge、2 lt、3 le、4 eq、5 ne）→ 0/1。",
+    "ewise_cmp_ts": "逐元素张量 vs 标量比较（op 同上）→ 0/1。",
+    "ewise_logical_tt": "逐元素逻辑运算（op：0 and、1 or、2 xor），非零为真。",
+    "ewise_logical_not": "逐元素逻辑非：非零 → 0，否则 1。",
     # ---- R110 NaN-aware reduction helper kernels ----
     "ewise_nan_to_zero": "NaN → 0（其余值不变）；nansum/nanmean 的 CUDA 前向辅助。",
     "ewise_nan_to_zero_bwd": "NaN 感知清零的反向：isnan ? g*0 : g（g=inf 时得 nan，与 torch nanmean 全 NaN 梯度一致）。",

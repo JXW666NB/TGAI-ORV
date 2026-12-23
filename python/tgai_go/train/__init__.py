@@ -710,7 +710,7 @@ class Tensor:
     """最小可用的张量：数据 + 梯度 + 反向闭包。"""
 
     __slots__ = ("data", "grad", "requires_grad", "_parents", "_bwd", "device", "_gpu_raw",
-                 "_lazy_T", "_lazy_shape", "_bf16_store", "_bf16_shape")
+                 "_lazy_T", "_lazy_shape", "_bf16_store", "_bf16_shape", "_dtype")
     __array_priority__ = 1000        # 让 ndarray <op> Tensor 走我们的 __r*__
 
     @property
@@ -761,7 +761,7 @@ class Tensor:
         self._gpu = _cuda().h2d(arr)
 
     @classmethod
-    def _from_gpu(cls, gpu, requires_grad=False, _parents=(), _backward=None):
+    def _from_gpu(cls, gpu, requires_grad=False, _parents=(), _backward=None, dtype=None):
         obj = cls.__new__(cls)
         obj.device = "cuda"
         obj._gpu = gpu
@@ -785,6 +785,7 @@ class Tensor:
         obj._lazy_shape = None
         obj._bf16_store = None
         obj._bf16_shape = None
+        obj._dtype = dtype          # R111: 仅 bool 等非 float32 CUDA 张量使用（None ⇒ float32）
         return obj
 
     def _cpu_only(self, op):
@@ -810,7 +811,8 @@ class Tensor:
     @property
     def dtype(self):
         if self.data is None:
-            return float32
+            dt = getattr(self, "_dtype", None)
+            return float32 if dt is None else dt
         return _wrap_dtype(self.data.dtype)
 
     def numel(self):
@@ -2290,7 +2292,10 @@ class Tensor:
             # ⇒ 会静默产出 nan（实测：CUDA 上返回 nan 而不是报错）。
             # 这里改成组合实现 x*(1−m) + v*m：只用已有算子，梯度自动只在未掩码处流。
             mt = _as_tensor(np.ascontiguousarray(m.astype(np.float32))).to("cuda")
-            return self * (1.0 - mt) + mt * float(value)
+            # R111: CUDA 上不支持标量减/加张量（_add_cuda 要求两个 CUDA tensor）→
+            # 用 ones + mt*(-1) 构造 1-m（原 `1.0 - mt` 会走 __rsub__ → 报混用）。
+            notm = _as_tensor(np.ones(m.shape, np.float32)).to("cuda") + mt * (-1.0)
+            return self * notm + mt * float(value)
         out = Tensor(np.where(m, np.float32(value), self.data),
                      requires_grad=self.requires_grad, _parents=(self,))
         keep = (~m).astype(np.float32)
@@ -2334,8 +2339,13 @@ class Tensor:
         if self.device == "cuda":
             src = getattr(self, "_lazy_T", None)
             if src is not None:
-                return _cuda().d2h(_cuda().transpose2d(src._gpu))
-            return _cuda().d2h(self._gpu)
+                arr = _cuda().d2h(_cuda().transpose2d(src._gpu))
+            else:
+                arr = _cuda().d2h(self._gpu)
+            dt = getattr(self, "_dtype", None)     # R111: bool CUDA 张量转回 numpy bool
+            if dt is not None and dt != float32:
+                return np.asarray(arr).astype(_numpy_dtype(dt))
+            return arr
         return self.data
 
 

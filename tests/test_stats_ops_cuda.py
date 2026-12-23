@@ -100,3 +100,99 @@ def test_cuda_like_creators_and_equal():
     assert T.equal(x, T.tensor(np.arange(6, dtype=np.float32).reshape(2, 3)).cuda()) is True
     assert T.equal(x, T.tensor(np.zeros((2, 3), np.float32)).cuda()) is False
     assert T.equal(x, T.tensor(np.zeros((3,), np.float32)).cuda()) is False
+
+@CUDA
+def test_cuda_comparisons_return_bool_cuda_tensors():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("torch 没有 CUDA")
+    a_np = np.array([1., 2., 3., np.nan, -1., 2.], np.float32)
+    b_np = np.array([2., 2., 1., 2., -1., np.nan], np.float32)
+    a = T.tensor(a_np.copy()).cuda(); b = T.tensor(b_np.copy()).cuda()
+    ta = torch.tensor(a_np, device="cuda"); tb = torch.tensor(b_np, device="cuda")
+    for nm in ("gt", "ge", "lt", "le", "eq", "ne"):
+        r = getattr(T, nm)(a, b)
+        tr = getattr(torch, nm)(ta, tb)
+        assert r.device == "cuda" and str(r.dtype) == "torch.bool", (nm, r.dtype)
+        arr = r.to_numpy()
+        assert arr.dtype == bool
+        np.testing.assert_array_equal(arr, tr.cpu().numpy(), err_msg=nm)
+        # scalar other
+        rs = getattr(T, nm)(a, 2.0)
+        np.testing.assert_array_equal(rs.to_numpy(), getattr(torch, nm)(ta, 2.0).cpu().numpy())
+    # broadcast tensor-vs-tensor
+    x = T.tensor(np.arange(6., dtype=np.float32).reshape(2, 3)).cuda()
+    y = T.tensor(np.array([1., 2., 3.], np.float32)).cuda()
+    r = T.gt(x, y)
+    tr = torch.gt(torch.arange(6., device="cuda").reshape(2, 3),
+                  torch.tensor([1., 2., 3.], device="cuda"))
+    assert tuple(r.shape) == (2, 3)
+    np.testing.assert_array_equal(r.to_numpy(), tr.cpu().numpy())
+
+
+@CUDA
+def test_cuda_logical_ops_return_bool():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("torch 没有 CUDA")
+    la = T.tensor(np.array([1., 0., 2.5, 0.], np.float32)).cuda()
+    lb = T.tensor(np.array([0., 0., 1., 3.], np.float32)).cuda()
+    tla = torch.tensor([1., 0., 2.5, 0.], device="cuda")
+    tlb = torch.tensor([0., 0., 1., 3.], device="cuda")
+    for nm in ("logical_and", "logical_or", "logical_xor"):
+        r = getattr(T, nm)(la, lb); tr = getattr(torch, nm)(tla, tlb)
+        assert r.device == "cuda" and str(r.dtype) == "torch.bool"
+        np.testing.assert_array_equal(r.to_numpy(), tr.cpu().numpy(), err_msg=nm)
+    r = T.logical_not(la); tr = torch.logical_not(tla)
+    assert str(r.dtype) == "torch.bool"
+    np.testing.assert_array_equal(r.to_numpy(), tr.cpu().numpy())
+    # scalar other
+    r = T.logical_and(la, 1.0)
+    np.testing.assert_array_equal(r.to_numpy(), torch.logical_and(tla, tla.bool()).cpu().numpy())
+
+
+@CUDA
+def test_cuda_any_all():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("torch 没有 CUDA")
+    m = np.array([[1., 0.], [1., 1.]], np.float32)
+    mm = T.tensor(m.copy()).cuda(); tm = torch.tensor(m, device="cuda")
+    assert T.any(mm) is True and T.all(mm) is False
+    assert T.any(mm) == bool(torch.any(tm).item())
+    assert T.all(mm) == bool(torch.all(tm).item())
+    for nm in ("any", "all"):
+        r = getattr(T, nm)(mm, dim=1); tr = getattr(torch, nm)(tm, dim=1)
+        assert r.device == "cuda" and str(r.dtype) == "torch.bool"
+        np.testing.assert_array_equal(r.to_numpy(), tr.cpu().numpy(), err_msg=nm)
+        rk = getattr(T, nm)(mm, dim=0, keepdim=True); trk = getattr(torch, nm)(tm, dim=0, keepdim=True)
+        assert tuple(rk.shape) == tuple(trk.shape)
+        np.testing.assert_array_equal(rk.to_numpy(), trk.cpu().numpy(), err_msg=nm + " keepdim")
+    z = T.tensor(np.array([0., 0.], np.float32)).cuda()
+    assert T.any(z) is False and T.all(z) is False
+    n = T.tensor(np.array([np.nan, 1.], np.float32)).cuda()
+    assert T.any(n) is True
+    # all over a zero-length reduced dim is True (torch)
+    e2 = T.tensor(np.zeros((2, 0), np.float32)).cuda()
+    np.testing.assert_array_equal(T.all(e2, dim=1).to_numpy(), np.array([True, True]))
+
+
+@CUDA
+def test_cuda_masked_fill_bool_mask_and_grad():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("torch 没有 CUDA")
+    a_np = np.array([-1.0, 2.0, 0.0, 3.0], np.float32)
+    a = T.tensor(a_np.copy()).cuda(); a.requires_grad = True
+    mask = T.gt(a, 0.0)                     # bool CUDA mask from comparison
+    y = T.functional.masked_fill(a, mask, 7.0)
+    b = torch.tensor(a_np.copy(), requires_grad=True, device="cuda")
+    tb = torch.masked_fill(b, torch.gt(b, 0.0), 7.0)
+    np.testing.assert_array_equal(y.to_numpy(), tb.detach().cpu().numpy())
+    g = np.array([1.0, 2.0, 3.0, 4.0], np.float32)
+    y.backward(T.tensor(g.copy()).cuda())
+    tb.backward(torch.tensor(g.copy(), device="cuda"))
+    np.testing.assert_allclose(a.grad.to_numpy(), b.grad.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
+    # CPU numpy mask also accepted for CUDA input
+    y2 = T.functional.masked_fill(a, np.array([True, False, True, False]), 5.0)
+    np.testing.assert_array_equal(y2.to_numpy(), np.array([5.0, 2.0, 5.0, 3.0], np.float32))

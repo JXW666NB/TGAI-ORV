@@ -4613,6 +4613,56 @@ extern "C" __global__ void ewise_notnan(const float* a, float* c, int n) {
 """
 
 
+# ===========================================================================
+# R111: comparison / logical kernels（CUDA bool 张量：输出 float 0/1 buffer，由
+#   stats_ops 用 Tensor._from_gpu(..., dtype=torch.bool) 包成 bool dtype）
+#   op codes (cmp): 0 gt, 1 ge, 2 lt, 3 le, 4 eq, 5 ne
+#   op codes (logical): 0 and, 1 or, 2 xor
+# ===========================================================================
+_R111_CMP_KERNELS = r"""
+extern "C" __global__ void ewise_cmp_tt(const float* a, const float* b, float* c, int n, int op) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = a[i], y = b[i], r = 0.0f;
+        if (op == 0) r = (x > y) ? 1.0f : 0.0f;
+        else if (op == 1) r = (x >= y) ? 1.0f : 0.0f;
+        else if (op == 2) r = (x < y) ? 1.0f : 0.0f;
+        else if (op == 3) r = (x <= y) ? 1.0f : 0.0f;
+        else if (op == 4) r = (x == y) ? 1.0f : 0.0f;
+        else r = (x != y) ? 1.0f : 0.0f;
+        c[i] = r;
+    }
+}
+extern "C" __global__ void ewise_cmp_ts(const float* a, float b, float* c, int n, int op) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = a[i], r = 0.0f;
+        if (op == 0) r = (x > b) ? 1.0f : 0.0f;
+        else if (op == 1) r = (x >= b) ? 1.0f : 0.0f;
+        else if (op == 2) r = (x < b) ? 1.0f : 0.0f;
+        else if (op == 3) r = (x <= b) ? 1.0f : 0.0f;
+        else if (op == 4) r = (x == b) ? 1.0f : 0.0f;
+        else r = (x != b) ? 1.0f : 0.0f;
+        c[i] = r;
+    }
+}
+extern "C" __global__ void ewise_logical_tt(const float* a, const float* b, float* c, int n, int op) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        bool x = a[i] != 0.0f, y = b[i] != 0.0f, r;
+        if (op == 0) r = x && y;
+        else if (op == 1) r = x || y;
+        else r = (x != y);
+        c[i] = r ? 1.0f : 0.0f;
+    }
+}
+extern "C" __global__ void ewise_logical_not(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = (a[i] != 0.0f) ? 0.0f : 1.0f;
+}
+"""
+
+
 def _device_source():
     return (_CE_AND_HELPERS + "\n" + _M2_KERNELS + "\n" + _M3_KERNELS + "\n"
             + _M5_KERNELS + "\n" + _MOE_KERNELS + "\n" + _CAT_KERNELS + "\n"
@@ -4621,7 +4671,8 @@ def _device_source():
             + "\n" + _RMSNORM_VECNORM_BWD_KERNELS
             + "\n" + _R108_ELEMENTWISE_KERNELS
             + "\n" + _R109_DIAG_KERNELS
-            + "\n" + _R110_NAN_KERNELS)
+            + "\n" + _R110_NAN_KERNELS
+            + "\n" + _R111_CMP_KERNELS)
 
 
 # Adafactor 扁平内核里每个线程处理几个元素。**必须等于 CUDA 源码里的 `ADA_PER`**
@@ -9150,6 +9201,41 @@ class CudaRuntime:
 
     def notnan(self, a):
         return self._ewise1("ewise_notnan", a)
+
+    # -------------------------------------------------------------- R111
+    # comparison / logical kernels (float 0/1 buffers; wrapped as bool dtype by caller)
+    def cmp_tt(self, a, b, op):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch("ewise_cmp_tt", grid, block, [
+                self._ptr(a), self._ptr(b), self._ptr(out), (int(a.n), ctypes.c_int),
+                (int(op), ctypes.c_int),
+            ])
+        return out
+
+    def cmp_ts(self, a, b, op):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch("ewise_cmp_ts", grid, block, [
+                self._ptr(a), (float(b), ctypes.c_float), self._ptr(out),
+                (int(a.n), ctypes.c_int), (int(op), ctypes.c_int),
+            ])
+        return out
+
+    def logical_tt(self, a, b, op):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch("ewise_logical_tt", grid, block, [
+                self._ptr(a), self._ptr(b), self._ptr(out), (int(a.n), ctypes.c_int),
+                (int(op), ctypes.c_int),
+            ])
+        return out
+
+    def logical_not(self, a):
+        return self._ewise1("ewise_logical_not", a)
 
     def abs(self, a):
         out = self.empty(a.shape, dtype=np.float32)
