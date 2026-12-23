@@ -6738,3 +6738,45 @@ try:
 except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
     pass
 del _n
+
+# R106 / M2 batch 7: shape / view / stack / diagonal / mesh utilities
+from . import shape_view as _shape_view_impl                            # noqa: E402
+squeeze = _shape_view_impl.squeeze
+unsqueeze = _shape_view_impl.unsqueeze
+flatten = _shape_view_impl.flatten
+tile = _shape_view_impl.tile
+repeat = _shape_view_impl.repeat
+movedim = _shape_view_impl.movedim
+expand = _shape_view_impl.expand
+unbind = _shape_view_impl.unbind
+diag = _shape_view_impl.diag
+diag_embed = _shape_view_impl.diag_embed
+diagflat = _shape_view_impl.diagflat
+meshgrid = _shape_view_impl.meshgrid
+vstack = _shape_view_impl.vstack
+hstack = _shape_view_impl.hstack
+column_stack = _shape_view_impl.column_stack
+ravel = _shape_view_impl.ravel
+rot90 = _shape_view_impl.rot90
+fliplr = _shape_view_impl.fliplr
+flipud = _shape_view_impl.flipud
+for _n in ("squeeze", "unsqueeze", "flatten", "tile", "repeat", "movedim",
+           "expand", "unbind", "diag", "diag_embed", "diagflat", "meshgrid",
+           "vstack", "hstack", "column_stack", "ravel", "rot90", "fliplr",
+           "flipud"):
+    setattr(functional, _n, globals()[_n])
+    setattr(Tensor, _n, _elem_method(globals()[_n]))
+try:
+    from . import ops_plugin as _ops_plugin_r106                          # noqa: E402
+    _ops_plugin_r106._CORE_NAMES = None
+    for _n in ("squeeze", "unsqueeze", "flatten", "tile", "repeat", "movedim",
+               "expand", "unbind", "diag", "diag_embed", "diagflat", "meshgrid",
+               "vstack", "hstack", "column_stack", "ravel", "rot90", "fliplr",
+               "flipud"):
+        _ops_plugin_r106._REGISTRY.setdefault(
+            _n, dict(kind="tensor", fn=globals()[_n], backward=None,
+                     doc="core shape/view op (R106)", source="core",
+                     replaced_core=False))
+except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
+    pass
+del _n
