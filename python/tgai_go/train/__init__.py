@@ -6872,3 +6872,40 @@ try:
 except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
     pass
 del _n
+
+# R115: expose top-level indexing/reduction ops as Tensor methods (torch-style x.argmax() etc.).
+# They reuse the existing top-level functions via _elem_method (docstring preserved for T.help).
+_R115_METHOD_NAMES = ("argmax", "argmin", "amax", "amin", "prod", "cumsum", "cumprod",
+                      "nonzero", "sort", "topk", "unique", "gather", "scatter",
+                      "scatter_add", "index_select", "masked_select", "roll", "triu",
+                      "tril", "diagonal", "logsumexp", "softmax", "log_softmax")
+for _n in _R115_METHOD_NAMES:
+    _fn = globals().get(_n)
+    if _fn is not None and callable(_fn) and not hasattr(Tensor, _n):
+        setattr(Tensor, _n, _elem_method(_fn))
+del _n
+
+# R115c: 把 core 的 roll/flip 也挂到 functional（torch 有 torch.roll / torch.flip；contrib 里同名插件
+# 因此成为冗余 —— contrib._base.register_all 看到已在 _REGISTRY 就跳过）。
+try:
+    from . import indexing as _indexing_r115
+    functional.roll = _indexing_r115.roll
+    functional.flip = _indexing_r115.flip
+except Exception:                          # noqa: BLE001
+    pass
+
+# R115b: 只有与 contrib 同名（roll）的新方法才需要预登记进 ops_plugin._REGISTRY 以让
+# contrib.autoload() 去重（否则报「与核心算子重名」）；其它名字（如 softmax）保持原样，
+# 不改变 ops_plugin.register 对「核心重名」的既有契约（test_core_name_requires_explicit_replace）。
+try:
+    from . import ops_plugin as _ops_plugin_r115
+    _ops_plugin_r115._REGISTRY.setdefault(
+        "roll", dict(kind="tensor", fn=getattr(Tensor, "roll"), backward=None,
+                     doc="core roll (R115: Tensor method + functional.roll)",
+                     source="core", replaced_core=False))
+    _ops_plugin_r115._REGISTRY.setdefault(
+        "flip", dict(kind="tensor", fn=getattr(Tensor, "flip") if hasattr(Tensor, "flip") else functional.flip,
+                     backward=None, doc="core flip (R115: functional.flip)",
+                     source="core", replaced_core=False))
+except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
+    pass
