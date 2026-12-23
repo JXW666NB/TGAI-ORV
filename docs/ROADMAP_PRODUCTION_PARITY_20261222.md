@@ -98,6 +98,7 @@
 - **R107 进展（M2 batch 8：比较/逻辑/顺序统计/NaN 归约/like 构造器）**：`stats_ops.py` 24 个 op（gt/ge/lt/le/eq/ne、logical_*、any/all、nansum/nanmean、kthvalue/median/nanmedian/quantile/nanquantile、equal、zeros_like/ones_like/full_like/empty_like + functional.masked_fill）；`tests/test_stats_ops_batch8.py` 9 passed。**CPU host only；quantile 无梯度；nanmedian(dim=) 未实现。** 证据 `docs/measurements/ROUND107_M2_STATS_COMPARE_BATCH8_20261223.md`。
 - **R108 进展（elementwise 数学原语 CUDA 优先实现 —— 按用户新策略）**：`cuda.py` 加 29 个 kernel + `CudaRuntime` 方法；`elementwise_math.py` 新增 `_cuda_unary` 路由（CUDA → 内核；CPU numpy fallback）。V100 对拍 torch 2.6：随机形状前向+反向 ≤1e-6、多数逐位 0.0；V100 pytest 28 passed。`T.help` 新词条 `op:erf`/`op:gelu`/`api:gelu_exact`，`T.help.check()` ok=True（28/780）。**仅 16 个 elementwise op 有 CUDA 内核。** 证据 `docs/measurements/ROUND108_CUDA_FIRST_ELEMENTWISE_MATH_20261223.md`。
 - **R109 进展（R106 shape/view 原语 CUDA 化）**：19 个 shape op 上 CUDA（16 个用已有原语组合 + diag 族 6 个新 CUDA 内核 `diag_1d/2d_fwd/bwd`、`diag_embed_fwd/bwd`；`_flip_dims` 负步长切片）；V100 对拍 torch.cuda：ferr 0.0 / gerr ≤2.4e-7；V100 pytest 47 passed。**R107 统计/比较仍 CPU-only。** 证据 `docs/measurements/ROUND109_CUDA_SHAPE_VIEW_20261223.md`。
+- **R110 进展（R107 统计原语 CUDA 化第一批）**：`nansum/nanmean`（dim/keepdim）走 CUDA 组合路径（3 个新内核 `ewise_nan_to_zero/_bwd`、`ewise_notnan` + CUDA sum/div）；`*_like` 与 `equal` 支持 CUDA；**修 parity：nanmean 全 NaN 切片梯度 torch 为 nan → CPU/CUDA 都改 nan**。V100 `test_stats_ops_cuda.py` 4 passed。**比较/逻辑/any/all/kthvalue/median/quantile 仍 CPU-only。** 证据 `docs/measurements/ROUND110_CUDA_STATS_NAN_REDUCE_20261223.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

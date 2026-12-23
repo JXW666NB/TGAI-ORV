@@ -210,14 +210,50 @@ def _nan_reduce(input, dim, keepdim, fn, name, grad_kind="sum"):
     return out
 
 
+def _cuda_nan_reduce(x, dim, keepdim, mean):
+    """nansum/nanmean 的 CUDA 组合路径：nan_to_zero 内核 + sum + notnan 计数。
+
+    nansum = sum(nan_to_zero(x))；nanmean = sum / count（全 NaN 切片 0/0 → nan）。
+    backward：nan_to_zero_bwd 在 NaN 处写 g*0（g=inf 时 0*inf=nan，与 torch 全 NaN 梯度一致）。
+    """
+    from . import _cuda
+    rt = _cuda()
+    nd = len(tuple(x.shape))
+    if dim is not None:
+        d = _norm_dim(dim, nd, "dim")
+    need = bool(x.requires_grad)
+    z = Tensor._from_gpu(rt.nan_to_zero(x._gpu), requires_grad=need,
+                         _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            _acc(grads, x, rt.nan_to_zero_bwd(g, x._gpu))
+        z._backward = bw
+    if dim is None:
+        sres = z.sum()
+        if not mean:
+            return sres
+        cnt = Tensor._from_gpu(rt.notnan(x._gpu), requires_grad=False).sum()
+        return sres / cnt
+    sres = z.sum(axis=d, keepdims=bool(keepdim))
+    if not mean:
+        return sres
+    cnt = Tensor._from_gpu(rt.notnan(x._gpu), requires_grad=False).sum(axis=d, keepdims=bool(keepdim))
+    return sres / cnt
+
+
 def nansum(input, dim=None, keepdim=False):
     """torch.nansum：NaN 当 0 求和（grad：NaN 位置为 0，其余 1）。"""
+    t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _cuda_nan_reduce(t, dim, keepdim, False)
     return _nan_reduce(input, dim, keepdim, np.nansum, "nansum", grad_kind="sum")
 
 
 def nanmean(input, dim=None, keepdim=False):
-    """torch.nanmean：忽略 NaN 的均值（全 NaN 切片 → nan；grad 均分给非 NaN 位置）。"""
+    """torch.nanmean：忽略 NaN 的均值（全 NaN 切片 → nan / 梯度 nan；grad 均分给非 NaN 位置）。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _cuda_nan_reduce(t, dim, keepdim, True)
     _require_cpu(t)
     a = np.asarray(_np(t), dtype=np.float32)
     with np.errstate(all="ignore"):
@@ -236,13 +272,16 @@ def nanmean(input, dim=None, keepdim=False):
             mask = ~np.isnan(a)
             if dim is None:
                 cnt = mask.sum()
-                dx = (np.where(mask, gg / np.float32(cnt), np.float32(0)).astype(np.float32)
-                      if cnt > 0 else np.zeros_like(a, np.float32))
+                if cnt > 0:
+                    dx = np.where(mask, gg / np.float32(cnt), np.float32(0)).astype(np.float32)
+                else:                      # 全 NaN：与 torch 一致，梯度为 NaN（0/0）
+                    dx = np.full(a.shape, np.float32("nan"), dtype=np.float32)
             else:
                 ggk = gg if keepdim else np.expand_dims(gg, d)
                 cnt = mask.sum(axis=d, keepdims=True)
                 denom = np.where(cnt > 0, cnt, 1).astype(np.float32)
-                dx = np.where(mask & (cnt > 0), ggk / denom, np.float32(0)).astype(np.float32)
+                dx = np.where(mask & (cnt > 0), ggk / denom,
+                              np.where(cnt > 0, np.float32(0), np.float32("nan"))).astype(np.float32)
             _acc(grads, t, dx)
         out._backward = bw
     return out
@@ -462,8 +501,11 @@ def equal(input, other):
 
 
 def zeros_like(input, dtype=None, device=None, requires_grad=False, memory_format=None):
-    """torch.zeros_like：形状/设备同 input 的全 0 张量。"""
+    """torch.zeros_like：形状/设备同 input 的全 0 张量（CUDA 走 T.zeros(device='cuda')）。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        import tgai_go.train as T
+        return T.zeros(*tuple(int(s) for s in t.shape), device="cuda", requires_grad=bool(requires_grad))
     _require_cpu(t)
     return Tensor(np.zeros(tuple(t.shape), dtype=np.float32), requires_grad=bool(requires_grad))
 
@@ -471,6 +513,9 @@ def zeros_like(input, dtype=None, device=None, requires_grad=False, memory_forma
 def ones_like(input, dtype=None, device=None, requires_grad=False, memory_format=None):
     """torch.ones_like。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        import tgai_go.train as T
+        return T.ones(*tuple(int(s) for s in t.shape), device="cuda", requires_grad=bool(requires_grad))
     _require_cpu(t)
     return Tensor(np.ones(tuple(t.shape), dtype=np.float32), requires_grad=bool(requires_grad))
 
@@ -478,6 +523,10 @@ def ones_like(input, dtype=None, device=None, requires_grad=False, memory_format
 def full_like(input, fill_value, dtype=None, device=None, requires_grad=False, memory_format=None):
     """torch.full_like。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        import tgai_go.train as T
+        return T.full(tuple(int(s) for s in t.shape), float(fill_value), device="cuda",
+                      requires_grad=bool(requires_grad))
     _require_cpu(t)
     return Tensor(np.full(tuple(t.shape), np.float32(fill_value)), requires_grad=bool(requires_grad))
 
@@ -485,5 +534,8 @@ def full_like(input, fill_value, dtype=None, device=None, requires_grad=False, m
 def empty_like(input, dtype=None, device=None, requires_grad=False, memory_format=None):
     """torch.empty_like（这里返回全 0 占位，不保证未初始化内存语义）。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        import tgai_go.train as T
+        return T.zeros(*tuple(int(s) for s in t.shape), device="cuda", requires_grad=bool(requires_grad))
     _require_cpu(t)
     return Tensor(np.zeros(tuple(t.shape), dtype=np.float32), requires_grad=bool(requires_grad))

@@ -48,7 +48,10 @@
 
 ## 5. 边界
 
-- **CPU host only**（CUDA 张量 → NotImplementedError，除 `_require_cpu` 之外未接内核）；
+- **R110 已把 `nansum/nanmean`（dim/keepdim）、`*_like`、`equal` 接上 CUDA**（见
+  `ROUND110_CUDA_STATS_NAN_REDUCE_20261223.md`）；其余仍 CPU-only。
+- 仍 CPU-only（CUDA 张量 → NotImplementedError）：`gt/ge/lt/le/eq/ne`、`logical_*`、`any/all`、
+  `kthvalue/median/nanmedian/quantile/nanquantile`、`masked_fill`；
   `quantile/nanquantile` 无梯度；`nanmedian(dim=...)` 未实现（明确报错）；`kthvalue` 非 last dim 用 argsort 稳定排序，
   并列时取第一个（torch 也如此）；`empty_like` 返回 zeros 占位（不保证未初始化内存语义）；
   `masked_fill` 的 `value` 仅标量。

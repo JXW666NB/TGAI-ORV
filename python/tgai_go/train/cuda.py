@@ -4591,6 +4591,28 @@ extern "C" __global__ void diag_embed_bwd(const float* g, float* dx, int n, int 
 """
 
 
+# ===========================================================================
+# R110: NaN-aware reduction helpers —— nansum / nanmean 的 CUDA 组合路径
+#   nan_to_zero: x → (isnan ? 0 : x)          （前向）
+#   nan_to_zero_bwd: dx = isnan ? g*0 : g     （g 为 inf 时 g*0=nan，与 torch nanmean 一致）
+#   notnan: 1.0 (x 非 NaN) / 0.0
+# ===========================================================================
+_R110_NAN_KERNELS = r"""
+extern "C" __global__ void ewise_nan_to_zero(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = (x == x) ? x : 0.0f; }
+}
+extern "C" __global__ void ewise_nan_to_zero_bwd(const float* g, const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = (x == x) ? g[i] : (g[i] * 0.0f); }
+}
+extern "C" __global__ void ewise_notnan(const float* a, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float x = a[i]; c[i] = (x == x) ? 1.0f : 0.0f; }
+}
+"""
+
+
 def _device_source():
     return (_CE_AND_HELPERS + "\n" + _M2_KERNELS + "\n" + _M3_KERNELS + "\n"
             + _M5_KERNELS + "\n" + _MOE_KERNELS + "\n" + _CAT_KERNELS + "\n"
@@ -4598,7 +4620,8 @@ def _device_source():
             + "\n" + _RMSNORM_VECNORM_KERNELS
             + "\n" + _RMSNORM_VECNORM_BWD_KERNELS
             + "\n" + _R108_ELEMENTWISE_KERNELS
-            + "\n" + _R109_DIAG_KERNELS)
+            + "\n" + _R109_DIAG_KERNELS
+            + "\n" + _R110_NAN_KERNELS)
 
 
 # Adafactor 扁平内核里每个线程处理几个元素。**必须等于 CUDA 源码里的 `ADA_PER`**
@@ -9110,6 +9133,23 @@ class CudaRuntime:
                 (int(k), ctypes.c_int), (int(m), ctypes.c_int), (total, ctypes.c_int),
             ])
         return out
+
+    # -------------------------------------------------------------- R110
+    # NaN-aware reduction helpers (nansum / nanmean CUDA composition)
+    def nan_to_zero(self, a):
+        return self._ewise1("ewise_nan_to_zero", a)
+
+    def nan_to_zero_bwd(self, g, a):
+        out = self.empty(a.shape, dtype=np.float32)
+        if a.n:
+            grid, block = self._ewise_grid(a.n)
+            self.launch("ewise_nan_to_zero_bwd", grid, block, [
+                self._ptr(g), self._ptr(a), self._ptr(out), (int(a.n), ctypes.c_int),
+            ])
+        return out
+
+    def notnan(self, a):
+        return self._ewise1("ewise_notnan", a)
 
     def abs(self, a):
         out = self.empty(a.shape, dtype=np.float32)

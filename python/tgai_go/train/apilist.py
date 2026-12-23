@@ -93,6 +93,10 @@ _EN = {
     "cast_bf16_to_f32": "bf16 -> fp32 widening (exact bit shift).",
     "index_gather8": "Gather rows by index.",
     "index_scatter_add8": "Scatter-add rows by index (atomic accumulate).",
+    # ---- R110 NaN-aware reduction helper kernels ----
+    "ewise_nan_to_zero": "NaN -> 0 (keeps other values); nansum/nanmean CUDA forward helper.",
+    "ewise_nan_to_zero_bwd": "NaN-aware zeroing backward: dx = isnan ? g*0 : g (g=inf gives nan, matching torch nanmean all-NaN grad).",
+    "ewise_notnan": "1.0 if not NaN else 0.0 (count of valid entries for nanmean).",
     # ---- R109 diag / diag_embed kernels ----
     "diag_1d_fwd": "diag 1-D -> matrix: scatter a[i] to the k-th diagonal.",
     "diag_1d_bwd": "diag 1-D->matrix backward: gather gradients from the k-th diagonal.",
@@ -183,6 +187,10 @@ _CN = {
     "compact_bf16": "把本张量改成 bf16 存储（省一半显存），读时临时升回 fp32。",
     "transpose": "二维转置；记录为惰性转置，供 matmul 走 gemm_nt 省一次拷贝。",
     "detach": "脱离计算图（注意：ORV 上是**拷贝**而非视图）。",
+    # ---- R110 NaN-aware reduction helper kernels ----
+    "ewise_nan_to_zero": "NaN → 0（其余值不变）；nansum/nanmean 的 CUDA 前向辅助。",
+    "ewise_nan_to_zero_bwd": "NaN 感知清零的反向：isnan ? g*0 : g（g=inf 时得 nan，与 torch nanmean 全 NaN 梯度一致）。",
+    "ewise_notnan": "非 NaN 记 1.0、NaN 记 0.0（nanmean 的有效计数）。",
     # ---- R109 diag / diag_embed kernels ----
     "diag_1d_fwd": "1-D → 对角矩阵：把 a[i] 写到第 k 条对角线。",
     "diag_1d_bwd": "1-D → 矩阵 的反向：从第 k 条对角线取回梯度。",

@@ -83,6 +83,21 @@ def test_nansum_nanmean_forward_and_grad():
     assert T.nansum(T.tensor(np.array([np.nan, np.nan], np.float32))).to_numpy() == 0.0
 
 
+def test_nanmean_all_nan_slice_gradient_matches_torch():
+    """torch: nanmean 全 NaN 切片梯度为 NaN（0/0），不是 0。"""
+    x = np.array([[np.nan, np.nan], [1.0, np.nan]], np.float32)
+    a = T.tensor(x.copy(), requires_grad=True)
+    y = T.nanmean(a, dim=1)
+    y.backward(np.array([1.0, 2.0], np.float32))
+    b = torch.tensor(x.copy(), requires_grad=True)
+    ty = torch.nanmean(b, dim=1)
+    ty.backward(torch.tensor([1.0, 2.0]))
+    np.testing.assert_allclose(a.grad, b.grad.numpy(), equal_nan=True)
+    a2 = T.tensor(np.array([np.nan, np.nan], np.float32), requires_grad=True)
+    T.nanmean(a2).backward()
+    assert np.isnan(a2.grad).all()
+
+
 def test_kthvalue_matches_torch():
     t = T.tensor(VALS)
     x = torch.tensor(VALS)
