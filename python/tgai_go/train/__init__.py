@@ -3097,93 +3097,14 @@ def where(condition, x=None, y=None):
     return out
 
 
-def _split_einsum(equation, operands):
-    eq = equation.replace(" ", "")
-    if "..." in eq:
-        raise NotImplementedError("einsum 暂不支持省略号" + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
-    if "->" in eq:
-        lhs, rhs = eq.split("->")
-    else:
-        lhs = eq
-        counts = {}
-        for ch in lhs:
-            if ch.isalpha():
-                counts[ch] = counts.get(ch, 0) + 1
-        rhs = "".join(ch for ch in sorted(counts) if counts[ch] == 1)
-    labels = lhs.split(",") if lhs else []
-    if len(labels) != len(operands):
-        raise ValueError("einsum 操作数个数 %d 和方程 %r 不一致" % (len(operands), equation) + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
-    for lab in labels + [rhs]:
-        letters = [c for c in lab if c.isalpha()]
-        if len(letters) != len(set(letters)):
-            raise NotImplementedError("einsum 暂不支持重复字母: %r" % equation + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
-        if any(not c.isalpha() for c in lab):
-            raise NotImplementedError("einsum 暂不支持字母以外的下标: %r" % equation + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
-    return labels, rhs
-
-
-def _einsum_vjp(labels, rhs, operands, grad, index):
-    target = labels[index]
-    others_l = [labels[j] for j in range(len(operands)) if j != index]
-    others_a = [operands[j].data for j in range(len(operands)) if j != index]
-    provided = set(rhs)
-    for lab in others_l:
-        provided.update(lab)
-    missing = [c for c in target if c not in provided]
-    known = "".join(c for c in target if c in provided)
-    g = np.asarray(grad, dtype=np.float32)
-    if not missing:
-        if rhs == "" and not others_l:
-            return np.broadcast_to(g.reshape(()), operands[index].shape).astype(np.float32).copy()
-        if rhs == "":
-            gi = np.einsum(",".join(others_l) + "->" + target, *others_a) * g.reshape(())
-        else:
-            gi = np.einsum(",".join([rhs] + others_l) + "->" + target, g, *others_a)
-        return np.asarray(gi, dtype=np.float32).reshape(operands[index].shape)
-    if known == "" and not others_l and rhs == "":
-        return np.broadcast_to(g.reshape(()), operands[index].shape).astype(np.float32).copy()
-    if rhs == "":
-        if known == "":
-            partial = g.reshape(())
-        else:
-            partial = np.asarray(np.einsum(",".join(others_l) + "->" + known, *others_a), dtype=np.float32)
-            partial = partial * g.reshape(())
-    elif known == "":
-        partial = np.asarray(np.einsum(",".join([rhs] + others_l) + "->", g, *others_a), dtype=np.float32)
-    else:
-        partial = np.asarray(
-            np.einsum(",".join([rhs] + others_l) + "->" + known, g, *others_a), dtype=np.float32)
-    sizes = {c: n for c, n in zip(target, operands[index].shape)}
-    ones_labels = "".join(missing)
-    ones = np.ones(tuple(sizes[c] for c in ones_labels), dtype=np.float32)
-    if known == "":
-        gi = np.einsum(ones_labels + "->" + target, ones) * np.asarray(partial, dtype=np.float32).reshape(())
-    else:
-        gi = np.einsum(known + "," + ones_labels + "->" + target, np.asarray(partial, dtype=np.float32), ones)
-    return np.asarray(gi, dtype=np.float32).reshape(operands[index].shape)
-
-
 def einsum(equation, *operands):
-    """近似：不支持省略号和重复字母。浮点结果收成 float32。"""
-    ops = [_as_tensor(o) for o in operands]
-    if any(getattr(o, "device", "cpu") == "cuda" for o in ops):
-        raise NotImplementedError("CUDA einsum 尚未实现" + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
-    if not ops or not all(np.issubdtype(o.data.dtype, np.floating) for o in ops):
-        raise NotImplementedError("einsum 目前只支持浮点张量" + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
-    labels, rhs = _split_einsum(equation, ops)
-    for o, lab in zip(ops, labels):
-        if o.ndim != len(lab):
-            raise ValueError("einsum %r 的字母数和形状 %s 不一致" % (lab, o.shape) + "。修法：检查上面给出的形状：左边最后一维要等于右边倒数第二维；需要广播时先 reshape")
-    out_data = np.einsum(",".join(labels) + "->" + rhs, *[o.data for o in ops])
-    rg = any(o.requires_grad for o in ops)
-    out = Tensor(np.asarray(out_data, dtype=np.float32), requires_grad=rg, _parents=tuple(ops))
+    """通用 einsum（省略号 / 重复下标 / 任意操作数 / size-1 广播 / autograd）。
 
-    def bw(g, grads):
-        for i, o in enumerate(ops):
-            if o.requires_grad:
-                _acc(grads, o, _einsum_vjp(labels, rhs, ops, g, i))
-    out._backward = bw
-    return out
+    R104 起统一为 nn_ops.einsum 的同一实现（与 torch.einsum 对拍）；保留本入口名
+    T.einsum，并让 nn_ops.einsum 也是它 —— 不再有两套行为不一致的实现。
+    """
+    from .nn_ops import einsum as _impl
+    return _impl(equation, *operands)
 
 
 def _pack(obj):

@@ -723,84 +723,216 @@ def cross_entropy(logits, target, reduction="mean"):
     return out
 
 
+
 # ===========================================================================
-# einsum（受限但可解释的版本）
-#   LLM 里 99% 的用法是这两种形状：
-#     "ij,jk->ik"       普通矩阵乘
-#     "bhid,bhjd->bhij" 注意力分数
-#   所以这里只实现「1~2 个操作数、无重复下标、无对角」的形式，
-#   超出范围就**明确报错并给出支持列表**，而不是给一个悄悄算错的实现。
+# einsum（R104 通用版）：省略号 / 重复下标（对角）/ 任意操作数 / size-1 广播 / autograd
+#
+# 前向：把 '...' 展开成具体字母 → 重复下标按对角压缩（np.einsum('ii->i', x)）
+#       → 对每个标号做显式 np.broadcast_to（numpy einsum 不会自动广播显式 label）
+#       → np.einsum 一次算完。
+# 反向（VJP）：对第 i 个操作数（压缩后全是 uniquel 字母的 term t_i）：
+#       dL/dD_i = einsum(rhs(g) + 其它操作数 -> t_i)
+#   缺 label（只在该操作数出现、被求和掉的）补一个全 1 张量；广播过的 size-1 维先
+#   sum 回 size 1；被对角压缩过的再 scatter 回原形状。与 torch.einsum 同一数学。
 # ===========================================================================
 
-def _parse_einsum(subscripts):
-    if "->" in subscripts:
-        lhs, out = subscripts.split("->")
-        outs = out.strip()
+_EINSUM_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _einsum_lhs_terms(subscripts, ops):
+    """Split subscripts, expand ellipsis to letters, validate shapes.
+
+    Returns (exp_terms, rhs, ell) where exp_terms[i] is operand i's expanded
+    term (duplicates kept), rhs is the explicit output term.
+    """
+    eq = subscripts.replace(" ", "")
+    if "->" in eq:
+        lhs, rhs_in = eq.split("->")
     else:
-        lhs, outs = subscripts, None
-    ins = [t.strip() for t in lhs.split(",")]
-    if outs is None:                      # 省略 -> 时按字母序输出
-        letters = "".join(ins)
-        outs = "".join(sorted({c for c in letters if letters.count(c) == 1}))
-    for t in ins:
-        if len(set(t)) != len(t):
-            raise ValueError(
-                "einsum: 不支持同一操作数内重复下标（如 'ii'）：%r。修法：先用 tril/triu 或 reshape 改写"
-                % (subscripts,))
-    all_labels = "".join(ins)
-    for c in outs:
-        if c not in all_labels:
-            raise ValueError("einsum: 输出下标 %r 不在输入里：%r" % (c, subscripts) + "。修法：把该字母写进某个输入的下标中，或从输出下标里删掉")
-    return ins, outs
+        lhs, rhs_in = eq, None
+    terms = lhs.split(",") if lhs else []
+    if len(terms) != len(ops):
+        raise ValueError("einsum 操作数个数 %d 和方程 %r 不一致" % (len(ops), subscripts)
+                         + "。修法：让逗号分隔的下标组数与操作数个数一致")
+    used = set(c for c in eq if c.isalpha())
+    avail = [c for c in _EINSUM_ALPHA if c not in used]
+
+    ell_rank = []
+    for t, o in zip(terms, ops):
+        n_alpha = sum(1 for c in t if c.isalpha())
+        if t.count("...") > 1:
+            raise ValueError("einsum 每个下标组最多一个省略号：%r" % subscripts
+                             + "。修法：只写一个 '...'")
+        if "..." in t:
+            r = int(o.ndim) - n_alpha
+            if r < 0:
+                raise ValueError("einsum: 下标 %r 的字母数 %d 超过张量维度 %d"
+                                 % (t, n_alpha, o.ndim)
+                                 + "。修法：检查下标与输入形状")
+        else:
+            if n_alpha != int(o.ndim):
+                raise ValueError("einsum: 下标 %r 字母数 %d != 张量维度 %d"
+                                 % (t, n_alpha, o.ndim)
+                                 + "。修法：检查下标与输入形状（缺的维用 '...'）")
+            r = 0
+        ell_rank.append(r)
+    n_ell = max(ell_rank) if ell_rank else 0
+    if n_ell > len(avail):
+        raise ValueError("einsum 省略号维太多（%d）字母不够用" % n_ell
+                         + "。修法：先 reshape 合并 batch 维")
+    ell = avail[:n_ell]
+
+    exp_terms = []
+    for t, r in zip(terms, ell_rank):
+        if "..." in t:
+            t2 = t.replace("...", "".join(ell[n_ell - r:]) if r else "")
+        else:
+            t2 = t
+        exp_terms.append(t2)
+
+    if rhs_in is None:
+        cnt = {}
+        for t in exp_terms:
+            for c in t:
+                cnt[c] = cnt.get(c, 0) + 1
+        once = sorted(c for c, k in cnt.items() if k == 1 and c not in ell)
+        rhs = "".join(ell) + "".join(once)
+    else:
+        rhs = rhs_in.replace("...", "".join(ell))
+        if len(rhs) != len(set(rhs)):
+            raise ValueError("einsum: 输出下标不能重复：%r" % subscripts
+                             + "。修法：输出下标每个字母只能出现一次")
+        allin = set("".join(exp_terms))
+        for c in rhs:
+            if c not in allin:
+                raise ValueError("einsum: 输出下标 %r 不在输入里：%r" % (c, subscripts)
+                                 + "。修法：检查 -> 右侧的字母")
+    for t2, o in zip(exp_terms, ops):
+        if len(t2) != int(o.ndim):
+            raise ValueError("einsum: 下标 %r 展开后长度 %d != 张量维度 %d"
+                             % (t2, len(t2), o.ndim)
+                             + "。修法：检查省略号/下标与形状")
+    return exp_terms, rhs, ell
+
+
+def _einsum_normalize(exp_terms, rhs, ops):
+    """Compress diagonals + explicit broadcast -> unique-letter terms & arrays."""
+    sizes = {}
+    for t2, o in zip(exp_terms, ops):
+        shape = tuple(int(s) for s in o.shape)
+        for c, n in zip(t2, shape):
+            prev = sizes.get(c)
+            if prev is None:
+                sizes[c] = n
+            elif prev != n and prev != 1 and n != 1:
+                raise ValueError("einsum: 标号 %r 的维度大小不一致（%d vs %d）"
+                                 % (c, prev, n)
+                                 + "。修法：对应维须相等或其中一个为 1")
+            elif prev == 1 and n != 1:
+                sizes[c] = n
+    norm_arrays, norm_terms, infos = [], [], []
+    for t2, o in zip(exp_terms, ops):
+        arr = np.asarray(o.data if isinstance(o, Tensor) else o, dtype=np.float32)
+        uniq = "".join(dict.fromkeys(t2))          # 保序去重
+        compressed = len(uniq) < len(t2)
+        if compressed:
+            arr_c = np.einsum(t2 + "->" + uniq, arr).astype(np.float32)
+        else:
+            arr_c = arr
+        pre_shape = tuple(int(s) for s in arr_c.shape)
+        tgt = tuple(sizes[c] for c in uniq)
+        if pre_shape != tgt:
+            if len(pre_shape) != len(tgt) or any(
+                    a != 1 and a != t for a, t in zip(pre_shape, tgt)):
+                raise ValueError("einsum: 无法广播 %s -> %s" % (pre_shape, tgt)
+                                 + "。修法：对应维须相等或为 1")
+            arr_c = np.broadcast_to(arr_c, tgt).astype(np.float32)
+        norm_arrays.append(arr_c)
+        norm_terms.append(uniq)
+        infos.append({"term": t2, "uniq": uniq, "orig_shape": tuple(int(s) for s in arr.shape),
+                      "pre_shape": pre_shape, "compressed": compressed})
+    return norm_arrays, norm_terms, infos, sizes
+
+
+def _einsum_vjp_general(norm_arrays, norm_terms, rhs, infos, sizes, grad, i):
+    """VJP wrt normalized operand i (then un-broadcast / diagonal-scatter)."""
+    uniq = norm_terms[i]
+    others_t = [norm_terms[j] for j in range(len(norm_arrays)) if j != i]
+    others_a = [norm_arrays[j] for j in range(len(norm_arrays)) if j != i]
+    provided = set(rhs)
+    for t in others_t:
+        provided.update(t)
+    missing = [c for c in uniq if c not in provided]
+    g = np.asarray(grad, np.float32)
+    args, arg_terms = [], []
+    g_scalar = None
+    if rhs != "":
+        args.append(g); arg_terms.append(rhs)
+    else:
+        g_scalar = np.float32(g.reshape(()))     # 输出是 0-d：g 是标量，最后乘回来
+    args.extend(others_a); arg_terms.extend(others_t)
+    if missing:
+        mt = "".join(missing)
+        args.append(np.ones(tuple(sizes[c] for c in missing), np.float32))
+        arg_terms.append(mt)
+    if not args:
+        res = np.ones(tuple(sizes[c] for c in uniq), np.float32)
+    else:
+        res = np.einsum(",".join(arg_terms) + "->" + uniq, *args).astype(np.float32)
+    if g_scalar is not None:
+        res = res * g_scalar
+    res = np.asarray(res, np.float32)
+    pre = infos[i]["pre_shape"]
+    for a in range(res.ndim):
+        if pre[a] == 1 and res.shape[a] != 1:
+            res = res.sum(axis=a, keepdims=True)
+    res = res.reshape(pre)
+    if infos[i]["compressed"]:
+        t2 = infos[i]["term"]
+        orig = infos[i]["orig_shape"]
+        z = np.zeros(orig, np.float32)
+        coords = []
+        for c in t2:
+            k = uniq.index(c)
+            sh = [1] * len(uniq)
+            sh[k] = res.shape[k]
+            coord = np.arange(res.shape[k], dtype=np.int64).reshape(sh)
+            coords.append(np.broadcast_to(coord, res.shape))
+        z[tuple(coords)] = res
+        res = z
+    return res.astype(np.float32)
 
 
 def einsum(subscripts, *operands):
-    """受限 einsum：1~2 个操作数、无重复下标、无对角。
+    """通用 einsum（与 torch.einsum 同语义）：省略号 / 重复下标 / 任意操作数 / size-1 广播。
 
-    支持示例：`"ij,jk->ik"`、`"bij,bjk->bik"`、`"bhid,bhjd->bhij"`、
-    `"i,i->"`、`"ij->ji"`、`"ij->"`。
+    支持 `"ij,jk->ik"`、`"bhid,bhjd->bhij"`、`"...ij,...jk->...ik"`、`"ij,jk,kl->il"`、
+    `"ii->i"`、`"ii->"`、隐式输出（`"ij,jk"`）、0-d 标量操作数。CPU host（numpy），
+    autograd 走通用 VJP；CUDA 未实现（明确报错）。
     """
-    if not (1 <= len(operands) <= 2):
-        raise ValueError(
-            "einsum: 只支持 1~2 个操作数（收到 %d 个）。修法：拆成多次调用" % (len(operands),))
-    ins, outs = _parse_einsum(subscripts)
-    if len(ins) != len(operands):
-        raise ValueError("einsum: 下标组数 %d 与操作数个数 %d 不一致：%r"
-                         % (len(ins), len(operands), subscripts) + "。修法：让逗号分隔的下标组数与操作数个数一致")
-    arrs = [np.asarray(o.data if isinstance(o, Tensor) else o, dtype=np.float32)
-            for o in operands]
-    for t, arr in zip(ins, arrs):
-        if len(t) != arr.ndim:
-            raise ValueError(
-                "einsum: 下标 %r 有 %d 个字母，但张量形状是 %s。修法：检查 subscripts 与输入维度"
-                % (t, len(t), arr.shape))
-    out_data = np.einsum(subscripts, *arrs).astype(np.float32)
-    tensors = [o for o in operands if isinstance(o, Tensor)]
-    need = any(getattr(o, "requires_grad", False) for o in operands)
-    out = Tensor(out_data, requires_grad=need, _parents=tuple(tensors))
+    ops = [o if isinstance(o, Tensor) else _tensor(o) for o in operands]
+    if not ops:
+        raise ValueError("einsum 至少需要 1 个操作数" + "。修法：传入至少一个张量")
+    if any(getattr(o, "device", "cpu") == "cuda" for o in ops):
+        raise NotImplementedError("CUDA einsum 尚未实现"
+                                  + "。修法：在 CPU 上算（.cpu()），或改用 matmul/transpose 组合")
+    if not all(np.issubdtype(np.asarray(o.data).dtype, np.floating) for o in ops):
+        raise NotImplementedError("einsum 目前只支持浮点张量"
+                                  + "。修法：先转成 float32 张量")
+    exp_terms, rhs, _ell = _einsum_lhs_terms(subscripts, ops)
+    norm_arrays, norm_terms, infos, sizes = _einsum_normalize(exp_terms, rhs, ops)
+    out_data = np.asarray(
+        np.einsum(",".join(norm_terms) + "->" + rhs, *norm_arrays), np.float32)
+    if out_data.ndim > 0:                 # 保留 0-d（torch einsum('i,i->') 给 0-d）
+        out_data = np.ascontiguousarray(out_data)
+    need = any(o.requires_grad for o in ops)
+    out = Tensor(out_data, requires_grad=need, _parents=tuple(ops))
 
     def bw(g, grads):
-        gg = np.asarray(g, np.float32)
-        if len(arrs) == 2:
-            # 交换技巧：dX = einsum("out,other->this", g, Y)
-            a, b = ins
-            gx = np.einsum("%s,%s->%s" % (outs, b, a), gg, arrs[1]).astype(np.float32)
-            gy = np.einsum("%s,%s->%s" % (a, outs, b), arrs[0], gg).astype(np.float32)
-            pairs = [(operands[0], gx), (operands[1], gy)]
-        else:
-            a = ins[0]
-            if sorted(a) == sorted(outs):                  # 纯转置
-                gx = np.einsum("%s->%s" % (outs, a), gg).astype(np.float32)
-            elif outs == "":                               # 全归约
-                gx = np.full(arrs[0].shape, float(gg.reshape(-1)[0]), dtype=np.float32)
-            else:
-                raise ValueError(
-                    "einsum: 这个单操作数形式暂不支持反向（%r）。修法：拆成 transpose + sum 两步"
-                    % (subscripts,))
-            pairs = [(operands[0], gx)]
-        for t, gi in pairs:
-            if isinstance(t, Tensor) and t.requires_grad:
-                _acc(grads, t, gi)
+        for i, o in enumerate(ops):
+            if o.requires_grad:
+                gi = _einsum_vjp_general(norm_arrays, norm_terms, rhs, infos, sizes, g, i)
+                _acc(grads, o, gi)
 
     out._backward = bw
     return out
