@@ -280,81 +280,160 @@ class amp(object):
         return False
 
 
-class GradScaler(object):
-    """梯度缩放（PyT 迁移兼容用）。
+class _ScaleFactor(float):
+    """float 的子类，同时可调用：`scaler.scale` 既是 float（ORV 既有用法）也可作 `scaler.scale(loss)`（torch 用法）."""
 
-    **ORV 默认 AMP 不需要它**：参数、激活、梯度全程 fp32，只有 GEMM 输入被 cast，
-    梯度不会下溢。保留它是为了：
-      1. PyT 代码迁移时不用删 scaler 调用；
-      2. 用户自己把激活也 cast 成 fp16 时能兜住。
+    def __call__(self, outputs=None, *a, **kw):
+        if outputs is None:
+            return float(self)
+        return self._scaler._scale_outputs(outputs, *a, **kw) if self._scaler is not None else outputs
+
+    def __new__(cls, value, scaler=None):
+        obj = float.__new__(cls, float(value))
+        obj._scaler = scaler
+        return obj
+
+
+class GradScaler(object):
+    """torch.amp.GradScaler 兼容的梯度缩放器（PyT 迁移代码可直接照抄调用形状）。
+
+    PyT 标准用法：:
+
+        scaler.scale(loss).backward()
+        scaler.step(opt)            # 内部先 unscale_（若未显式调用）；非有限则跳过 opt.step()
+        scaler.update()             # 根据 found_inf 回退或增长 scale
+
+    同时保留 ORV 既有用法：``scaler.scale`` 可当 float 读取（如 ``scaler.scale *= backoff``）、
+    ``scaler.scale_loss(loss)``、``scaler.steps / skipped / _good``；``state_dict`` 的键与
+    torch 兼容（scale/growth_factor/backoff_factor/growth_interval/_growth_tracker）并额外带
+    ORV 计数（_good/skipped/steps）。
+
+    可选 ``enabled=False``（torch 语义）：scale(loss) 原样返回、unscale_ 不动梯度、
+    step(opt) 直接调 opt.step()、update 无操作、state_dict() → {}。
     """
 
     def __init__(self, init_scale=2.0 ** 16, growth_factor=2.0, backoff_factor=0.5,
-                 growth_interval=2000):
-        self.scale = float(init_scale)
+                 growth_interval=2000, enabled=True):
+        self._scale_f = float(init_scale)
+        self._scale_obj = None
         self.growth_factor = float(growth_factor)
         self.backoff_factor = float(backoff_factor)
         self.growth_interval = int(growth_interval)
+        self._enabled = bool(enabled)
         self._good = 0
         self.skipped = 0
         self.steps = 0
+        self._per_opt = {}           # id(opt) -> found_inf (bool)
+        self._unscaled = set()       # id(opt) 本 iteration 已显式 unscale_
+        self._step_updated = False   # ORV 旧语义：step() 已做 backoff/growth（update() 不再重复）
 
-    # ---- 缩放 ----
+    # ---- scale 属性：float 且可调用（scaler.scale 读取 / scaler.scale(loss) 调用）----
+    @property
+    def scale(self):
+        if self._scale_obj is None:
+            self._scale_obj = _ScaleFactor(self._scale_f, self)
+        return self._scale_obj
+
+    @scale.setter
+    def scale(self, v):
+        self._scale_f = float(v)
+        self._scale_obj = None
+
+    # ---- torch 兼容 API ----
+    def is_enabled(self):
+        return bool(self._enabled)
+
+    def get_scale(self):
+        """torch.amp.GradScaler.get_scale(): 当前 loss scale（float）。"""
+        if not self._enabled:
+            return 1.0
+        return self._scale_f
+
+    def get_growth_factor(self):
+        return self.growth_factor
+
+    def get_backoff_factor(self):
+        return self.backoff_factor
+
+    def get_growth_interval(self):
+        return self.growth_interval
+
+    def set_growth_factor(self, new_growth_factor):
+        self.growth_factor = float(new_growth_factor)
+
+    def set_backoff_factor(self, new_backoff_factor):
+        self.backoff_factor = float(new_backoff_factor)
+
+    def set_growth_interval(self, new_growth_interval):
+        self.growth_interval = int(new_growth_interval)
+
+    def _scale_outputs(self, outputs, *a, **kw):
+        """torch.amp.GradScaler.scale(outputs): 把 loss（Tensor 或可迭代）乘上 scale；未启用则原样返回。"""
+        if not self._enabled:
+            return outputs
+        s = self._scale_f
+        if isinstance(outputs, (list, tuple)):
+            items = [o * s if hasattr(o, "data") or hasattr(o, "to_numpy") else o * s
+                     for o in outputs]
+            return type(outputs)(items) if isinstance(outputs, tuple) else items
+        return _as_tensor(outputs) * s
+
     def scale_loss(self, loss):
-        """把 loss 乘上当前 scale（返回新张量，梯度也随之放大）。"""
-        return _as_tensor(loss) * self.scale
+        """ORV 既有名（等同 torch 的 scaler.scale(loss)）；未启用则原样返回。"""
+        return self._scale_outputs(loss)
 
     # ---- 反缩放 + 检查 ----
-    def unscale_(self, params):
-        """把梯度除回原尺度；返回是否有非有限值（有则本步应跳过）。"""
+    def _params_of(self, opt_or_params):
+        if isinstance(opt_or_params, (list, tuple)):
+            return list(opt_or_params)
+        ps = getattr(opt_or_params, "param_groups", None)
+        if ps is not None:
+            out = []
+            for g in ps:
+                out.extend(g.get("params", []) if isinstance(g, dict) else g)
+            return out
+        ps = getattr(opt_or_params, "params", None)
+        return list(ps) if ps is not None else []
+
+    def _unscale_params(self, params):
         bad = False
         for p in params:
             g = getattr(p, "grad", None)
             if g is None:
                 continue
             if hasattr(g, "to_numpy"):
-                arr = g.to_numpy()
+                arr = np.asarray(g.to_numpy(), np.float32)
             else:
-                arr = g
+                arr = np.asarray(g, np.float32)
             if not np.all(np.isfinite(arr)):
                 bad = True
-            scaled = arr / self.scale
+                continue
+            scaled = arr / np.float32(self._scale_f)
             try:
-                if hasattr(g, "_gpu") and g._gpu is not None:
+                if hasattr(g, "_gpu") and getattr(g, "_gpu", None) is not None:
                     p.grad = _as_tensor(scaled.astype(np.float32)).to("cuda")
                 else:
                     p.grad = scaled.astype(np.float32)
             except Exception:
                 p.grad = scaled.astype(np.float32)
-        return bool(bad)
+        return bad
 
-    def step(self, opt, params=None):
-        """等价 PyT 的 `scaler.step(opt)`：先 unscale，非有限则跳过。"""
-        if params is None:
-            params = getattr(opt, "params", [])
-        bad = self.unscale_(params)
-        if bad:
-            self.scale *= self.backoff_factor
-            self._good = 0
-            self.skipped += 1
-            if hasattr(opt, "zero_grad"):
-                opt.zero_grad()
-            return False
-        opt.step()
-        self.steps += 1
-        self._good += 1
-        if self._good >= self.growth_interval:
-            self.scale *= self.growth_factor
-            self._good = 0
-        return True
+    def unscale_(self, opt_or_params):
+        """torch.amp.GradScaler.unscale_(opt)：把梯度除回原尺度并记 found_inf。
 
-    def update(self):
-        """PyT 里 `scaler.update()` 的占位（scale 已在 step 内处理）。"""
-        return self.scale
-
-    def get_scale(self):
-        """Return the current loss scale (PyT GradScaler.get_scale compatible)."""
-        return self.scale
+        兼容 ORV 旧签名（传 params 列表，返回 bool 是否发现非有限）。传 optimizer 时返回 None
+        以兼容 torch 的调用形状（但内部记录 found_inf 供 step/update 使用）。
+        """
+        if not self._enabled:
+            return None if not isinstance(opt_or_params, (list, tuple)) else False
+        params = self._params_of(opt_or_params)
+        bad = self._unscale_params(params)
+        if isinstance(opt_or_params, (list, tuple)):
+            return bool(bad)
+        oid = id(opt_or_params)
+        self._per_opt[oid] = bool(bad)
+        self._unscaled.add(oid)
+        return None
 
     def is_finite(self, params):
         """Read-only finite check (no unscale / no grad rewrite); True if all grads finite."""
@@ -367,18 +446,97 @@ class GradScaler(object):
                 return False
         return True
 
-    def state_dict(self):
-        """Serializable state (mirrors PyTorch GradScaler keys + ORV counters).
+    def step(self, opt, params=None, *args, **kwargs):
+        """torch.amp.GradScaler.step(opt)：先 unscale（若未显式 unscale）→ 非有限则跳过 opt.step()。
 
-        Save this next to optimizer/scheduler state for exact resume.  It is a
-        plain JSON-able dict (floats/ints only); works with T.tg_save too.
+        Returns True 正常步 / False 跳过（ORV 既有返回约定）；同时记录 found_inf 供 update() 用。
+        未启用（enabled=False）时直接 opt.step()。
         """
+        if not self._enabled:
+            r = opt.step(*args, **kwargs) if (args or kwargs) else opt.step()
+            return r
+        if "closure" in kwargs:
+            raise RuntimeError("GradScaler.step 不支持 closure 参数（同 torch）"
+                               + "。修法：去掉 closure 或先 scaler.unscale_(opt) 自行处理")
+        oid = id(opt)
+        if params is not None:
+            plist = list(params)
+        else:
+            plist = self._params_of(opt)
+        if oid in self._unscaled:
+            bad = self._per_opt.get(oid, False)
+        else:
+            bad = self._unscale_params(plist)
+            self._per_opt[oid] = bool(bad)
+            self._unscaled.add(oid)
+        if bad:
+            self.skipped += 1
+            self._good = 0
+            self.scale = self._scale_f * self.backoff_factor
+            if hasattr(opt, "zero_grad"):
+                try:
+                    opt.zero_grad()
+                except Exception:
+                    pass
+            self._last_step_updated = True
+            self._per_opt = {}
+            self._unscaled = set()
+            return False
+        ret = opt.step(*args, **kwargs) if (args or kwargs) else opt.step()
+        self.steps += 1
+        self._good += 1
+        if self._good >= self.growth_interval:
+            self.scale = self._scale_f * self.growth_factor
+            self._good = 0
+        self._last_step_updated = True
+        self._per_opt = {}
+        self._unscaled = set()
+        return True
+
+    def update(self, new_scale=None):
+        """torch.amp.GradScaler.update(new_scale=None): 按 found_inf 回退 / 连续正常达 interval 则增长。
+
+        与 ORV 旧语义兼容：若本 iteration 已调用 step()（旧路径在 step 内做 backoff/growth），
+        update() 不重复调整——只清理状态并返回当前 scale（旧测试断言 `update() > 0`）。
+        """
+        if not self._enabled:
+            return None
+        if getattr(self, "_last_step_updated", False) and new_scale is None:
+            self._per_opt = {}
+            self._unscaled = set()
+            self._last_step_updated = False
+            return self._scale_f
+        if new_scale is not None:
+            nv = float(new_scale.to_numpy().reshape(-1)[0]) if hasattr(new_scale, "to_numpy") else float(new_scale)
+            if not np.isfinite(nv) or nv <= 0:
+                raise ValueError("GradScaler.update: new_scale 必须是正的有限数，收到 %r" % (new_scale,))
+            self.scale = nv
+        elif len(self._per_opt) == 0:
+            # 兼容 ORV 旧语义：从未 step/unscale 过就 update（例如手动 scale_loss + backward 后）
+            if self._good >= self.growth_interval:
+                self.scale = self._scale_f * self.growth_factor
+                self._good = 0
+        else:
+            found_inf = any(self._per_opt.values())
+            if found_inf:
+                self.scale = self._scale_f * self.backoff_factor
+                self._good = 0
+            elif self._good >= self.growth_interval:
+                self.scale = self._scale_f * self.growth_factor
+                self._good = 0
+        self._per_opt = {}
+        self._unscaled = set()
+        self._last_step_updated = False
+        return self._scale_f
+
+    def state_dict(self):
+        if not self._enabled:
+            return {}
         return {
-            "scale": float(self.scale),
+            "scale": float(self._scale_f),
             "growth_factor": float(self.growth_factor),
             "backoff_factor": float(self.backoff_factor),
             "growth_interval": int(self.growth_interval),
-            # PyTorch key name for the growth counter
             "_growth_tracker": int(self._good),
             "_good": int(self._good),
             "skipped": int(self.skipped),
@@ -415,6 +573,9 @@ class GradScaler(object):
         self._good = good
         self.skipped = int(state_dict.get("skipped", 0))
         self.steps = int(state_dict.get("steps", 0))
+        self._per_opt = {}
+        self._unscaled = set()
+        self._last_step_updated = False
         return self
 
 
