@@ -104,6 +104,7 @@
 - **R113 进展（softmax/log_softmax/logsumexp/cumsum CUDA 化）**：`indexing.py` 四函数加 CUDA 组合路径；修 logsumexp(dim=None) 梯度（改 per-axis 展平路径）与 cumsum helper 漏定义。V100 对拍 torch.cuda 26 组全过、`tests/test_softmax_cuda.py` 4 passed；全量 1663 passed / 111 skipped / 23 failed（同批 pre-existing）。**仍 CPU-only：argmax/argmin/amax/amin/prod/cumprod/nonzero/unique/masked_select/sort/argsort/topk/gather/scatter、排序统计 kthvalue/median/quantile 等。** 证据 `docs/measurements/ROUND113_CUDA_SOFTMAX_LOGSUMEXP_CUMSUM_20261223.md`。
 - **R114 进展（`T.functional.softmax/log_softmax` CUDA 任意 dim）**：非 lastdim 回退 indexing 组合路径（lastdim 保原生内核）；V100 对拍通过；`tests/test_softmax_cuda.py` 5 passed。证据 `docs/measurements/ROUND114_FUNCTIONAL_SOFTMAX_CUDA_ANY_DIM_20261224.md`。
 - **R115 进展（Tensor 方法 API 补齐）**：23 个索引/归约算子挂成 `Tensor` 方法（`x.argmax()`、`x.softmax()`、`x.sort()` 等；薄代理、同顶层实现）。修 contrib `roll` 撞名（functional.roll/flip 挂 core + 仅撞名者预登记）。本机 1666 passed / 113 skipped / 23 failed（同批 pre-existing）；V100 `test_tensor_methods_r115.py` 4 passed。证据 `docs/measurements/ROUND115_TENSOR_METHODS_API_20261224.md`。
+- **R116 进展（functional nn 算子 batch 9）**：`layer_norm/rms_norm/elu/selu/mish/softplus/logaddexp/addcmul/addcdiv/clamp_min/clamp_max/frac/copysign/heaviside` 14 个 op；修 x=0 次梯度与 torch 不一致（激活改精确解析反向）；`tests/test_functional_extra.py` 8 passed；全量 1674 passed / 113 skipped / 23 failed（同批 pre-existing）。**CPU host/组合实现；未 CUDA 化。** 证据 `docs/measurements/ROUND116_FUNCTIONAL_NN_OPS_20261224.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

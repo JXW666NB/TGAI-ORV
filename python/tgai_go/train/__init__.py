@@ -6873,6 +6873,27 @@ except Exception:                          # noqa: BLE001 - 注册表只是给 c
     pass
 del _n
 
+# R116 / M2 batch 9: functional nn-style ops (layer_norm/rms_norm/elu/selu/mish/softplus/
+# logaddexp/addcmul/addcdiv/clamp_min/clamp_max/frac/copysign/heaviside)
+from . import functional_extra as _func_extra_impl                         # noqa: E402
+for _n in ("layer_norm", "rms_norm", "elu", "selu", "mish", "softplus",
+           "logaddexp", "addcmul", "addcdiv", "clamp_min", "clamp_max",
+           "frac", "copysign", "heaviside"):
+    globals()[_n] = getattr(_func_extra_impl, _n)
+    setattr(functional, _n, getattr(_func_extra_impl, _n))
+    if not hasattr(Tensor, _n):
+        setattr(Tensor, _n, _elem_method(getattr(_func_extra_impl, _n)))
+try:
+    from . import ops_plugin as _ops_plugin_r116
+    _ops_plugin_r116._CORE_NAMES = None
+    for _n in ("elu", "selu", "mish", "softplus"):          # contrib 有同名插件：core 版取代，contrib 跳过
+        _ops_plugin_r116._REGISTRY.setdefault(
+            _n, dict(kind="tensor", fn=globals()[_n], backward=None,
+                     doc="core activation (R116)", source="core", replaced_core=False))
+except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
+    pass
+del _n
+
 # R115: expose top-level indexing/reduction ops as Tensor methods (torch-style x.argmax() etc.).
 # They reuse the existing top-level functions via _elem_method (docstring preserved for T.help).
 _R115_METHOD_NAMES = ("argmax", "argmin", "amax", "amin", "prod", "cumsum", "cumprod",
