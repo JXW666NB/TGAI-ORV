@@ -6930,3 +6930,10 @@ try:
                      source="core", replaced_core=False))
 except Exception:                          # noqa: BLE001 - 注册表只是给 contrib 去重
     pass
+
+# R117: 扩散模型/扩散语言模型训练基础原语（通用，无硬编码模型）
+from . import diffusion as diffusion                                      # noqa: E402
+NoiseSchedule = diffusion.NoiseSchedule
+sinusoidal_timestep_embedding = diffusion.sinusoidal_timestep_embedding
+masked_diffusion_mask_probs = diffusion.masked_diffusion_mask_probs
+masked_diffusion_weights = diffusion.masked_diffusion_weights
