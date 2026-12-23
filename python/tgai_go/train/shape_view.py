@@ -20,12 +20,42 @@ __all__ = ["squeeze", "unsqueeze", "flatten", "tile", "repeat", "movedim",
            "flipud"]
 
 
+def _required_cpu_msg():
+    return ("该形状/视图算子目前只支持 CPU 张量（host 参考实现）"
+            + "。修法：在 CPU 上算（.cpu()），或等 CUDA 内核补上")
+
+
 def _require_cpu(*ts):
     for t in ts:
         if isinstance(t, Tensor) and getattr(t, "device", "cpu") == "cuda":
-            raise NotImplementedError(
-                "该形状/视图算子目前只支持 CPU 张量（host 参考实现）"
-                + "。修法：在 CPU 上算（.cpu()），或等 CUDA 内核补上")
+            raise NotImplementedError(_required_cpu_msg())
+
+
+def _is_cuda(x):
+    return isinstance(x, Tensor) and getattr(x, "device", "cpu") == "cuda"
+
+
+def _zeros_for(x, shape):
+    """同设备 float32 全 0 张量：CUDA 走 T.zeros(device='cuda')，CPU 用 numpy。"""
+    if _is_cuda(x):
+        import tgai_go.train as T
+        return T.zeros(*tuple(int(s) for s in shape), device="cuda")
+    return Tensor(np.zeros(tuple(shape), dtype=np.float32), requires_grad=False)
+
+
+def _flip_dims(x, dims):
+    """torch.flip 语义：CPU 用 T.flip；CUDA 用负步长切片（getitem 反向支持 CUDA）。"""
+    if isinstance(dims, int):
+        dims = (dims,)
+    if _is_cuda(x):
+        nd = len(tuple(x.shape))
+        ds = sorted(set(_norm_axis(d, nd) for d in dims))
+        idx = [slice(None)] * nd
+        for d in ds:
+            idx[d] = slice(None, None, -1)
+        return x[tuple(idx)]
+    import tgai_go.train as T
+    return T.flip(x, dims if len(dims) != 1 else dims[0])
 
 
 def _as_tensor(x):
@@ -56,7 +86,6 @@ def _t(x):
 def squeeze(input, dim=None):
     """torch.squeeze：去掉长度为 1 的维度（dim 指定时只在 dim 为 1 时去掉）。"""
     x = _t(input)
-    _require_cpu(x)
     shape = tuple(int(s) for s in x.shape)
     if dim is None:
         ns = [s for s in shape if s != 1]
@@ -72,7 +101,6 @@ def squeeze(input, dim=None):
 def unsqueeze(input, dim):
     """torch.unsqueeze：在 dim 处插入长度为 1 的维度。"""
     x = _t(input)
-    _require_cpu(x)
     nd = len(tuple(x.shape))
     d = int(dim)
     if nd == 0:
@@ -94,7 +122,6 @@ def unsqueeze(input, dim):
 def flatten(input, start_dim=0, end_dim=-1):
     """torch.flatten：把 [start_dim, end_dim] 合并成一维。"""
     x = _t(input)
-    _require_cpu(x)
     shape = tuple(int(s) for s in x.shape)
     nd = len(shape)
     if nd == 0:
@@ -116,7 +143,6 @@ def ravel(input):
 def movedim(input, source, destination):
     """torch.movedim / moveaxis：把 source 维移动到 destination 位置。"""
     x = _t(input)
-    _require_cpu(x)
     nd = len(tuple(x.shape))
 
     def _to_list(v, name):
@@ -149,7 +175,6 @@ def movedim(input, source, destination):
 def expand(input, *sizes):
     """torch.expand：把 size 为 1 的维广播到目标大小（-1 表示保持不变）。"""
     x = _t(input)
-    _require_cpu(x)
     if len(sizes) == 1 and isinstance(sizes[0], (tuple, list)):
         sizes = tuple(sizes[0])
     sizes = tuple(int(s) for s in sizes)
@@ -174,7 +199,7 @@ def expand(input, *sizes):
     if tuple(ns) == shape:
         return x
     xr = x.reshape(lead) if lead != shape else x
-    return xr + Tensor(np.zeros(tuple(ns), dtype=np.float32), requires_grad=False)
+    return xr + _zeros_for(x, tuple(ns))
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +209,6 @@ def expand(input, *sizes):
 def tile(input, dims):
     """torch.tile：按 dims 重复整个张量（dims 长度小于 ndim 时前面补 1）。"""
     x = _t(input)
-    _require_cpu(x)
     if isinstance(dims, (int, np.integer)):
         dims = (int(dims),)
     dims = tuple(int(d) for d in dims)
@@ -206,14 +230,13 @@ def tile(input, dims):
     tgt = []
     for s, r in zip(shape, dims):
         tgt.extend([r, s])
-    g = xg + Tensor(np.zeros(tuple(tgt), dtype=np.float32), requires_grad=False)
+    g = xg + _zeros_for(x, tuple(tgt))
     return g.reshape(tuple(int(s * r) for s, r in zip(shape, dims)))
 
 
 def repeat(input, *repeats):
     """torch.repeat：与 tile 不同，repeats 长度必须 >= ndim（前面补 1），逐维重复。"""
     x = _t(input)
-    _require_cpu(x)
     if len(repeats) == 1 and isinstance(repeats[0], (tuple, list)):
         repeats = tuple(repeats[0])
     reps = tuple(int(r) for r in repeats)
@@ -233,14 +256,13 @@ def repeat(input, *repeats):
     tgt = []
     for s, r in zip(shape, reps):
         tgt.extend([r, s])
-    g = xg + Tensor(np.zeros(tuple(tgt), dtype=np.float32), requires_grad=False)
+    g = xg + _zeros_for(x, tuple(tgt))
     return g.reshape(tuple(int(s * r) for s, r in zip(shape, reps)))
 
 
 def unbind(input, dim=0):
     """torch.unbind：沿 dim 拆成 tuple[Tensor]（去掉该维）。"""
     x = _t(input)
-    _require_cpu(x)
     shape = tuple(int(s) for s in x.shape)
     d = _norm_axis(dim, len(shape))
     n = shape[d]
@@ -257,8 +279,36 @@ def unbind(input, dim=0):
 # ---------------------------------------------------------------------------
 
 def diag(input, diagonal=0):
-    """torch.diag：1-D → 对角矩阵；2-D → 取对角线（1-D）。"""
+    """torch.diag：1-D → 对角矩阵；2-D → 取对角线（1-D）。CUDA 走 R109 内核。"""
     x = _t(input)
+    if _is_cuda(x):
+        from . import _cuda
+        rt = _cuda()
+        shape = tuple(int(s) for s in x.shape)
+        k = int(diagonal)
+        need = bool(x.requires_grad)
+        if len(shape) == 1:
+            n = shape[0]
+            m = n + abs(k)
+            buf = rt.diag_1d(x._gpu, k)
+            out = Tensor._from_gpu(buf, requires_grad=need, _parents=(x,) if need else ())
+            if need:
+                def bw(g, grads):
+                    _acc(grads, x, rt.diag_1d_bwd(g, n, k, m))
+                out._backward = bw
+            return out
+        if len(shape) == 2:
+            rows, cols = shape
+            L = max(0, min(rows, cols - k) if k >= 0 else min(rows + k, cols))
+            buf = rt.diag_2d(x._gpu, k, L, rows, cols)
+            out = Tensor._from_gpu(buf, requires_grad=need, _parents=(x,) if need else ())
+            if need:
+                def bw2(g, grads):
+                    _acc(grads, x, rt.diag_2d_bwd(g, k, rows, cols, L))
+                out._backward = bw2
+            return out
+        raise RuntimeError("diag: 只支持 1-D 或 2-D 输入（收到 %dD）" % len(shape)
+                           + "。修法：先 flatten/reshape")
     _require_cpu(x)
     a = np.asarray(x.data if isinstance(x, Tensor) else x, dtype=np.float32)
     if a.ndim == 1:
@@ -278,7 +328,6 @@ def diag(input, diagonal=0):
                 dx = np.diag(gg, k=int(diagonal)).astype(np.float32)
             else:
                 dx = np.diag(gg, k=int(diagonal)).astype(np.float32)
-                # np.diag on 1-D returns matrix; need shape of original 2-D
                 if dx.ndim == 0:
                     dx = np.array(dx, dtype=np.float32)
             _acc(grads, x, dx.reshape(a.shape).astype(np.float32))
@@ -287,8 +336,27 @@ def diag(input, diagonal=0):
 
 
 def diag_embed(input, offset=0, dim1=-2, dim2=-1):
-    """torch.diag_embed：对最后两维生成对角嵌入（前导维保留）。"""
+    """torch.diag_embed：对最后两维生成对角嵌入（前导维保留）。CUDA 走 R109 内核。"""
     x = _t(input)
+    if _is_cuda(x):
+        from . import _cuda
+        rt = _cuda()
+        shape = tuple(int(s) for s in x.shape)
+        if len(shape) < 1:
+            raise RuntimeError("diag_embed: 至少 1 维输入" + "。修法：传入向量或批量向量")
+        n = shape[-1]
+        lead = shape[:-1]
+        k = int(offset)
+        m = n + abs(k)
+        out_shape = lead + (m, m)
+        buf = rt.diag_embed(x._gpu, n, k, m, out_shape)
+        need = bool(x.requires_grad)
+        out = Tensor._from_gpu(buf, requires_grad=need, _parents=(x,) if need else ())
+        if need:
+            def bw(g, grads):
+                _acc(grads, x, rt.diag_embed_bwd(g, shape, n, k, m))
+            out._backward = bw
+        return out
     _require_cpu(x)
     a = np.asarray(x.data if isinstance(x, Tensor) else x, dtype=np.float32)
     nd = a.ndim
@@ -319,9 +387,8 @@ def diag_embed(input, offset=0, dim1=-2, dim2=-1):
 
 
 def diagflat(input, offset=0):
-    """torch.diagflat：先展平成一维再生成对角矩阵。"""
+    """torch.diagflat：先展平成一维再生成对角矩阵（CUDA 经 flatten + diag 内核）。"""
     x = _t(input)
-    _require_cpu(x)
     return diag(flatten(x), diagonal=offset)
 
 
@@ -335,7 +402,6 @@ def meshgrid(*tensors, indexing=None):
         raise RuntimeError("meshgrid: 至少需要一个张量" + "。修法：传入 1-D 坐标张量序列")
     ts = [_t(t) for t in tensors]
     for t in ts:
-        _require_cpu(t)
         if len(tuple(t.shape)) != 1:
             raise RuntimeError("meshgrid: 每个输入必须是 1-D（收到 shape %s）" % (tuple(t.shape),)
                                + "。修法：先 flatten 坐标张量")
@@ -431,7 +497,6 @@ def rot90(input, k=1, dims=(0, 1)):
     """torch.rot90：在 dims 平面内逆时针旋转 k 次（k 可为负）。"""
     import tgai_go.train as T
     x = _t(input)
-    _require_cpu(x)
     d0, d1 = int(dims[0]), int(dims[1])
     nd = len(tuple(x.shape))
     d0 = _norm_axis(d0, nd)
@@ -443,16 +508,16 @@ def rot90(input, k=1, dims=(0, 1)):
     if k == 0:
         return x
     if k == 2:
-        return T.flip(x, (d0, d1))
+        return _flip_dims(x, (d0, d1))
     def _swap(t):
         order = list(range(nd))
         order[d0], order[d1] = order[d1], order[d0]
         return t.permute(tuple(order))
     if k == 1:
-        y = T.flip(x, (d1,))
+        y = _flip_dims(x, (d1,))
         return _swap(y)
     # k == 3
-    y = T.flip(x, (d0,))
+    y = _flip_dims(x, (d0,))
     return _swap(y)
 
 
@@ -463,7 +528,7 @@ def fliplr(input):
     if len(tuple(x.shape)) < 2:
         raise RuntimeError("fliplr: 需要至少 2-D 输入（收到 %dD）" % len(tuple(x.shape))
                            + "。修法：先 reshape 成 >=2 维")
-    return T.flip(x, 1)
+    return _flip_dims(x, 1)
 
 
 def flipud(input):
@@ -474,4 +539,4 @@ def flipud(input):
     if nd < 2:
         raise RuntimeError("flipud: 需要至少 2-D 输入（收到 %dD）" % nd
                            + "。修法：先 reshape 成 >=2 维")
-    return T.flip(x, 0)
+    return _flip_dims(x, 0)

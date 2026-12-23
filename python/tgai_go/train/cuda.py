@@ -4532,13 +4532,73 @@ extern "C" __global__ void ewise_gelu_exact_bwd(const float* a, const float* g, 
 """
 
 
+# ===========================================================================
+# R109: diag / diag_embed CUDA kernels（shape_view 的 diag 族 CUDA 路径）
+# ===========================================================================
+_R109_DIAG_KERNELS = r"""
+extern "C" __global__ void diag_1d_fwd(const float* a, float* out, int n, int k, int m) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int r = i + (k < 0 ? -k : 0);
+        int c = i + (k > 0 ? k : 0);
+        out[r * m + c] = a[i];
+    }
+}
+extern "C" __global__ void diag_1d_bwd(const float* g, float* dx, int n, int k, int m) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int r = i + (k < 0 ? -k : 0);
+        int c = i + (k > 0 ? k : 0);
+        dx[i] = g[r * m + c];
+    }
+}
+extern "C" __global__ void diag_2d_fwd(const float* a, float* out, int rows, int cols, int k, int L) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < L) {
+        int r = i + (k < 0 ? -k : 0);
+        int c = i + (k > 0 ? k : 0);
+        out[i] = a[r * cols + c];
+    }
+}
+extern "C" __global__ void diag_2d_bwd(const float* g, float* dx, int rows, int cols, int k, int L) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < L) {
+        int r = i + (k < 0 ? -k : 0);
+        int c = i + (k > 0 ? k : 0);
+        dx[r * cols + c] = g[i];
+    }
+}
+extern "C" __global__ void diag_embed_fwd(const float* a, float* out, int n, int k, int m, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        int l = i / n;
+        int j = i - l * n;
+        int r = j + (k < 0 ? -k : 0);
+        int c = j + (k > 0 ? k : 0);
+        out[l * m * m + r * m + c] = a[i];
+    }
+}
+extern "C" __global__ void diag_embed_bwd(const float* g, float* dx, int n, int k, int m, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        int l = i / n;
+        int j = i - l * n;
+        int r = j + (k < 0 ? -k : 0);
+        int c = j + (k > 0 ? k : 0);
+        dx[i] = g[l * m * m + r * m + c];
+    }
+}
+"""
+
+
 def _device_source():
     return (_CE_AND_HELPERS + "\n" + _M2_KERNELS + "\n" + _M3_KERNELS + "\n"
             + _M5_KERNELS + "\n" + _MOE_KERNELS + "\n" + _CAT_KERNELS + "\n"
             + _FP16_KERNELS + "\n" + _FUSED_KERNELS + "\n" + _VEC4_KERNELS
             + "\n" + _RMSNORM_VECNORM_KERNELS
             + "\n" + _RMSNORM_VECNORM_BWD_KERNELS
-            + "\n" + _R108_ELEMENTWISE_KERNELS)
+            + "\n" + _R108_ELEMENTWISE_KERNELS
+            + "\n" + _R109_DIAG_KERNELS)
 
 
 # Adafactor 扁平内核里每个线程处理几个元素。**必须等于 CUDA 源码里的 `ADA_PER`**
@@ -8984,6 +9044,72 @@ class CudaRuntime:
 
     def gelu_exact_bwd(self, a, g):
         return self._ewise1_bwd("ewise_gelu_exact_bwd", a, g)
+
+    # -------------------------------------------------------------- R109
+    # diag / diag_embed CUDA kernels（R106 shape_view 的 diag 族 CUDA 路径）
+    def diag_1d(self, a, k=0):
+        n = int(a.n)
+        m = n + abs(int(k))
+        out = self.zeros((m, m), dtype=np.float32)
+        if n:
+            grid, block = self._ewise_grid(n)
+            self.launch("diag_1d_fwd", grid, block, [
+                self._ptr(a), self._ptr(out), (n, ctypes.c_int),
+                (int(k), ctypes.c_int), (m, ctypes.c_int),
+            ])
+        return out
+
+    def diag_1d_bwd(self, g, n, k, m):
+        out = self.empty((n,), dtype=np.float32)
+        if n:
+            grid, block = self._ewise_grid(n)
+            self.launch("diag_1d_bwd", grid, block, [
+                self._ptr(g), self._ptr(out), (int(n), ctypes.c_int),
+                (int(k), ctypes.c_int), (int(m), ctypes.c_int),
+            ])
+        return out
+
+    def diag_2d(self, a, k, L, rows, cols):
+        out = self.empty((L,), dtype=np.float32)
+        if L:
+            grid, block = self._ewise_grid(L)
+            self.launch("diag_2d_fwd", grid, block, [
+                self._ptr(a), self._ptr(out), (int(rows), ctypes.c_int),
+                (int(cols), ctypes.c_int), (int(k), ctypes.c_int), (int(L), ctypes.c_int),
+            ])
+        return out
+
+    def diag_2d_bwd(self, g, k, rows, cols, L):
+        out = self.zeros((rows, cols), dtype=np.float32)
+        if L:
+            grid, block = self._ewise_grid(L)
+            self.launch("diag_2d_bwd", grid, block, [
+                self._ptr(g), self._ptr(out), (int(rows), ctypes.c_int),
+                (int(cols), ctypes.c_int), (int(k), ctypes.c_int), (int(L), ctypes.c_int),
+            ])
+        return out
+
+    def diag_embed(self, a, n, k, m, out_shape):
+        total = int(a.n)
+        out = self.zeros(tuple(out_shape), dtype=np.float32)
+        if total:
+            grid, block = self._ewise_grid(total)
+            self.launch("diag_embed_fwd", grid, block, [
+                self._ptr(a), self._ptr(out), (int(n), ctypes.c_int),
+                (int(k), ctypes.c_int), (int(m), ctypes.c_int), (total, ctypes.c_int),
+            ])
+        return out
+
+    def diag_embed_bwd(self, g, a_shape, n, k, m):
+        total = int(np.prod(a_shape))
+        out = self.empty(tuple(a_shape), dtype=np.float32)
+        if total:
+            grid, block = self._ewise_grid(total)
+            self.launch("diag_embed_bwd", grid, block, [
+                self._ptr(g), self._ptr(out), (int(n), ctypes.c_int),
+                (int(k), ctypes.c_int), (int(m), ctypes.c_int), (total, ctypes.c_int),
+            ])
+        return out
 
     def abs(self, a):
         out = self.empty(a.shape, dtype=np.float32)

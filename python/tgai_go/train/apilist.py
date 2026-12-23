@@ -93,6 +93,13 @@ _EN = {
     "cast_bf16_to_f32": "bf16 -> fp32 widening (exact bit shift).",
     "index_gather8": "Gather rows by index.",
     "index_scatter_add8": "Scatter-add rows by index (atomic accumulate).",
+    # ---- R109 diag / diag_embed kernels ----
+    "diag_1d_fwd": "diag 1-D -> matrix: scatter a[i] to the k-th diagonal.",
+    "diag_1d_bwd": "diag 1-D->matrix backward: gather gradients from the k-th diagonal.",
+    "diag_2d_fwd": "diag 2-D -> k-th diagonal (1-D).",
+    "diag_2d_bwd": "diag 2-D->diag backward: scatter gradients back to the k-th diagonal (zeros elsewhere).",
+    "diag_embed_fwd": "diag_embed forward: embed input as diagonal of the last two dims with offset (leading dims kept).",
+    "diag_embed_bwd": "diag_embed backward: gather gradients along the offset diagonal.",
     # ---- R108 elementwise math kernels（V100 验证 vs torch）----
     "ewise_erf": "Elementwise erf(x) via CUDA erff.",
     "ewise_erf_bwd": "erf backward: g * 2/sqrt(pi) * exp(-x^2).",
@@ -176,6 +183,13 @@ _CN = {
     "compact_bf16": "把本张量改成 bf16 存储（省一半显存），读时临时升回 fp32。",
     "transpose": "二维转置；记录为惰性转置，供 matmul 走 gemm_nt 省一次拷贝。",
     "detach": "脱离计算图（注意：ORV 上是**拷贝**而非视图）。",
+    # ---- R109 diag / diag_embed kernels ----
+    "diag_1d_fwd": "1-D → 对角矩阵：把 a[i] 写到第 k 条对角线。",
+    "diag_1d_bwd": "1-D → 矩阵 的反向：从第 k 条对角线取回梯度。",
+    "diag_2d_fwd": "2-D → 第 k 条对角线（1-D）。",
+    "diag_2d_bwd": "2-D → 对角线 的反向：把梯度写回第 k 条对角线（其余 0）。",
+    "diag_embed_fwd": "diag_embed 前向：对最后两维按 offset 嵌入对角（前导维保留）。",
+    "diag_embed_bwd": "diag_embed 反向：沿 offset 对角线取回梯度。",
     # ---- R108 elementwise math kernels ----
     "ewise_erf": "逐元素 erf(x)（CUDA erff）。",
     "ewise_erf_bwd": "erf 反向：g·(2/√π)·e^(−x²)。",

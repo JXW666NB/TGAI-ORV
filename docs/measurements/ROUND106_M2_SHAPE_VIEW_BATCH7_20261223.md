@@ -55,7 +55,8 @@
 
 ## 5. 边界（未做）
 
-- **CPU host only**（CUDA 张量 → 明确 NotImplementedError）。
+- ~~**CPU host only**~~ → **R109 已补 CUDA 路径**（19 个 op 全覆盖，V100 对拍 torch，见
+  `ROUND109_CUDA_SHAPE_VIEW_20261223.md`：16 个用已有 CUDA 原语组合、diag 族 6 个新内核）。
 - `expand` 用 `+ zeros` 广播会**物化**目标大小（不是真正 stride-0 视图）；`tile/repeat` 同样物化。显存/性能上非零拷贝。
 - `rot90` 只接受 `dims=(0,1)` 这类两维，不做默认 dims 的长度检查之外的验证（torch 接受任意两个不同维）。
 - `meshgrid` 只支持 1-D 输入（torch 支持任意形状广播）。
