@@ -426,9 +426,29 @@ def chunk(input, chunks, dim=0):
 
 
 def cumsum(input, dim):
-    """torch.cumsum 语义（沿 dim 前缀和）；可微：反向为逆序 cumsum。"""
+    """torch.cumsum 语义（沿 dim 前缀和）；可微：反向为逆序 cumsum。
+
+    CUDA：用切片 + cat 组合「前缀和」（x[..., :i+1].sum(dim, keepdim) → cat），全程走 CUDA 原语。
+    """
     t = _as_tensor(input)
-    a = _as_np(t)
+    if _is_cuda(t):
+        shape = tuple(int(s) for s in t.shape)
+        nd = len(shape)
+        if nd == 0:
+            raise IndexError("cumsum: 0-d 输入没有可用的 dim" + "。修法：传入至少 1 维张量")
+        d = _norm_dim(dim, nd, "dim")
+        n = shape[d]
+        if n == 0:
+            return t
+        parts = []
+        for i in range(n):
+            idx = [slice(None)] * nd
+            idx[d] = slice(0, i + 1)
+            parts.append(t[tuple(idx)].sum(axis=d, keepdims=True))
+        import tgai_go.train as T
+        return T.cat(parts, dim=d)
+    _require_not_cuda(t)
+    a = _np_of(t)
     d = _norm_dim(dim, a.ndim, "dim")
     data = np.cumsum(a, axis=d, dtype=np.float64).astype(np.float32) if np.issubdtype(a.dtype, np.floating) \
         else np.cumsum(a, axis=d)
@@ -444,8 +464,6 @@ def cumsum(input, dim):
 
     out._backward = bw
     return out
-
-
 def argmax(input, dim=None, keepdim=False):
     """torch.argmax 语义（返回 int64；dim=None 时按扁平化后最大值的索引）。"""
     a = _as_np(input)
@@ -489,8 +507,34 @@ def flip(input, dims):
 
 
 def logsumexp(input, dim=None, keepdim=False):
-    """torch.logsumexp 语义（沿 dim；dim=None 归约全部；数值稳定 max-shift）。可微。"""
+    """torch.logsumexp 语义（沿 dim；dim=None 归约全部；数值稳定 max-shift）。可微。
+
+    CUDA（R113）：组合实现 mx = x.max(axis=d, keepdim=True)（或 dim=None 的 global max），
+    shifted = x - mx，lse = log(exp(shifted).sum(axis=d, keepdim)) + mx。
+    """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        import tgai_go.train as T
+        shape = tuple(int(s) for s in t.shape)
+        nd = len(shape)
+        if dim is None:
+            # 全局归约 = 展平成 (1, n) 沿末轴的归约（与已验证的 per-axis 路径同一套 max/exp/sum）
+            n = int(np.prod(shape)) if nd else 1
+            r = t.reshape((1, n))
+            mx = r.max(axis=1, keepdims=True)
+            lse = mx + (r - mx).exp().sum(axis=1, keepdims=True).log()
+            if keepdim:
+                return lse.reshape((1,) * nd)
+            return lse.reshape(())
+        d = _norm_dim(dim, nd, "dim")
+        mx = t.max(axis=d, keepdims=True)
+        shifted = t - mx
+        s = shifted.exp().sum(axis=d, keepdims=True)
+        lse = mx + s.log()
+        if not keepdim:
+            # drop the reduced axis: use squeeze helper via T.squeeze (CUDA-capable since R109)
+            return T.squeeze(lse, d)
+        return lse
     _require_not_cuda(t)
     a = _np_of(t)
     if dim is None:
@@ -499,7 +543,6 @@ def logsumexp(input, dim=None, keepdim=False):
         axes = (_norm_dim(dim, a.ndim, "dim"),)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         mx = np.max(a, axis=axes, keepdims=True)
-    # 全 -inf 时：logsumexp 应返回 -inf，并避免 (-inf) - (-inf)=nan
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         shifted = np.where(np.isfinite(mx), a - mx, a)
         s = np.sum(np.exp(shifted), axis=axes, keepdims=True)
@@ -508,7 +551,6 @@ def logsumexp(input, dim=None, keepdim=False):
         res = np.squeeze(res, axis=axes)
     need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
     out = Tensor(np.ascontiguousarray(np.asarray(res, np.float32)), requires_grad=need, _parents=(t,))
-    # Softmax weights for backward: exp(a - lse); all -inf rows → 0 (grad 0).
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         soft = np.exp(np.asarray(a, np.float32) - np.where(np.isfinite(mx), mx, 0.0))
         soft = np.where(np.isfinite(mx), soft / np.sum(soft, axis=axes, keepdims=True), 0.0)
@@ -521,7 +563,6 @@ def logsumexp(input, dim=None, keepdim=False):
         elif not keepdim:
             for ax in axes:
                 gg = np.expand_dims(gg, ax) if gg.ndim < a.ndim else gg
-        # For axes with zero/valid softmax, expand g to input shape and multiply
         gg = np.asarray(gg, np.float32)
         if gg.ndim != a.ndim:
             gg = np.reshape(gg, np.expand_dims(np.asarray(gg).shape, tuple(axes)) if False else gg.shape)
@@ -533,17 +574,29 @@ def logsumexp(input, dim=None, keepdim=False):
 
     out._backward = bw
     return out
+def _cuda_softmax_core(t, d):
+    """CUDA softmax 组合：mx = x.max(axis=d, keepdims) → e = exp(x - mx) → e / sum(e)。"""
+    mx = t.max(axis=d, keepdims=True)
+    shifted = t - mx
+    e = shifted.exp()
+    s = e.sum(axis=d, keepdims=True)
+    return e / s, s
 
 
 def softmax(input, dim=-1, dtype=None):
-    """torch.softmax 语义（沿 dim 的归一化指数；可微）。"""
+    """torch.softmax 语义（沿 dim 的归一化指数；可微）。CUDA 用组合实现（max-shift + exp + sum）。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        nd = len(tuple(t.shape))
+        if nd == 0:
+            raise IndexError("softmax: 0-d 输入没有可用的 dim" + "。修法：传入至少 1 维张量")
+        d = _norm_dim(dim, nd, "dim")
+        return _cuda_softmax_core(t, d)[0]
     _require_not_cuda(t)
     a = _np_of(t)
     d = _norm_dim(dim, a.ndim, "dim")
     mx = np.max(a, axis=d, keepdims=True)
     if not np.isfinite(np.asarray(mx, np.float32)).any():
-        # all -inf (or all nan) → softmax undefined; let numpy produce nan like torch
         pass
     e = np.exp(a - mx)
     s = e / np.sum(e, axis=d, keepdims=True)
@@ -559,11 +612,16 @@ def softmax(input, dim=-1, dtype=None):
 
     out._backward = bw
     return out
-
-
 def log_softmax(input, dim=-1, dtype=None):
-    """torch.log_softmax 语义（沿 dim；可微）。"""
+    """torch.log_softmax 语义（沿 dim；可微）。CUDA 组合：x - max - log(sum(exp(x - max)))。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        nd = len(tuple(t.shape))
+        if nd == 0:
+            raise IndexError("log_softmax: 0-d 输入没有可用的 dim" + "。修法：传入至少 1 维张量")
+        d = _norm_dim(dim, nd, "dim")
+        sm = _cuda_softmax_core(t, d)[0]
+        return sm.log()
     _require_not_cuda(t)
     a = _np_of(t)
     d = _norm_dim(dim, a.ndim, "dim")
@@ -585,8 +643,6 @@ def log_softmax(input, dim=-1, dtype=None):
 
     out._backward = bw
     return out
-
-
 def argmin(input, dim=None, keepdim=False):
     """torch.argmin 语义（int64；dim=None 时按扁平化第一个最小值索引）。"""
     a = _as_np(input)
