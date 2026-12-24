@@ -7208,3 +7208,145 @@ Tensor.__bool__ = _Tensor_bool
 Tensor.is_leaf = property(_Tensor_is_leaf_get)
 Tensor.is_floating_point = _Tensor_is_floating_point
 Tensor.mT = property(_Tensor_mT_get)
+
+
+# ---- R123: Tensor clone / requires_grad_ / in-place zero_/fill_/copy_ / swapaxes + grad-mode API ----
+def _Tensor_clone(self):
+    """torch.Tensor.clone(): 返回独立副本（保留 requires_grad 与计算图；梯度直传）。
+
+    CPU：data 复制（np.array copy）；CUDA：rt.clone。
+    """
+    if self.device == "cuda":
+        from . import _cuda
+        rt = _cuda()
+        buf = rt.clone(self._gpu)
+        out = Tensor._from_gpu(buf, requires_grad=bool(getattr(self, "requires_grad", False)),
+                               _parents=(self,) if getattr(self, "requires_grad", False) else ())
+    else:
+        need = bool(getattr(self, "requires_grad", False))
+        dt = getattr(self, "_dtype", None)
+        arr = np.array(self.data, copy=True)
+        out = Tensor(arr, requires_grad=need, _parents=(self,) if need else ())
+        if dt is not None:
+            out._dtype = dt
+    need = bool(getattr(self, "requires_grad", False))
+    if need:
+        def bw(g, grads):
+            _acc(grads, self, np.asarray(g, np.float32))
+        out._backward = bw
+    return out
+
+
+def _Tensor_requires_grad_(self, requires_grad=True):
+    """torch.Tensor.requires_grad_(flag=True): 就地设置 requires_grad 并返回 self。"""
+    flag = bool(requires_grad)
+    if flag and not bool(self.dtype.is_floating_point if hasattr(self.dtype, "is_floating_point") else True):
+        raise RuntimeError("only Tensors of floating point dtype can require gradients"
+                           + "。修法：先 .float() 再 requires_grad_()")
+    self.requires_grad = flag
+    return self
+
+
+def _inplace_guard(self, name):
+    """就地写操作：CUDA 张量（data is None）暂不支持（明确报错，不静默）。"""
+    if self.device == "cuda" or self.data is None:
+        raise NotImplementedError("Tensor.%s 目前只支持 CPU 张量（CUDA 就地写未实现）" % name
+                                  + "。修法：先 .cpu()，或用 out-of-place 形式（x = x + 1）")
+    if getattr(self, "_dtype", None) is not None and self._dtype != float32:
+        # fp16/bf16 标签张量：保持标签，数值按 fp32 存储写
+        pass
+    return self.data
+
+
+def _Tensor_zero_(self):
+    """torch.Tensor.zero_(): 就地清零。"""
+    d = _inplace_guard(self, "zero_")
+    d[...] = 0
+    return self
+
+
+def _Tensor_fill_(self, value):
+    """torch.Tensor.fill_(value): 就地把所有元素填成 value。"""
+    d = _inplace_guard(self, "fill_")
+    d[...] = float(value) if np.issubdtype(d.dtype, np.floating) else int(value)
+    return self
+
+
+def _Tensor_copy_(self, src, non_blocking=False):
+    """torch.Tensor.copy_(src): 把 src 的值就地拷进 self（形状必须相同）；返回 self。"""
+    d = _inplace_guard(self, "copy_")
+    st = src if isinstance(src, Tensor) else _as_tensor(np.asarray(src, np.float32))
+    arr = np.asarray(st.data if st.device == "cpu" else st.to_numpy())
+    if tuple(arr.shape) != tuple(d.shape):
+        raise RuntimeError("copy_: 形状不匹配 self %s vs src %s" % (tuple(d.shape), tuple(arr.shape))
+                           + "。修法：先 reshape 或 expand")
+    d[...] = arr
+    return self
+
+
+def _Tensor_swapaxes(self, dim0, dim1):
+    """torch.Tensor.swapaxes(dim0, dim1): 交换两维（= transpose(dim0, dim1)）。"""
+    return self.transpose(int(dim0), int(dim1))
+
+
+def _Tensor_swapdims(self, dim0, dim1):
+    """torch.Tensor.swapdims(dim0, dim1): 交换两维（= transpose）。"""
+    return self.transpose(int(dim0), int(dim1))
+
+
+def _Tensor_split(self, split_size_or_sections, dim=0):
+    """torch.Tensor.split(split_size, dim=0)."""
+    return globals()["split"](self, split_size_or_sections, dim)
+
+
+def _Tensor_chunk(self, chunks, dim=0):
+    """torch.Tensor.chunk(chunks, dim=0)."""
+    return globals()["chunk"](self, chunks, dim)
+
+
+def _grad_is_enabled():
+    """torch.is_grad_enabled(): 当前梯度模式是否开启（no_grad 内为 False）。"""
+    return bool(_GRAD_ENABLED[0])
+
+
+class _EnableGrad(object):
+    """torch.enable_grad(): 在作用域内临时开启梯度（可嵌套；退出恢复原状态）。"""
+    def __enter__(self):
+        self._prev = _GRAD_ENABLED[0]
+        _GRAD_ENABLED[0] = True
+        return self
+
+    def __exit__(self, *exc):
+        _GRAD_ENABLED[0] = self._prev
+        return False
+
+
+class _SetGradEnabled(object):
+    """torch.set_grad_enabled(mode): 上下文/函数两用，设置梯度模式并在退出时恢复。"""
+    def __init__(self, mode):
+        self._mode = bool(mode)
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = _GRAD_ENABLED[0]
+        _GRAD_ENABLED[0] = self._mode
+        return self
+
+    def __exit__(self, *exc):
+        _GRAD_ENABLED[0] = self._prev
+        return False
+
+
+enable_grad = _EnableGrad
+set_grad_enabled = _SetGradEnabled
+is_grad_enabled = _grad_is_enabled
+
+Tensor.clone = _Tensor_clone
+Tensor.requires_grad_ = _Tensor_requires_grad_
+Tensor.zero_ = _Tensor_zero_
+Tensor.fill_ = _Tensor_fill_
+Tensor.copy_ = _Tensor_copy_
+Tensor.swapaxes = _Tensor_swapaxes
+Tensor.swapdims = _Tensor_swapdims
+Tensor.split = _Tensor_split
+Tensor.chunk = _Tensor_chunk
