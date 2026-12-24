@@ -33,17 +33,23 @@ T.masked_diffusion_mask_probs / T.masked_diffusion_weights`。
 
 ## 3. 速度基准 vs torch（本机 CPU，同机；bench 函数取重复均值，单位 us）
 
-| 操作 | ORV | torch（等价内联实现） | 比值 |
-|---|---|---|---|
-| `sinusoidal_timestep_embedding(1024×256)` **优化前**（float64 + concatenate） | 2683 | 188 | **14.3× 慢** |
-| 同上 **优化后**（float32 + 预分配 out[:, :half]=sin / out[:, half:]=cos） | 745 | 197 | **3.8× 慢**（多次测 592~745） |
-| `NoiseSchedule(1000, "cosine")` 构造（含 cumprod/后验/SNR） | 122 | 83（只算到 alphas_cumprod） | 1.47× |
-| `q_sample` (64, 8, 64)，1000 步 | 77 | 77 | **1.00×** |
-| `masked_diffusion_mask_probs(1000)` | 6.9 | 10.8 | **0.64×（更快）** |
-| `T.tensor(embedding)` 包装（1024×64） | 161 | 189 | 0.85× |
+> **R119 更正**：R117 初版基准没有设 `torch.set_num_threads(1)`，torch 默认用 8 线程而 numpy 是单线程 →
+> 得到的「torch 快 3.8×」是**线程数不对等**的结论，作废。下表为**单线程 torch** 的公平对比。
 
-- **结论诚实写**：4/6 项 = torch 水平或更快；`sinusoidal_timestep_embedding` 仍 **~3× 慢于 torch**。原因：numpy 的 float32 `sin/cos` 是标量 libm/SIMD 路径（`np.sin(ang_f32)`≈145–220us/131k 元素），torch 有专门的向量化 sin 内核（≈42us）。试过：float64 sin/cos（更慢 824us）、complex exp（4.9ms）、np.hstack/concat（慢于预分配）、`out=` 到 strided 视图（更慢 543us）、`np.sin` 合并 2half（约 575us）→ 当前 float32 预分配为最优 numpy 写法，差距是 numpy 固有而非 ORV 结构。
-- 优化前 14.3× → 优化后 ~3.8×（**改善 3.8×**）来自：float32 计算 + 单次预分配（避免 float64 与 concatenate 拷贝）。
+| 操作 | ORV | torch（等价内联实现，单线程） | 比值 |
+|---|---|---|---|
+| `sinusoidal_timestep_embedding(1024×256)` 优化前（float64 + concatenate） | 2683 | ~1400 | 1.9× 慢 |
+| 同上 优化后（float32 + 预分配 out[:, :half]=sin / out[:, half:]=cos） | 730 | 398 | **1.83× 慢** |
+| `NoiseSchedule(1000, "cosine")` 构造（含 cumprod/后验/SNR） | 117 | 75（只算到 alphas_cumprod） | 1.55× |
+| `q_sample` (64, 8, 64)，1000 步 | 66.8 | 66.1 | **1.01×** |
+| `masked_diffusion_mask_probs(1000)` | 6.9 | 8.6 | **0.81×（更快）** |
+| `T.tensor(embedding)` 包装（1024×64） | 138 | 395 | **0.35×（更快）** |
+
+- **单线程下逐项**：`np.sin(ang)` 149us vs `torch.sin(t)` 172us（numpy 更快）；torch 默认 8 线程时 `torch.sin` 仅 41us。
+  → 之前 14.3×/3.8× 的差距主要是**多线程 vs 单线程**，不是 numpy 固有慢。
+- 公平对比结论：`sinusoidal_timestep_embedding` 仍 **1.83× 慢**（numpy 单线程 + 两次三角 + 拼接 vs torch 单线程的融合内核）；
+  `q_sample` 1.01×；`mask_probs` 0.81×；embedding 包装 0.35×；schedule 1.55×。
+- 优化前→后：float64+concatenate 2683us → float32+预分配 730us（**3.7× 提速**），仍保留。
 - 未做：CUDA 版 embedding 内核（本机无 GPU；V100 在线但本轮未上）。
 
 ## 4. 回归
