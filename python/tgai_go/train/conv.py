@@ -199,6 +199,24 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     g = int(groups)
     xn = _np(x)
     wn = _np(w)
+    # R120: 消费 T.autocast_policy —— conv2d 属 low-precision 名单（torch: autocast 下 conv 降精）。
+    # 语义同 ORV 的 autocast_matmul_tensor：操作数(x/w)舍入到 fp16/bf16 后计算，fp32 累加与输出
+    # （fp32 master）；反向用舍入后的操作数，梯度回流到 fp32 master。
+    _ac_dt120 = "fp32"
+    try:
+        from .amp_api import autocast_dtype_for as _ac_dt_for
+        _ac_dt120 = _ac_dt_for("conv2d")
+    except Exception:                          # noqa: BLE001
+        pass
+    if _ac_dt120 != "fp32":
+        try:
+            from .autocast_cpu import _to_low
+            xn = _to_low(xn, _ac_dt120)
+            wn = _to_low(wn, _ac_dt120)
+            if bias is not None:
+                bias = None if bias is None else bias
+        except Exception:                      # noqa: BLE001
+            _ac_dt120 = "fp32"
     N, Cin, H, W = xn.shape
     Cout, Cg, kh, kw = wn.shape
     if g <= 0 or Cin % g or Cout % g or Cg * g != Cin:
