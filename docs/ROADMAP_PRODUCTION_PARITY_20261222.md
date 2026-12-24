@@ -108,6 +108,7 @@
 - **R117 进展（扩散模型/扩散语言模型基础原语 `diffusion.py`）**：噪声调度 linear/cosine/scaled_cosine/sigmoid + NoiseSchedule（后验/SNR/DDP/Min-SNR 权重）；q_sample/predict_x0/ddim_step；sinusoidal timestep embedding；masked diffusion mask 概率与权重；space_timesteps。`tests/test_diffusion_r117.py` 10 passed（独立公式对拍）。速度基准：q_sample≈1.0× torch、mask_probs 更快，embedding 优化后对单线程 torch 1.83×（R119 更正：R117 的 3.8× 为线程数不对等对比）。证据 `docs/measurements/ROUND117_DIFFUSION_PRIMITIVES_20261224.md`。
 - **R118 进展（GradScaler 对齐 torch.amp API）**：`scaler.scale(loss)`、`is_enabled`、getter/setter、`update(new_scale)`、`enabled=False` 透传、`unscale_(optimizer)`、step 透传；与 ORV 旧 step 内 backoff/growth 语义不双计。既有 AMP 31 passed，新 `test_grad_scaler_torch_api_r118.py` 7 passed；全量 1691 passed / 113 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND118_GRADSCALER_TORCH_API_20261224.md`。
 - **R120 进展（真 AMP conv autocast）**：`T.autocast_policy` 接入 conv2d CPU 路径（操作数舍入 fp16/bf16、fp32 累加）；conv1d/nn.Conv2d 自动生效；无 autocast 不变。`tests/test_conv_autocast_cpu.py` 6 passed；全量 1697 passed / 113 skipped / 23 failed（同批 pre-existing）。CUDA conv 路径未接。证据 `docs/measurements/ROUND120_CONV_AUTOCAST_CPU_20261224.md`。
+- **R121 进展（Tensor dtype 转换 API）**：`.half()/.bfloat16()/.float()/.double()/.int()/.long()/.bool()/.byte()` + `.to(dtype)`；torch 对拍：half/bf16 舍入逐位一致、int 截断、half 可微。`tests/test_tensor_dtype_cast_r121.py` 7 passed；全量 1704 passed / 113 skipped / 23 failed（同批 pre-existing）。**fp16/bf16 数值仍 float32 存储（dtype 标签，不省显存）；double 是标签。** 证据 `docs/measurements/ROUND121_TENSOR_DTYPE_CAST_20261225.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

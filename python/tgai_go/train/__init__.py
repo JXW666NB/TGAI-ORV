@@ -810,9 +810,12 @@ class Tensor:
 
     @property
     def dtype(self):
+        dt = getattr(self, "_dtype", None)
         if self.data is None:
-            dt = getattr(self, "_dtype", None)
             return float32 if dt is None else dt
+        if dt is not None and dt != float32 and np.issubdtype(np.dtype(self.data.dtype), np.floating):
+            # R121: CPU 上的精度标签（.half()/.bfloat16() 的舍入值仍以 fp32 存放，dtype 报 fp16/bf16）
+            return dt
         return _wrap_dtype(self.data.dtype)
 
     def numel(self):
@@ -2346,6 +2349,9 @@ class Tensor:
             if dt is not None and dt != float32:
                 return np.asarray(arr).astype(_numpy_dtype(dt))
             return arr
+        dt = getattr(self, "_dtype", None)
+        if dt is not None and dt != float32 and np.issubdtype(np.dtype(self.data.dtype), np.floating):
+            return np.asarray(self.data).astype(_numpy_dtype(dt))
         return self.data
 
 
@@ -6937,3 +6943,187 @@ NoiseSchedule = diffusion.NoiseSchedule
 sinusoidal_timestep_embedding = diffusion.sinusoidal_timestep_embedding
 masked_diffusion_mask_probs = diffusion.masked_diffusion_mask_probs
 masked_diffusion_weights = diffusion.masked_diffusion_weights
+
+
+# ---- R121: torch-style dtype conversion methods on Tensor ----
+def _dtype_of_name(name):
+    _tbl = {"float16": "float16", "half": "float16", "fp16": "float16",
+            "bfloat16": "bfloat16", "bf16": "bfloat16",
+            "float32": "float32", "float": "float32", "fp32": "float32",
+            "float64": "float64", "double": "float64",
+            "int32": "int32", "int": "int32", "int64": "int64", "long": "int64",
+            "bool": "bool", "uint8": "uint8", "byte": "uint8"}
+    return _tbl.get(str(name).lower())
+
+
+def _cast_float_precision(data, kind):
+    """float32 numpy → target rounding，仍返回 float32（数值已按目标精度舍入）."""
+    if kind == "float16":
+        return np.asarray(data, np.float32).astype(np.float16).astype(np.float32)
+    if kind == "bfloat16":
+        from .dtypes import f32_to_bf16_bits, bf16_bits_to_f32
+        return bf16_bits_to_f32(f32_to_bf16_bits(np.asarray(data, np.float32))).astype(np.float32)
+    return np.asarray(data, np.float32)
+
+
+def _tensor_cast(self, kind):
+    """Internal: cast to one of float16/bfloat16/float32/float64/int32/int64/bool/uint8."""
+    if kind in ("float16", "bfloat16"):
+        if self.device == "cuda":
+            # CUDA：数值舍入后仍以 fp32 buffer 存放（ORV 无 fp16 CUDA 张量存储）；_dtype 报告目标 dtype
+            from . import _cuda
+            rt = _cuda()
+            arr = np.asarray(self.to_numpy(), np.float64).astype(np.float32)
+            rounded = _cast_float_precision(arr, kind)
+            out = Tensor._from_gpu(rt.h2d(rounded), requires_grad=False)
+            out._dtype = _wrap_dtype(np.dtype(np.float16 if kind == "float16" else np.float32))
+            if kind == "bfloat16":
+                # bf16 的 numpy 映射：用 float32 数值已舍入，dtype 名字标 bf16（to_numpy 时不再二次转换）
+                out._dtype = DType("bfloat16", np.dtype(np.float32), True)
+            return out
+        arr = np.asarray(self.data, np.float32)
+        rounded = _cast_float_precision(arr, kind)
+        need = bool(getattr(self, "requires_grad", False))
+        out = Tensor(np.ascontiguousarray(rounded), requires_grad=need, _parents=(self,) if need else ())
+        out._dtype = _wrap_dtype(np.dtype(np.float16)) if kind == "float16" \
+            else DType("bfloat16", np.dtype(np.float32), True)
+        if need:
+            def bw(g, grads):
+                gg = np.asarray(g, np.float32)
+                dx = _cast_float_precision(np.asarray(gg, np.float32), kind)
+                _acc(grads, self, dx)
+            out._backward = bw
+        return out
+    if kind == "float32":
+        if self.device == "cuda":
+            if getattr(self, "_dtype", None) in (None, float32):
+                return self
+            from . import _cuda
+            arr = np.asarray(self.to_numpy(), np.float32)
+            out = Tensor._from_gpu(_cuda().h2d(arr), requires_grad=False)
+            return out
+        if getattr(self, "_dtype", None) is None and np.asarray(self.data).dtype == np.float32:
+            return self
+        need = bool(getattr(self, "requires_grad", False))
+        out = Tensor(np.asarray(self.data, np.float32), requires_grad=need, _parents=(self,) if need else ())
+        if need:
+            def bw(g, grads):
+                _acc(grads, self, np.asarray(g, np.float32))
+            out._backward = bw
+        return out
+    # integer / bool / float64 → drop grad like torch
+    arr = np.asarray(self.data if self.device == "cpu" else self.to_numpy())
+    if kind == "float64":
+        # ORV float storage is float32 master; float64 here is a dtype label on the float32 precision value
+        out = Tensor(np.asarray(arr, np.float32), requires_grad=False)
+        out._dtype = float64
+        return out
+    npdt = {"int32": np.int32, "int64": np.int64, "bool": np.bool_, "uint8": np.uint8}[kind]
+    if kind == "bool":
+        return Tensor((arr != 0), dtype="bool")
+    return Tensor(arr.astype(npdt), dtype=npdt)
+
+
+def _dtype_kind(dt):
+    """normalize dtype argument (str / DType / np.dtype / builtin) → canonical kind string."""
+    if dt is None:
+        return None
+    if isinstance(dt, DType):
+        nm = str(dt.name).lower()
+        if nm.startswith("torch."):
+            nm = nm[6:]
+        return _dtype_of_name(nm)
+    if dt is float:
+        return "float64"
+    if dt is int:
+        return "int64"
+    if dt is bool:
+        return "bool"
+    return _dtype_of_name(dt) or _dtype_of_name(np.dtype(dt).name)
+
+
+def _Tensor_half(self):
+    """torch.Tensor.half(): float16（数值舍入；dtype 报告 torch.float16）。"""
+    return _tensor_cast(self, "float16")
+
+
+def _Tensor_bfloat16(self):
+    """torch.Tensor.bfloat16(): bfloat16（舍入到 7 位尾数；dtype 报告 torch.bfloat16）。"""
+    return _tensor_cast(self, "bfloat16")
+
+
+def _Tensor_float(self):
+    """torch.Tensor.float(): float32。"""
+    return _tensor_cast(self, "float32")
+
+
+def _Tensor_double(self):
+    """torch.Tensor.double(): float64。"""
+    return _tensor_cast(self, "float64")
+
+
+def _Tensor_int(self):
+    """torch.Tensor.int(): int32（截断取整，去梯度）。"""
+    return _tensor_cast(self, "int32")
+
+
+def _Tensor_long(self):
+    """torch.Tensor.long(): int64。"""
+    return _tensor_cast(self, "int64")
+
+
+def _Tensor_bool(self):
+    """torch.Tensor.bool(): bool（非零为 True）。"""
+    return _tensor_cast(self, "bool")
+
+
+def _Tensor_byte(self):
+    """torch.Tensor.byte(): uint8。"""
+    return _tensor_cast(self, "uint8")
+
+
+def _Tensor_to(self, *args, **kwargs):
+    """torch 风格 `to`：to(device) / to(dtype) / to(device, dtype)（也接 device= / dtype= 关键字）。
+
+    设备迁移走原 `_to_device`（叶子级，不保 autograd）；dtype 转换走 `_tensor_cast`（可微的浮点转换）。
+    """
+    device = kwargs.pop("device", None)
+    dtype = kwargs.pop("dtype", None)
+    if kwargs:
+        raise TypeError("Tensor.to 不认识的参数: %r" % (list(kwargs),))
+    if args:
+        a0 = args[0]
+        # dtype-like? (DType / str dtype / numpy dtype / python type)
+        is_dtype_like = isinstance(a0, (DType, np.dtype)) or (isinstance(a0, str) and _dtype_of_name(a0) is not None) \
+            or a0 in (float, int, bool)
+        if not is_dtype_like and isinstance(a0, type) and issubclass(a0, np.generic):
+            is_dtype_like = True            # np.float16 / np.int64 等 numpy 标量类型
+        if is_dtype_like:
+            dtype = a0
+        else:
+            device = a0
+        if len(args) > 1:
+            if dtype is None:
+                dtype = args[1]
+            else:
+                device = args[1]
+    if device is not None and str(device) != self.device:
+        self = Tensor._to_device(self, device)   # original device move (leaf-level)
+    if dtype is not None:
+        kind = _dtype_kind(dtype)
+        if kind is None:
+            raise TypeError("Tensor.to: 不认识的 dtype %r。修法：torch.float16 / 'float16' 等" % (dtype,))
+        self = _tensor_cast(self, kind)
+    return self
+
+
+Tensor.half = _Tensor_half
+Tensor.bfloat16 = _Tensor_bfloat16
+Tensor.float = _Tensor_float
+Tensor.double = _Tensor_double
+Tensor.int = _Tensor_int
+Tensor.long = _Tensor_long
+Tensor.bool = _Tensor_bool
+Tensor.byte = _Tensor_byte
+Tensor._to_device = Tensor.to          # 原设备迁移实现（叶子级）
+Tensor.to = _Tensor_to
