@@ -7350,3 +7350,115 @@ Tensor.swapaxes = _Tensor_swapaxes
 Tensor.swapdims = _Tensor_swapdims
 Tensor.split = _Tensor_split
 Tensor.chunk = _Tensor_chunk
+
+
+# ---- R124: torch-style factory / random APIs: empty, randint, randperm, rand_like, randn_like, normal ----
+def empty(*size, dtype=None, device=None, requires_grad=False):
+    """torch.empty(*size): 未初始化张量（float32 用 zeros 占位；不保证内容同 torch 的垃圾值）。"""
+    shape = _normalize_size(size)
+    return _constant(shape, 0.0, dtype, device, requires_grad)
+
+
+def _split_int_shape(args):
+    """解析 torch.randint 的 (low, high, size...) / (high, size...) 参数。"""
+    args = list(args)
+    ints = []
+    shape_part = []
+    for a in args:
+        if isinstance(a, (int, np.integer)) and not shape_part:
+            ints.append(int(a))
+        elif isinstance(a, (int, np.integer)):
+            shape_part.append(int(a))
+        elif isinstance(a, (tuple, list)):
+            shape_part.extend(int(v) for v in a)
+    return ints, tuple(shape_part)
+
+
+def randint(*args, low=None, high=None, size=None, dtype=None, device=None, requires_grad=False):
+    """torch.randint(low, high, size) / randint(high, size)（torch 2.x 新签名），也接 low=/high=/size= 关键字。"""
+    if size is not None:
+        args = (size,) if not args else args
+        if low is None and high is None and args:
+            pass
+    if (low is not None or high is not None) and args:
+        # 关键字给出 low/high；args 是 size（可能是一个元组或若干 int）
+        if args and isinstance(args[0], (tuple, list)):
+            shape = tuple(int(v) for v in args[0])
+        else:
+            shape = tuple(int(v) for v in args)
+        lo_v = 0 if low is None else int(low)
+        hi_v = int(high) if high is not None else int(low)
+        if high is None:
+            lo_v, hi_v = 0, int(low)
+    else:
+        ints, shape = _split_int_shape(args)
+        if len(ints) >= 2:
+            lo_v, hi_v = ints[0], ints[1]
+        elif len(ints) == 1:
+            lo_v, hi_v = 0, ints[0]
+        else:
+            raise TypeError("randint 需要 (low, high, size) 或 (high, size)")
+    if hi_v <= lo_v:
+        raise RuntimeError("randint: high 必须 > low（收到 low=%d high=%d）" % (lo_v, hi_v)
+                           + "。修法：传 high > low")
+    dt = int64 if dtype is None else _as_dtype(dtype)
+    if "float" in str(dt):
+        raise TypeError("randint 只支持整数 dtype（收到 %r）。修法：dtype=torch.int64/int32 或不传" % (dtype,))
+    data = np.random.randint(lo_v, hi_v, size=shape).astype(_numpy_dtype(dt))
+    return Tensor(data, requires_grad=False, device=_device_arg(device), dtype=dt)
+
+
+def randperm(n, *, dtype=None, device=None, requires_grad=False):
+    """torch.randperm(n): 0..n-1 的随机排列（int64）；可选 dtype=int32 等。"""
+    n_int = int(n)
+    if n_int < 0:
+        raise RuntimeError("randperm: n 必须 >= 0，收到 %d" % n_int + "。修法：传非负整数")
+    dt = int64 if dtype is None else _as_dtype(dtype)
+    data = np.random.permutation(n_int).astype(_numpy_dtype(dt))
+    return Tensor(data, requires_grad=False, device=_device_arg(device), dtype=dt)
+
+
+def rand_like(input, *, dtype=None, device=None, requires_grad=False, memory_format=None):
+    """torch.rand_like(input): 同形状 [0,1) 均匀随机（设备同 input）。"""
+    t = _as_tensor(input)
+    dev = device if device is not None else t.device
+    shp = tuple(int(s) for s in t.shape)
+    return rand(*shp, dtype=dtype, device=dev, requires_grad=requires_grad)
+
+
+def randn_like(input, *, dtype=None, device=None, requires_grad=False, memory_format=None):
+    """torch.randn_like(input): 同形状标准正态随机（设备同 input）。"""
+    t = _as_tensor(input)
+    dev = device if device is not None else t.device
+    shp = tuple(int(s) for s in t.shape)
+    return randn(*shp, dtype=dtype, device=dev, requires_grad=requires_grad)
+
+
+def normal(mean, std, size=None, *, generator=None, out=None, dtype=None, device=None,
+           requires_grad=False):
+    """torch.normal(mean, std, size=None): 正态 N(mean, std)。
+
+    支持 normal(mean, std, size)（标量 mean/std，size 为元组或 "*shape 变参"）与
+    normal(mean_tensor, std_tensor)（同形/可广播张量）。
+    """
+    if size is not None:
+        shape = _normalize_size(size if isinstance(size, tuple) else (size,))
+        if isinstance(mean, Tensor) or isinstance(std, Tensor):
+            raise RuntimeError("normal(mean, std, size): mean/std 为张量时不要传 size"
+                               + "。修法：传标量 mean/std 或去掉 size")
+        m = float(np.asarray(mean).reshape(-1)[0]) if not isinstance(mean, (int, float)) else float(mean)
+        sd = float(np.asarray(std).reshape(-1)[0]) if not isinstance(std, (int, float)) else float(std)
+        data = (np.random.standard_normal(shape) * sd + m).astype(np.float32)
+        return Tensor(data, requires_grad=requires_grad, device=_device_arg(device))
+    mt = _as_tensor(mean) if isinstance(mean, Tensor) else None
+    st = _as_tensor(std) if isinstance(std, Tensor) else None
+    if mt is not None and st is not None:
+        if tuple(mt.shape) != tuple(st.shape):
+            shp = tuple(np.broadcast_shapes(tuple(mt.shape), tuple(st.shape)))
+            mt = mt + zeros(*shp, device=mt.device); st = st + zeros(*shp, device=st.device)
+        m = np.asarray(mt.to_numpy(), np.float32); sd = np.asarray(st.to_numpy(), np.float32)
+        data = (np.random.standard_normal(m.shape) * sd + m).astype(np.float32)
+        return Tensor(data, requires_grad=requires_grad, device=_device_arg(device))
+    raise TypeError("normal: 需要 (mean, std, size) 或 (mean_tensor, std_tensor)")
+
+

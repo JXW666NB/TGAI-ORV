@@ -111,6 +111,7 @@
 - **R121 进展（Tensor dtype 转换 API）**：`.half()/.bfloat16()/.float()/.double()/.int()/.long()/.bool()/.byte()` + `.to(dtype)`；torch 对拍：half/bf16 舍入逐位一致、int 截断、half 可微。`tests/test_tensor_dtype_cast_r121.py` 7 passed；全量 1704 passed / 113 skipped / 23 failed（同批 pre-existing）。**fp16/bf16 数值仍 float32 存储（dtype 标签，不省显存）；double 是标签。** 证据 `docs/measurements/ROUND121_TENSOR_DTYPE_CAST_20261225.md`。
 - **R122 进展（Tensor 基础 API）**：item()/tolist()/len()/iter()/bool()/is_leaf/is_floating_point()/mT；torch 语义对拍 `tests/test_tensor_basic_api_r122.py` 7 passed；全量 1711 passed / 113 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND122_TENSOR_BASIC_API_20261225.md`。
 - **R123 进展（Tensor clone/就地写/grad-mode API）**：clone/requires_grad_/zero_/fill_/copy_/swapaxes/swapdims/split/chunk + T.is_grad_enabled/enable_grad/set_grad_enabled。6 passed 1 skipped；全量 1717 passed / 114 skipped / 23 failed（同批 pre-existing）。就地写仅 CPU。证据 `docs/measurements/ROUND123_TENSOR_INPLACE_GRADMODE_API_20261225.md`。
+- **R124 进展（工厂/随机函数）**：T.empty/T.randint/T.randperm/T.rand_like/T.randn_like/T.normal；`tests/test_factory_random_r124.py` 6 passed；全量 1723 passed / 114 skipped / 23 failed（同批 pre-existing）。随机走 numpy 全局 RNG。证据 `docs/measurements/ROUND124_FACTORY_RANDOM_API_20261225.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
