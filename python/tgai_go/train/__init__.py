@@ -7127,3 +7127,84 @@ Tensor.bool = _Tensor_bool
 Tensor.byte = _Tensor_byte
 Tensor._to_device = Tensor.to          # 原设备迁移实现（叶子级）
 Tensor.to = _Tensor_to
+
+
+# ---- R122: basic torch-style Tensor APIs: item/tolist/len/iter/bool/is_leaf/is_floating_point/mT ----
+def _Tensor_item(self):
+    """torch.Tensor.item(): 单元素张量 → Python 标量（float / int / bool）。多于 1 个元素报 RuntimeError。"""
+    n = int(self.numel())
+    if n != 1:
+        raise RuntimeError("a Tensor with %d elements cannot be converted to Scalar" % n
+                           + "。修法：只有单元素张量能 .item()；大张量用 to_numpy()")
+    arr = np.asarray(self.to_numpy()).reshape(-1)
+    dt = str(self.dtype)
+    v = arr[0]
+    if "bool" in dt:
+        return bool(v)
+    if "int" in dt or "uint" in dt:
+        return int(v)
+    return float(v)
+
+
+def _Tensor_tolist(self):
+    """torch.Tensor.tolist(): 嵌套 Python list（标量 int/float/bool，按 dtype）。"""
+    return np.asarray(self.to_numpy()).tolist()
+
+
+def _Tensor_len(self):
+    """len(x)：0 维抛 TypeError（同 torch）；否则第一维长度。"""
+    shp = tuple(self.shape)
+    if len(shp) == 0:
+        raise TypeError("len() of a 0-d tensor")
+    return int(shp[0])
+
+
+def _Tensor_iter(self):
+    """for row in x：沿第 0 维迭代（0 维抛 TypeError，同 torch）。"""
+    shp = tuple(self.shape)
+    if len(shp) == 0:
+        raise TypeError("iteration over a 0-d tensor")
+    for i in range(int(shp[0])):
+        yield self[i]
+
+
+def _Tensor_bool(self):
+    """bool(x)：仅单元素张量允许（同 torch）；多于 1 个元素 RuntimeError。"""
+    n = int(self.numel())
+    if n != 1:
+        raise RuntimeError("Boolean value of Tensor with more than one value is ambiguous")
+    return bool(np.asarray(self.to_numpy()).reshape(-1)[0])
+
+
+def _Tensor_is_leaf_get(self):
+    """x.is_leaf（torch）：无父节点（叶子）为 True；由算子生成的中间量为 False。"""
+    parents = getattr(self, "_parents", ())
+    return len(parents) == 0
+
+
+def _Tensor_is_floating_point(self):
+    """x.is_floating_point()（torch 方法）：dtype 是否浮点。"""
+    try:
+        return bool(self.dtype.is_floating_point)
+    except Exception:
+        return bool(np.issubdtype(np.dtype(self.dtype.numpy_dtype), np.floating))
+
+
+def _Tensor_mT_get(self):
+    """x.mT（torch）：把最后两维转置（矩阵 / 矩阵批次）；dim<2 抛 RuntimeError。"""
+    shp = tuple(self.shape)
+    if len(shp) < 2:
+        raise RuntimeError("tensor.mT is only supported on matrices or batches of matrices. Got %d-D tensor" % len(shp))
+    if len(shp) == 2:
+        return self.transpose()
+    return self.transpose(len(shp) - 2, len(shp) - 1)
+
+
+Tensor.item = _Tensor_item
+Tensor.tolist = _Tensor_tolist
+Tensor.__len__ = _Tensor_len
+Tensor.__iter__ = _Tensor_iter
+Tensor.__bool__ = _Tensor_bool
+Tensor.is_leaf = property(_Tensor_is_leaf_get)
+Tensor.is_floating_point = _Tensor_is_floating_point
+Tensor.mT = property(_Tensor_mT_get)
