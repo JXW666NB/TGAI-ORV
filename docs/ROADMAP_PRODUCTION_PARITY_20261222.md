@@ -115,6 +115,7 @@
 - **R125 进展（向量范数/距离/相似度）**：`T.vector_norm/norm/cosine_similarity/dot/vdot/pairwise_distance/pdist`（`vector_ops.py`，组合实现可微）；torch 对拍 6 passed；全量 1729 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND125_VECTOR_NORM_DISTANCE_OPS_20261225.md`。
 - **R126 进展（激活/数值补充）**：relu6/hardtanh/celu/tanhshrink/hardshrink/softshrink/logsigmoid/softmin/xlogy/xlog1py/logaddexp2/entr + 顶层 T.relu/T.tanh；边界梯度按 torch；entr x<0→−inf（初版错→修）。`tests/test_activation_extra_r126.py` 8 passed；全量 1737 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND126_ACTIVATION_NUMERIC_EXTRAS_20261225.md`。
 - **R127 进展（形状/索引补充）**：`shape_extra.py`：swapaxes/broadcast_to/broadcast_tensors/expand_as/view_as/unflatten/select/tensor_split/hsplit/vsplit；torch 对拍 6 passed；全量 1743 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND127_SHAPE_INDEX_EXTRAS_20261225.md`。
+- **R128 进展（通用损失函数）**：`losses_extra.py`：mse/l1/smooth_l1/huber/nll/kl_div/bce/bce_with_logits/one_hot/normalize（torch 对拍 7 passed）；修 loss 0-d shape、normalize 零行梯度 nan、整数 target 转 float、bce pos_weight。全量 1750 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND128_LOSES_EXTRA_20261225.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

@@ -7504,3 +7504,13 @@ for _n in ("swapaxes", "broadcast_to", "broadcast_tensors", "expand_as", "view_a
     if not hasattr(Tensor, _n):
         setattr(Tensor, _n, _elem_method(_fn))
 del _n
+
+
+# ---- R128: generic losses / one_hot / normalize (losses_extra.py) ----
+from . import losses_extra as _losses_extra_impl                                  # noqa: E402
+for _n in ("mse_loss", "l1_loss", "smooth_l1_loss", "huber_loss", "nll_loss", "kl_div",
+           "binary_cross_entropy", "binary_cross_entropy_with_logits", "one_hot", "normalize"):
+    _fn = getattr(_losses_extra_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+del _n
