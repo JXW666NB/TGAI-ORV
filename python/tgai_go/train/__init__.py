@@ -2234,6 +2234,11 @@ class Tensor:
         return out
 
     def maximum(self, other):
+        if (self.device == "cuda" and not isinstance(other, Tensor)
+                and isinstance(other, (int, float, np.integer, np.floating))
+                and not isinstance(other, bool)):
+            # R133: CUDA 标量 maximum（CUDA 走 0.5*(x+y+|x−y|)；标量走已修的 +/− 标量路径）
+            return (self + other + (self - other).abs()) * 0.5
         other = _as_tensor(other)
         if self.device == "cuda" or other.device == "cuda":
             # CUDA 上不能用 .data 做掩码（CUDA 张量没有主机镜像）。
@@ -2255,6 +2260,10 @@ class Tensor:
 
     def minimum(self, other):
         """对应 `torch.minimum`。CPU 用掩码；CUDA 用 0.5*((x+y) − |x−y|)。"""
+        if (self.device == "cuda" and not isinstance(other, Tensor)
+                and isinstance(other, (int, float, np.integer, np.floating))
+                and not isinstance(other, bool)):
+            return (self + other - (self - other).abs()) * 0.5
         other = _as_tensor(other)
         if self.device == "cuda" or other.device == "cuda":
             return (self + other - (self - other).abs()) * 0.5
