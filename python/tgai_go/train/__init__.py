@@ -7492,3 +7492,15 @@ for _n in ("relu6", "hardtanh", "celu", "tanhshrink", "hardshrink", "softshrink"
 relu = functional.relu
 tanh = functional.tanh
 del _n
+
+
+# ---- R127: shape / index extras (shape_extra.py) ----
+from . import shape_extra as _shape_extra_impl                                   # noqa: E402
+for _n in ("swapaxes", "broadcast_to", "broadcast_tensors", "expand_as", "view_as",
+           "unflatten", "select", "tensor_split", "hsplit", "vsplit"):
+    _fn = getattr(_shape_extra_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+    if not hasattr(Tensor, _n):
+        setattr(Tensor, _n, _elem_method(_fn))
+del _n
