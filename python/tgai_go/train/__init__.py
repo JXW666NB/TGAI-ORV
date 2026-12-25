@@ -7462,3 +7462,18 @@ def normal(mean, std, size=None, *, generator=None, out=None, dtype=None, device
     raise TypeError("normal: 需要 (mean, std, size) 或 (mean_tensor, std_tensor)")
 
 
+# ---- R125: vector norm / distance / similarity (vector_ops.py) ----
+from . import vector_ops as _vector_ops_impl                                      # noqa: E402
+vector_norm = _vector_ops_impl.vector_norm
+norm = _vector_ops_impl.norm
+cosine_similarity = _vector_ops_impl.cosine_similarity
+dot = _vector_ops_impl.dot
+vdot = _vector_ops_impl.vdot
+pairwise_distance = _vector_ops_impl.pairwise_distance
+pdist = _vector_ops_impl.pdist
+for _n in ("vector_norm", "cosine_similarity", "dot", "vdot", "pairwise_distance", "pdist"):
+    _fn = globals()[_n]
+    setattr(functional, _n, _fn)
+    if not hasattr(Tensor, _n):
+        setattr(Tensor, _n, _elem_method(_fn))
+del _n
