@@ -7514,3 +7514,9 @@ for _n in ("mse_loss", "l1_loss", "smooth_l1_loss", "huber_loss", "nll_loss", "k
     globals()[_n] = _fn
     setattr(functional, _n, _fn)
 del _n
+
+
+# ---- R129: linear algebra namespace (linalg_ops.py) ----
+from . import linalg_ops as _linalg_ops_impl                                   # noqa: E402
+linalg = _linalg_ops_impl.linalg
+del _linalg_ops_impl
