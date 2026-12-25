@@ -7520,3 +7520,14 @@ del _n
 from . import linalg_ops as _linalg_ops_impl                                   # noqa: E402
 linalg = _linalg_ops_impl.linalg
 del _linalg_ops_impl
+
+
+# ---- R130: functional nn ops: embedding / linear / dropout / gumbel_softmax ----
+from . import nn_functional_extra as _nn_functional_extra_impl                    # noqa: E402
+embedding = _nn_functional_extra_impl.embedding
+linear = _nn_functional_extra_impl.linear
+dropout = _nn_functional_extra_impl.dropout
+gumbel_softmax = _nn_functional_extra_impl.gumbel_softmax
+for _n in ("embedding", "linear", "dropout", "gumbel_softmax"):
+    setattr(functional, _n, globals()[_n])
+del _n

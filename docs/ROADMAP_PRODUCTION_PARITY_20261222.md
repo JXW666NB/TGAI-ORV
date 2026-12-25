@@ -117,6 +117,7 @@
 - **R127 进展（形状/索引补充）**：`shape_extra.py`：swapaxes/broadcast_to/broadcast_tensors/expand_as/view_as/unflatten/select/tensor_split/hsplit/vsplit；torch 对拍 6 passed；全量 1743 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND127_SHAPE_INDEX_EXTRAS_20261225.md`。
 - **R128 进展（通用损失函数）**：`losses_extra.py`：mse/l1/smooth_l1/huber/nll/kl_div/bce/bce_with_logits/one_hot/normalize（torch 对拍 7 passed）；修 loss 0-d shape、normalize 零行梯度 nan、整数 target 转 float、bce pos_weight。全量 1750 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND128_LOSES_EXTRA_20261225.md`。
 - **R129 进展（`T.linalg` 线性代数）**：det/inv/solve/cholesky（可微，梯度对拍 torch）/qr/svd/eigvalsh/eigh/eigvals/lstsq/pinv/matrix_rank/slogdet/norm/vector_norm；修 cholesky backward 公式与 2-D 矩阵 norm 语义。`tests/test_linalg_r129.py` 6 passed；全量 1756 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND129_LINALG_20261225.md`。
+- **R130 进展（函数式 nn：embedding/linear/dropout/gumbel_softmax）**：`nn_functional_extra.py`；embedding padding_idx 只置梯度 0（初版错置输出 0→修）；linear 吃 autocast；gumbel hard 改 straight-through。torch 对拍 6 passed；全量 1762 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND130_FUNCTIONAL_NN_OPS_20261225.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
