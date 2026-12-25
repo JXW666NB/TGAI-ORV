@@ -7547,3 +7547,151 @@ for _n in ("cummax", "cummin", "trace", "argwhere", "clip", "signbit", "triu_ind
 if not hasattr(Tensor, "clip"):
     Tensor.clip = Tensor.clamp
 del _n
+
+
+# ---- R132: optimizer state_dict()/load_state_dict() (torch-style; .TG serializable) ----
+_OPT_STATE_LIST_ATTRS = ("m", "v", "buf", "_adam_m", "_adam_v", "row", "col", "sq", "mom", "_t", "_started")
+
+
+def _opt_state_to_value(el):
+    """状态元素 → .TG safe 可装的 numpy 数组 / None / 标量。"""
+    if el is None:
+        return None
+    if isinstance(el, np.ndarray):
+        return np.array(el, copy=True)
+    if isinstance(el, (bool, int, float, np.generic)):
+        return el
+    # CUDA 缓冲（rt.zeros 的对象）：尽量转 CPU 数组
+    try:
+        rt = _cuda()
+        arr = np.asarray(rt.d2h(el))
+        if isinstance(el, np.ndarray) is False and getattr(el, "dtype", None) is not None:
+            pass
+        return arr
+    except Exception:
+        try:
+            return np.asarray(el.to_numpy() if hasattr(el, "to_numpy") else el, copy=True)
+        except Exception:
+            raise TypeError("optimizer state 元素类型 %r 无法序列化（base=%r）"
+                            % (type(el), type(el))) from None
+
+
+def _opt_state_restore(cur, val):
+    """把 state_dict 中的 numpy 值恢复成与当前缓冲一致的类型。"""
+    if cur is None:
+        return None
+    if isinstance(cur, np.ndarray):
+        arr = np.asarray(val)
+        if tuple(arr.shape) != tuple(cur.shape) and arr.size == cur.size:
+            arr = arr.reshape(cur.shape)
+        return arr.astype(cur.dtype, copy=True) if arr.dtype != cur.dtype else np.array(arr, copy=True)
+    if isinstance(cur, (bool, int, float, np.generic)):
+        return type(cur)(val) if not isinstance(cur, np.generic) else cur.dtype.type(val)
+    # CUDA 缓冲：h2d 一个 numpy 数组
+    arr = np.asarray(val)
+    try:
+        rt = _cuda()
+        return rt.h2d(np.ascontiguousarray(arr))
+    except Exception:
+        return arr
+
+
+def _optim_state_dict(self):
+    """torch 风格 optimizer.state_dict(): {"state": {i: {...}}, "param_groups": [{...}]}.
+
+    AdamW/LAMB 用 torch 的键名（step / exp_avg / exp_avg_sq / lr / betas / eps / weight_decay）；
+    其它 ORV optimizer 用其 ORV 属性名（m/v/buf/_adam_m/_adam_v/...）。可直接 tg_save（safe 模式）。
+    """
+    cls = type(self).__name__
+    n = len(self.params)
+    torch_names = cls in ("AdamW", "LAMB")
+    state = {}
+    for i in range(n):
+        entry = {}
+        if torch_names:
+            if hasattr(self, "m"):
+                entry["exp_avg"] = _opt_state_to_value(self.m[i])
+            if hasattr(self, "v"):
+                entry["exp_avg_sq"] = _opt_state_to_value(self.v[i])
+            entry["step"] = int(getattr(self, "t", 0))
+        else:
+            for name in _OPT_STATE_LIST_ATTRS:
+                lst = getattr(self, name, None)
+                if isinstance(lst, list) and len(lst) == n:
+                    entry[name] = _opt_state_to_value(lst[i])
+        state[i] = entry
+    if torch_names:
+        pg = {"lr": float(self.lr), "betas": (float(self.b1), float(self.b2)),
+              "eps": float(self.eps), "weight_decay": float(getattr(self, "wd", 0.0)),
+              "amsgrad": False, "maximize": False, "params": list(range(n))}
+    else:
+        pg = {}
+        for k, v in self.__dict__.items():
+            if k in ("params",):
+                continue
+            if isinstance(v, (bool, int, float, str)) or v is None:
+                pg[k] = v
+            elif isinstance(v, tuple) and all(isinstance(x, (int, float)) for x in v):
+                pg[k] = v
+        pg["params"] = list(range(n))
+    return {"state": state, "param_groups": [pg], "optimizer": cls,
+            "format": "orv_optim_state_dict/1"}
+
+
+def _optim_load_state_dict(self, sd):
+    """torch 风格 optimizer.load_state_dict(sd)：恢复超参与每参数状态（可读 tg_load 得到的 numpy）。"""
+    if not isinstance(sd, dict) or sd.get("format") != "orv_optim_state_dict/1":
+        raise ValueError("load_state_dict: 不是 orv_optim_state_dict/1 格式（收到 %r）"
+                         % (type(sd).__name__,))
+    if sd.get("optimizer") and sd["optimizer"] != type(self).__name__:
+        raise ValueError("load_state_dict: optimizer 类型不匹配（state_dict 是 %s，当前是 %s）"
+                         % (sd["optimizer"], type(self).__name__))
+    n = len(self.params)
+    pgs = sd.get("param_groups") or [{}]
+    pg = pgs[0]
+    cls = type(self).__name__
+    if cls in ("AdamW", "LAMB"):
+        if "lr" in pg:
+            self.lr = float(pg["lr"])
+        if "betas" in pg and pg["betas"] is not None:
+            self.b1, self.b2 = float(pg["betas"][0]), float(pg["betas"][1])
+        if "eps" in pg:
+            self.eps = float(pg["eps"])
+        if "weight_decay" in pg and hasattr(self, "wd"):
+            self.wd = float(pg["weight_decay"])
+    else:
+        for k, v in pg.items():
+            if k == "params":
+                continue                      # 结构字段：参数列表由 self.params 持有（同 torch 语义：按顺序）
+            if hasattr(self, k):
+                try:
+                    setattr(self, k, v)
+                except Exception:
+                    pass
+    st = sd.get("state", {})
+    for i in range(n):
+        entry = st.get(i, st.get(str(i), {})) if isinstance(st, dict) else {}
+        if not isinstance(entry, dict):
+            raise ValueError("load_state_dict: state[%d] 不是 dict" % i)
+        if cls in ("AdamW", "LAMB"):
+            if "exp_avg" in entry and hasattr(self, "m"):
+                self.m[i] = _opt_state_restore(self.m[i], entry["exp_avg"])
+            if "exp_avg_sq" in entry and hasattr(self, "v"):
+                self.v[i] = _opt_state_restore(self.v[i], entry["exp_avg_sq"])
+            if "step" in entry:
+                self.t = int(entry["step"])
+        else:
+            for name, val in entry.items():
+                lst = getattr(self, name, None)
+                if not isinstance(lst, list) or len(lst) != n:
+                    continue
+                lst[i] = _opt_state_restore(lst[i], val)
+            if "t" in entry and isinstance(entry["t"], int):
+                self.t = int(entry["t"])
+    if "t" in pg and cls not in ("AdamW", "LAMB"):
+        self.t = int(pg["t"])
+    return self
+
+
+_Optim.state_dict = _optim_state_dict
+_Optim.load_state_dict = _optim_load_state_dict

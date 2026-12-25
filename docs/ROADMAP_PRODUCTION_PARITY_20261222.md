@@ -119,6 +119,7 @@
 - **R129 进展（`T.linalg` 线性代数）**：det/inv/solve/cholesky（可微，梯度对拍 torch）/qr/svd/eigvalsh/eigh/eigvals/lstsq/pinv/matrix_rank/slogdet/norm/vector_norm；修 cholesky backward 公式与 2-D 矩阵 norm 语义。`tests/test_linalg_r129.py` 6 passed；全量 1756 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND129_LINALG_20261225.md`。
 - **R130 进展（函数式 nn：embedding/linear/dropout/gumbel_softmax）**：`nn_functional_extra.py`；embedding padding_idx 只置梯度 0（初版错置输出 0→修）；linear 吃 autocast；gumbel hard 改 straight-through。torch 对拍 6 passed；全量 1762 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND130_FUNCTIONAL_NN_OPS_20261225.md`。
 - **R131 进展（杂项通用算子）**：cummax/cummin/trace/argwhere/clip/signbit/triu_indices/tril_indices/block_diag/trapezoid/lgamma/digamma/erfinv/sinc/i0/histc/bucketize；修 signbit import、cummax 并列 index、trapezoid 2-D axis。torch 对拍 6 passed；全量 1768 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND131_MISC_OPS_20261225.md`。
+- **R132 进展（优化器 state_dict + .TG 往返）**：`_Optim.state_dict()/load_state_dict()`（AdamW/LAMB torch 键名；Muon/Adafactor/Lion/SGD ORV 属性名）；tg_save(safe)→tg_load→续训 == 未中断；tourch AdamW 交叉验证 6e-8。5 passed；全量 1773 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND132_OPTIM_STATE_DICT_TG_20261225.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
