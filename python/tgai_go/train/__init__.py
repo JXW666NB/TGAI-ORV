@@ -7531,3 +7531,19 @@ gumbel_softmax = _nn_functional_extra_impl.gumbel_softmax
 for _n in ("embedding", "linear", "dropout", "gumbel_softmax"):
     setattr(functional, _n, globals()[_n])
 del _n
+
+
+# ---- R131: misc common ops (cummax/cummin/trace/argwhere/clip/signbit/tri*_indices/block_diag/trapezoid/special/histc/bucketize) ----
+from . import misc_ops as _misc_ops_impl                                         # noqa: E402
+for _n in ("cummax", "cummin", "trace", "argwhere", "clip", "signbit", "triu_indices",
+           "tril_indices", "block_diag", "trapezoid", "lgamma", "digamma", "erfinv",
+           "sinc", "i0", "histc", "bucketize"):
+    _fn = getattr(_misc_ops_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+    if not hasattr(Tensor, _n) and _n not in ("triu_indices", "tril_indices", "block_diag"):
+        setattr(Tensor, _n, _elem_method(_fn))
+# Tensor.clip: 与 Tensor.clamp 同义（torch.Tensor.clip 存在）
+if not hasattr(Tensor, "clip"):
+    Tensor.clip = Tensor.clamp
+del _n
