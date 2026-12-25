@@ -942,7 +942,16 @@ class Tensor:
 
     def _add_cuda(self, other):
         if not isinstance(other, Tensor):
-            other = _as_tensor(other)
+            # R133: CUDA 标量加（x + 1 / 1 + x）. PyTorch 允许 cuda_tensor + python scalar；
+            # 旧代码 _as_tensor(scalar) 得到 CPU 标量 Tensor → _add_cuda 里混用报错。
+            # 这里把标量变成一个与 self 同形的 CUDA 张量（常量，不需梯度），走同形 add 内核。
+            _arr = np.asarray(other)
+            if _arr.ndim != 0 or isinstance(other, (bool, np.bool_)):
+                raise TypeError("add: CUDA 张量只能与标量或 CUDA 张量相加（收到 %r）"
+                                % (type(other).__name__,))
+            _shape = tuple(int(s) for s in self.shape)
+            _sc = float(_arr)
+            other = Tensor(np.full(_shape, _sc, np.float32), requires_grad=False).cuda()
         if self.device != "cuda" or other.device != "cuda":
             raise RuntimeError("add 不能混用 CPU 和 CUDA 张量" + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
         rt = _cuda()
@@ -1035,9 +1044,14 @@ class Tensor:
         return self * -1.0
 
     def __sub__(self, other):
+        # R133: CUDA 标量减（x - 1）不要走 _as_tensor(scalar)（CPU Tensor 会和 CUDA 混用报错）
+        if isinstance(other, (int, float, np.integer, np.floating)) and not isinstance(other, bool):
+            return self + (-float(other))
         return self + (-_as_tensor(other))
 
     def __rsub__(self, other):
+        if isinstance(other, (int, float, np.integer, np.floating)) and not isinstance(other, bool):
+            return (-self) + float(other)
         return _as_tensor(other) + (-self)
 
     def _div_cuda(self, other):
