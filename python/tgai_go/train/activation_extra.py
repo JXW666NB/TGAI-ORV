@@ -1,0 +1,255 @@
+# -*- coding: utf-8 -*-
+"""R126 — 激活 / 数值补充（torch 对齐；CPU numpy 前向 + 解析反向 / 组合实现）.
+
+新增：
+  T.relu / T.tanh 顶层（torch 有顶层；ORV 之前只有 functional）
+  T.relu6, T.hardtanh, T.celu, T.tanhshrink, T.hardshrink, T.softshrink,
+  T.logsigmoid (别名 log_sigmoid), T.softmin,
+  T.xlogy, T.xlog1py, T.logaddexp2, T.entr
+
+边界导数按 torch：
+  relu6:      grad 1 for 0<x<6（x=0 与 x=6 为 0）
+  hardtanh:   grad 1 for min_val<x<max_val（边界 0）
+  celu:       x<0 → alpha*(exp(x/alpha)-1), 否则 x（x=0 grad 1）
+  hardshrink: |x|>lambd → x 否则 0；softshrink: x-lambd / x+lambd / 0
+  xlogy:      x==0 → 0（对 y 的梯度亦 0），否则 x*log(y)
+  xlog1py:    x==0 → 0，否则 x*log1p(y)
+  entr:       -x*log(x) for x>0 else 0（x≤0 → 0）
+  logaddexp2: log2(2^a + 2^b) = logaddexp(a ln2, b ln2)/ln2
+  logsigmoid: -softplus(-x)
+  softmin:    softmax(-x, dim)
+"""
+import math
+import numpy as np
+
+from . import Tensor, _as_tensor, _acc
+
+__all__ = ["relu6", "hardtanh", "celu", "tanhshrink", "hardshrink", "softshrink",
+           "logsigmoid", "log_sigmoid", "softmin", "xlogy", "xlog1py",
+           "logaddexp2", "entr"]
+
+
+def _cpu_data(t):
+    if getattr(t, "device", "cpu") == "cuda":
+        return np.asarray(t.to_numpy(), np.float32)
+    return np.asarray(t.data, np.float32)
+
+
+def _unary_masked(t, fwd, bwd, name=""):
+    """CPU numpy fwd/bwd with mask constants; autograd flows to t from masks only."""
+    x = _cpu_data(t).astype(np.float64)
+    with np.errstate(all="ignore"):
+        y = np.asarray(fwd(x), dtype=np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(y), requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float64)
+            with np.errstate(all="ignore"):
+                dx = np.asarray(bwd(x, gg), dtype=np.float32)
+            _acc(grads, t, dx)
+        out._backward = bw
+    return out
+
+
+# ---------------------------------------------------------------------------
+# relu6 / hardtanh
+# ---------------------------------------------------------------------------
+
+def relu6(input):
+    """torch.nn.functional.relu6: min(max(x,0),6)；梯度 1 仅当 0<x<6（边界 0，同 torch）。"""
+    t = _as_tensor(input)
+    x = _cpu_data(t).astype(np.float64)
+    y = np.clip(x, 0.0, 6.0).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(y), requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        m = ((x > 0.0) & (x < 6.0)).astype(np.float32)
+        def bw(g, grads):
+            _acc(grads, t, np.asarray(g, np.float32) * m)
+        out._backward = bw
+    return out
+
+
+def hardtanh(input, min_val=-1.0, max_val=1.0):
+    """torch.nn.functional.hardtanh(x, min_val=-1, max_val=1)；边界梯度 0（torch）。"""
+    t = _as_tensor(input)
+    lo, hi = float(min_val), float(max_val)
+    x = _cpu_data(t).astype(np.float64)
+    y = np.clip(x, lo, hi).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(y), requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        m = ((x > lo) & (x < hi)).astype(np.float32)
+        def bw(g, grads):
+            _acc(grads, t, np.asarray(g, np.float32) * m)
+        out._backward = bw
+    return out
+
+
+# ---------------------------------------------------------------------------
+# celu / tanhshrink
+# ---------------------------------------------------------------------------
+
+def celu(input, alpha=1.0):
+    """torch.nn.functional.celu: max(0,x) + min(0, alpha*(exp(x/alpha)-1))；x=0 导数 1（torch）。"""
+    t = _as_tensor(input)
+    a = float(alpha)
+    x = _cpu_data(t).astype(np.float64)
+    neg = x < 0.0
+    y = np.where(neg, a * (np.exp(np.minimum(x / a, 0.0)) - 1.0), x).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(y), requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        d = np.where(neg, np.exp(np.minimum(x / a, 0.0)), 1.0).astype(np.float32)
+        def bw(g, grads):
+            _acc(grads, t, np.asarray(g, np.float32) * d)
+        out._backward = bw
+    return out
+
+
+def tanhshrink(input):
+    """torch.nn.functional.tanhshrink: x - tanh(x)（组合，可微）。"""
+    t = _as_tensor(input)
+    return t - t.tanh()
+
+
+# ---------------------------------------------------------------------------
+# hardshrink / softshrink
+# ---------------------------------------------------------------------------
+
+def hardshrink(input, lambd=0.5):
+    """torch.nn.functional.hardshrink: x if |x|>lambd else 0；梯度 1 if |x|>lambd else 0."""
+    t = _as_tensor(input)
+    lam = float(lambd)
+    x = _cpu_data(t).astype(np.float64)
+    m = (np.abs(x) > lam).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray((x * m).astype(np.float32)), requires_grad=need,
+                 _parents=(t,) if need else ())
+    if need:
+        def bw(g, grads):
+            _acc(grads, t, np.asarray(g, np.float32) * m)
+        out._backward = bw
+    return out
+
+
+def softshrink(input, lambd=0.5):
+    """torch.nn.functional.softshrink: x-lambd if x>lambd; x+lambd if x<-lambd; else 0（梯度 1/1/0）."""
+    t = _as_tensor(input)
+    lam = float(lambd)
+    x = _cpu_data(t).astype(np.float64)
+    y = np.where(x > lam, x - lam, np.where(x < -lam, x + lam, 0.0))
+    m = ((x > lam) | (x < -lam)).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(y.astype(np.float32)), requires_grad=need,
+                 _parents=(t,) if need else ())
+    if need:
+        def bw(g, grads):
+            _acc(grads, t, np.asarray(g, np.float32) * m)
+        out._backward = bw
+    return out
+
+
+# ---------------------------------------------------------------------------
+# logsigmoid / softmin
+# ---------------------------------------------------------------------------
+
+def logsigmoid(input):
+    """torch.nn.functional.logsigmoid: log(sigmoid(x)) = -softplus(-x)；稳定实现，可微。"""
+    t = _as_tensor(input)
+    from .functional_extra import softplus as _sp
+    return _sp(t * -1.0, beta=1.0, threshold=20.0) * -1.0
+
+
+log_sigmoid = logsigmoid
+
+
+def softmin(input, dim=None, dtype=None):
+    """torch.nn.functional.softmin：沿 dim 的 softmax(-x)；dim=None（torch 要求 dim）→ 取 -1。"""
+    t = _as_tensor(input)
+    from .indexing import softmax as _sm
+    if dim is None:
+        dim = 0 if len(tuple(t.shape)) == 1 else 1
+    return _sm(t * -1.0, dim=int(dim))
+
+
+# ---------------------------------------------------------------------------
+# 数值辅助：xlogy / xlog1py / logaddexp2 / entr
+# ---------------------------------------------------------------------------
+
+def xlogy(input, other):
+    """torch.xlogy: x==0 → 0（对 y 的梯度也 0）；否则 x*log(y)。"""
+    a = _as_tensor(input)
+    b = _as_tensor(other)
+    xa = _cpu_data(a).astype(np.float64)
+    xb = _cpu_data(b).astype(np.float64)
+    zero = xa == 0.0
+    with np.errstate(all="ignore"):
+        y = np.where(zero, 0.0, xa * np.log(xb)).astype(np.float32)
+    need = bool(a.requires_grad or b.requires_grad)
+    out = Tensor(np.ascontiguousarray(y), requires_grad=need,
+                 _parents=(a, b) if need else ())
+    if need:
+        with np.errstate(all="ignore"):
+            dx = np.where(zero, 0.0, np.log(xb))
+            dy = np.where(zero, 0.0, xa / xb)
+        def bw(g, grads):
+            gg = np.asarray(g, np.float32)
+            if a.requires_grad:
+                _acc(grads, a, (gg * dx).astype(np.float32))
+            if b.requires_grad:
+                _acc(grads, b, (gg * dy).astype(np.float32))
+        out._backward = bw
+    return out
+
+def xlog1py(input, other):
+    """torch.special.xlog1py: x==0 → 0；否则 x*log1p(y)。"""
+    a = _as_tensor(input)
+    b = _as_tensor(other)
+    xa = _cpu_data(a).astype(np.float64)
+    xb = _cpu_data(b).astype(np.float64)
+    zero = xa == 0.0
+    with np.errstate(all="ignore"):
+        y = np.where(zero, 0.0, xa * np.log1p(xb)).astype(np.float32)
+    need = bool(a.requires_grad or b.requires_grad)
+    out = Tensor(np.ascontiguousarray(y), requires_grad=need,
+                 _parents=(a, b) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float32)
+            if a.requires_grad:
+                _acc(grads, a, (gg * np.where(zero, 0.0, np.log1p(xb))).astype(np.float32))
+            if b.requires_grad:
+                _acc(grads, b, (gg * np.where(zero, 0.0, xa / (1.0 + xb))).astype(np.float32))
+        out._backward = bw
+    return out
+
+
+def logaddexp2(input, other):
+    """torch.logaddexp2: log2(2^a + 2^b)，数值稳定 = logaddexp(a·ln2, b·ln2)/ln2。"""
+    from .functional_extra import logaddexp as _lae
+    a = _as_tensor(input); b = _as_tensor(other)
+    ln2 = math.log(2.0)
+    return _lae(a * ln2, b * ln2) * (1.0 / ln2)
+
+
+def entr(input):
+    """torch.special.entr: x>0 → -x*log(x)；x==0 → 0；x<0 → -inf（torch 语义）。"""
+    t = _as_tensor(input)
+    x = _cpu_data(t).astype(np.float64)
+    pos = x > 0.0
+    zero = x == 0.0
+    with np.errstate(all="ignore"):
+        y = np.where(pos, -x * np.log(np.where(pos, x, 1.0)), np.where(zero, 0.0, -np.inf)).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor(np.ascontiguousarray(y), requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        with np.errstate(all="ignore"):
+            # torch: x>0 → -(log x + 1)；x==0 → +inf；x<0 → nan
+            d = np.where(pos, -(np.log(np.where(pos, x, 1.0)) + 1.0),
+                         np.where(zero, np.inf, np.nan)).astype(np.float32)
+        def bw(g, grads):
+            _acc(grads, t, np.asarray(g, np.float32) * d)
+        out._backward = bw
+    return out

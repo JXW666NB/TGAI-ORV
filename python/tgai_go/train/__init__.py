@@ -7477,3 +7477,18 @@ for _n in ("vector_norm", "cosine_similarity", "dot", "vdot", "pairwise_distance
     if not hasattr(Tensor, _n):
         setattr(Tensor, _n, _elem_method(_fn))
 del _n
+
+
+# ---- R126: activation / numeric extras (activation_extra.py) + top-level relu/tanh ----
+from . import activation_extra as _act_extra_impl                                  # noqa: E402
+for _n in ("relu6", "hardtanh", "celu", "tanhshrink", "hardshrink", "softshrink",
+           "logsigmoid", "log_sigmoid", "softmin", "xlogy", "xlog1py", "logaddexp2", "entr"):
+    _fn = getattr(_act_extra_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+    if not hasattr(Tensor, _n):
+        setattr(Tensor, _n, _elem_method(_fn))
+# top-level relu / tanh (torch has torch.relu / torch.tanh; ORV only had functional/Tensor)
+relu = functional.relu
+tanh = functional.tanh
+del _n

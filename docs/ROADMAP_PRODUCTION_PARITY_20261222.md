@@ -113,6 +113,7 @@
 - **R123 进展（Tensor clone/就地写/grad-mode API）**：clone/requires_grad_/zero_/fill_/copy_/swapaxes/swapdims/split/chunk + T.is_grad_enabled/enable_grad/set_grad_enabled。6 passed 1 skipped；全量 1717 passed / 114 skipped / 23 failed（同批 pre-existing）。就地写仅 CPU。证据 `docs/measurements/ROUND123_TENSOR_INPLACE_GRADMODE_API_20261225.md`。
 - **R124 进展（工厂/随机函数）**：T.empty/T.randint/T.randperm/T.rand_like/T.randn_like/T.normal；`tests/test_factory_random_r124.py` 6 passed；全量 1723 passed / 114 skipped / 23 failed（同批 pre-existing）。随机走 numpy 全局 RNG。证据 `docs/measurements/ROUND124_FACTORY_RANDOM_API_20261225.md`。
 - **R125 进展（向量范数/距离/相似度）**：`T.vector_norm/norm/cosine_similarity/dot/vdot/pairwise_distance/pdist`（`vector_ops.py`，组合实现可微）；torch 对拍 6 passed；全量 1729 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND125_VECTOR_NORM_DISTANCE_OPS_20261225.md`。
+- **R126 进展（激活/数值补充）**：relu6/hardtanh/celu/tanhshrink/hardshrink/softshrink/logsigmoid/softmin/xlogy/xlog1py/logaddexp2/entr + 顶层 T.relu/T.tanh；边界梯度按 torch；entr x<0→−inf（初版错→修）。`tests/test_activation_extra_r126.py` 8 passed；全量 1737 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND126_ACTIVATION_NUMERIC_EXTRAS_20261225.md`。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
