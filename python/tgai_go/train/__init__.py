@@ -3127,6 +3127,41 @@ def topk(input, k, dim=-1, largest=True, sorted=True):
     return vt, it
 
 
+def _where_cuda(cond, xt, yt):
+    """CUDA where: 用 CUDA 算术组合 `x·m + y·(1−m)`（m 为 float mask，常量）实现。
+
+    cond 是 numpy bool 数组（dtype=bool Tensor 已在 where 入口 to_numpy）；
+    CUDA 目前没有 where 内核（R135 探针），故 mask 先 h2d 成 float32 CUDA 张量再组合。
+    梯度：d/dx = m（只传到 cond 为真的位置）；d/dy = 1−m；与 torch.where 一致。
+    """
+    from . import zeros as _z
+    m_np = np.asarray(cond, dtype=bool)
+    ts = []
+    for t in (xt, yt):
+        if getattr(t, "device", "cpu") != "cuda":
+            if t.ndim == 0 and not t.requires_grad:
+                t = t.cuda()                    # python 标量 / 0-d 常量：同 torch 的标量语义
+            else:
+                raise RuntimeError("where: CUDA 分支里 x/y 须为 CUDA 张量（CPU 张量请先 .cuda()）"
+                                   + "。修法：x.cuda()")
+        ts.append(t)
+    xt, yt = ts
+    shape = tuple(m_np.shape)
+    for t in (xt, yt):
+        try:
+            shape = tuple(np.broadcast_shapes(shape, tuple(t.shape)))
+        except Exception:
+            raise RuntimeError("where: condition %s / x %s / y %s 形状不可广播"
+                               % (m_np.shape, tuple(xt.shape), tuple(yt.shape))
+                               + "。修法：让三者可广播")
+    m_cast = np.ascontiguousarray(np.broadcast_to(m_np, shape), dtype=np.float32)
+    mt = Tensor(m_cast).cuda()
+    z = _z(*shape, device="cuda")
+    xb = xt + z
+    yb = yt + z
+    return xb * mt + yb * (1.0 - mt)
+
+
 def where(condition, x=None, y=None):
     if isinstance(condition, Tensor):
         cond = condition.to_numpy()
@@ -3139,7 +3174,7 @@ def where(condition, x=None, y=None):
     xt = _as_tensor(x)
     yt = _as_tensor(y)
     if getattr(xt, "device", "cpu") == "cuda" or getattr(yt, "device", "cpu") == "cuda":
-        raise NotImplementedError("CUDA where 尚未实现" + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
+        return _where_cuda(cond, xt, yt)
     mask = np.asarray(cond, dtype=bool)
     floating = np.issubdtype(xt.data.dtype, np.floating) or np.issubdtype(yt.data.dtype, np.floating)
     if not floating:
