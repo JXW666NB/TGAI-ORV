@@ -459,3 +459,239 @@ def tg_load_checkpoint(path, out_dir=None):
             with open(p, "wb") as f:
                 f.write(b)
     return obj
+
+
+# --------------------------------------------------------------------------
+# Streaming checkpoint pack: 1.5B checkpoints are ~12 GB — never hold all in RAM
+# --------------------------------------------------------------------------
+def _ckpt_walk(root):
+    out = []
+    for dp, _dn, fns in os.walk(root):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            out.append((os.path.relpath(p, root).replace(os.sep, "/"), p, fn))
+    out.sort()
+    return out
+
+
+def _arr_node(dtype_str, shape, nbytes, off):
+    return {"t": "array", "dtype": dtype_str, "shape": list(shape),
+            "nbytes": int(nbytes), "off": int(off)}
+
+
+def tg_pack_checkpoint_stream(path, ckpt_dir, *, metadata=None):
+    """Memory-bounded `tg_pack_checkpoint` (same `.TG` TGArchive/safe layout).
+
+    `.npy` files are read via ``np.load(mmap_mode="r")`` so only ONE array's
+    payload is in memory at a time; the blob bytes are streamed straight from
+    the source files into the output.  The manifest is built from npy header
+    metadata only (dtype/shape/offset).  Read back with
+    ``tg_unpack_checkpoint_stream`` (also bounded) or the normal tg_load for
+    small files.
+    """
+    root = os.path.abspath(ckpt_dir)
+    if not os.path.isdir(root):
+        raise TGArchiveError("tg_pack_checkpoint_stream: 不是目录 %r" % (ckpt_dir,))
+    files = _ckpt_walk(root)
+    plan = []            # (kind, rel, payload-src)
+    cursor = 0
+    array_items, json_items, blob_items = [], [], []
+    n_arrays = n_json = n_blobs = 0
+    for rel, p, fn in files:
+        if fn.endswith(".npy"):
+            mm = np.load(p, mmap_mode="r")
+            if isinstance(mm, np.memmap) and mm.flags.c_contiguous:
+                dt, shp, nb = mm.dtype.str, list(mm.shape), int(mm.nbytes)
+                data_off = int(mm.offset)
+            else:  # Fortran order / exotic -> materialize one array (rare)
+                import tempfile as _tf
+                arr = np.ascontiguousarray(np.load(p, allow_pickle=False))
+                dt, shp, nb = arr.dtype.str, list(arr.shape), int(arr.nbytes)
+                tmp = _tf.NamedTemporaryFile(delete=False, suffix=".npy")
+                tmp.write(arr.tobytes(order="C"))
+                tmp.close()
+                data_off = 0
+                p = tmp.name
+            node = _arr_node(dt, shp, nb, cursor)
+            array_items.append([{"t": "scalar", "v": rel}, node])
+            plan.append(("file", p, data_off, nb))
+            cursor += nb
+            n_arrays += 1
+        elif fn.endswith(".json"):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    v = json.load(f)
+            except Exception:
+                with open(p, "rb") as f:
+                    raw = f.read()
+                blob_items.append([{"t": "scalar", "v": rel},
+                                   {"t": "bytes", "b64": raw.hex()}])
+                n_blobs += 1
+            else:
+                json_items.append([{"t": "scalar", "v": rel},
+                                   _enc_value(v, set(), 0, None)])
+                n_json += 1
+        else:
+            with open(p, "rb") as f:
+                raw = f.read()
+            blob_items.append([{"t": "scalar", "v": rel},
+                               {"t": "bytes", "b64": raw.hex()}])
+            n_blobs += 1
+    root_node = {"t": "dict", "items": [
+        [{"t": "scalar", "v": "format"}, {"t": "scalar", "v": _CKPT_FORMAT}],
+        [{"t": "scalar", "v": "arrays"}, {"t": "dict", "items": array_items}],
+        [{"t": "scalar", "v": "json"}, {"t": "dict", "items": json_items}],
+        [{"t": "scalar", "v": "blobs"}, {"t": "dict", "items": blob_items}],
+    ]}
+    manifest = {"format": "tg_archive/1", "mode": "safe",
+                "requires_objects": False, "root": root_node,
+                "blob_len": int(cursor)}
+    meta = {"format": _CKPT_FORMAT, "n_arrays": n_arrays,
+            "n_json": n_json, "n_blobs": n_blobs,
+            "n_files": n_arrays + n_json + n_blobs, "streamed": True}
+    if metadata:
+        meta.update(dict(metadata))
+    arc = {"kind": "tg_archive", "schema": 1, "mode": "safe",
+           "requires_objects": False, "kind_hint": "object",
+           "metadata": meta}
+    _write_tg4_obj_stream(path, manifest, arc, plan)
+    return path
+
+
+def _write_tg4_obj_stream(path, manifest, arc, plan):
+    """Write a TG4 container whose only large section is SEC_OBJ (streamed)."""
+    js = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    if len(js) > _MAX_MANIFEST_BYTES:
+        raise ValueError("safe TG manifest 过大：%d > 上限 %d"
+                         % (len(js), _MAX_MANIFEST_BYTES))
+    arc_b = json.dumps(arc, ensure_ascii=False).encode("utf-8")
+    nam = tg4._pack_nam([])
+    entries = []
+    with open(path, "wb") as f:
+        f.write(b"\x00" * tg4.HEADER_BYTES)
+        pos = tg4.HEADER_BYTES
+        entries.append((tg4.SEC_WGT, 0, pos, 0, tg4.ALIGN, 0))
+        for typ, data in ((tg4.SEC_NAM, nam), (tg4.SEC_ARC, arc_b)):
+            pad = (-pos) % tg4.ALIGN
+            if pad:
+                f.write(b"\x00" * pad)
+                pos += pad
+            entries.append((typ, 0, pos, len(data), tg4.ALIGN, 0))
+            f.write(data)
+            pos += len(data)
+        pad = (-pos) % tg4.ALIGN
+        if pad:
+            f.write(b"\x00" * pad)
+            pos += pad
+        obj_off = pos
+        f.write(_OBJ_MAGIC)
+        f.write(_HDR.pack(len(js)))
+        f.write(js)
+        pos += len(_OBJ_MAGIC) + _HDR.size + len(js)
+        for _kind, p, data_off, nb in plan:
+            if nb == 0:
+                continue
+            with open(p, "rb") as sf:
+                sf.seek(data_off)
+                left = nb
+                while left > 0:
+                    chunk = sf.read(min(8 << 20, left))
+                    if not chunk:
+                        raise TGArchiveError("streaming pack: 源文件提前结束 %r" % (p,))
+                    f.write(chunk)
+                    left -= len(chunk)
+            pos += nb
+        entries.append((tg4.SEC_OBJ, 0, obj_off, pos - obj_off, tg4.ALIGN, 0))
+        pad = (-pos) % tg4.ALIGN
+        if pad:
+            f.write(b"\x00" * pad)
+            pos += pad
+        tbl_off = pos
+        for e in entries:
+            f.write(tg4._SEC.pack(*e))
+        pos += len(entries) * tg4._SEC.size
+        h = dict(_PLACEHOLDER_CFG)
+        h["tok_off"], h["tok_len"] = 0, 0
+        h["sect_off"], h["sect_cnt"] = tbl_off, len(entries)
+        f.seek(0)
+        f.write(tg4._pack_header(h))
+    return path
+
+
+def tg_unpack_checkpoint_stream(path, out_dir):
+    """Memory-bounded reader matching `tg_pack_checkpoint_stream`.
+
+    Reads the SEC_OBJ blob via mmap slices and writes one array file at a time
+    (peak memory ≈ one array).  Returns a small summary dict.
+    """
+    import os as _os
+    root = os.path.abspath(out_dir)
+    r = tg4.TG4(path)
+    mv = None
+    sec = None
+    blob = None
+    try:
+        if not r.has_section(tg4.SEC_OBJ):
+            raise TGArchiveError("不是 streamed checkpoint archive（缺 OBJ 段）")
+        off, ln = r.sections[tg4.SEC_OBJ]
+        mv = memoryview(r._m)
+        sec = mv[off:off + ln]
+        if bytes(sec[:len(_OBJ_MAGIC)]) != _OBJ_MAGIC:
+            raise TGArchiveError("bad OBJ payload magic")
+        (jlen,) = _HDR.unpack_from(sec, len(_OBJ_MAGIC))
+        js = bytes(sec[len(_OBJ_MAGIC) + _HDR.size:
+                        len(_OBJ_MAGIC) + _HDR.size + jlen])
+        manifest = json.loads(js)
+        blob = sec[len(_OBJ_MAGIC) + _HDR.size + jlen:]
+        if int(manifest.get("blob_len", -1)) != len(blob):
+            raise TGArchiveError("OBJ blob length mismatch")
+        fields = {}
+        for k_node, v_node in manifest["root"]["items"]:
+            fields[_dec_value(k_node, b"", {}, 0, None)] = v_node
+        if _dec_value(fields["format"], b"", {}, 0, None) != _CKPT_FORMAT:
+            raise TGArchiveError("不是 checkpoint archive")
+        os.makedirs(root, exist_ok=True)
+        n_arr = 0
+        for k_node, v_node in fields["arrays"]["items"]:
+            rel = _dec_value(k_node, b"", {}, 0, None)
+            if os.path.isabs(rel) or ".." in rel.split("/"):
+                raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+            aoff = int(v_node["off"])
+            nb = int(v_node["nbytes"])
+            dt = np.dtype(v_node["dtype"])
+            shape = tuple(int(s) for s in v_node["shape"])
+            if aoff < 0 or aoff + nb > len(blob):
+                raise TGArchiveError("OBJ array out of bounds")
+            arr = np.frombuffer(blob, dtype=dt, count=nb // dt.itemsize,
+                                offset=aoff).reshape(shape).copy()
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            np.save(p, arr)
+            n_arr += 1
+        for k_node, v_node in fields["json"]["items"]:
+            rel = _dec_value(k_node, b"", {}, 0, None)
+            v = _dec_value(v_node, b"", {}, 0, None)
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(v, f, ensure_ascii=False)
+        n_blob = 0
+        for k_node, v_node in fields["blobs"]["items"]:
+            rel = _dec_value(k_node, b"", {}, 0, None)
+            bs = _dec_value(v_node, b"", {}, 0, None)
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(bs)
+            n_blob += 1
+        return {"format": _CKPT_FORMAT, "n_arrays": n_arr,
+                "n_json": len(fields["json"]["items"]), "n_blobs": n_blob}
+    finally:
+        # exported memoryviews hold the mmap -> release before close
+        blob = sec = None
+        if mv is not None:
+            try:
+                mv.release()
+            except Exception:
+                pass
+        r.close()
