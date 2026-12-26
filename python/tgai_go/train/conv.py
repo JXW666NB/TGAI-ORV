@@ -140,7 +140,8 @@ def _conv2d_cuda_single(x, w, bias, stride, padding, dilation):
     idx, msk = _im2col_index_np(N, C, H, W, kh, kw, sh, sw, ph, pw, dh, dw, oh, ow)
     cols = gather_flat(x, idx, n_src=N * C * H * W)
     if not msk.all():
-        cols = cols * _T.tensor(np.ascontiguousarray(msk.astype(np.float32)))
+        # R141: mask 必须是 CUDA 张量（以前是 CPU → padding 的 CUDA conv 报 mul 混用设备）
+        cols = cols * _T.tensor(np.ascontiguousarray(msk.astype(np.float32))).cuda()
     cols = cols.reshape(N * oh * ow, C * kh * kw)
     w2 = w.reshape(Cout, C * kh * kw).transpose(1, 0)          # [C*kh*kw, Cout]
     y = (cols @ w2).reshape(N, oh, ow, Cout).permute(0, 3, 1, 2)
@@ -177,6 +178,34 @@ def _conv2d_cuda(x, w, bias, stride, padding, dilation, groups):
     return y
 
 
+def _cuda_autocast_round(t, dt):
+    """CUDA autocast 操作数舍入（fp16/bf16）+ STE：值 ≈ round(t)，dout/dt = 1（梯度回 fp32 master）。
+
+    与 CPU conv autocast（R120）同语义：只把 x/w 的**值**舍入到低精（fp32 存储），fp32 累加/输出。
+    反向：梯度经恒等 STE 回到 fp32 原张量（与前向舍入的操作数一致，同 torch autocast 的等价近似）。
+    """
+    import tgai_go.train as _T
+    from . import Tensor as _Tensor
+    tn = np.asarray(t.to_numpy(), np.float32)
+    if dt == "fp16":
+        rn = np.ascontiguousarray(tn.astype(np.float16).astype(np.float32))
+    elif dt == "bf16":
+        u = tn.view(np.uint32)
+        lsb = (u >> 16) & 1
+        rn = np.ascontiguousarray(((u + 0x7FFF + lsb) & 0xFFFF0000).view(np.float32))
+    else:
+        return t
+    buf = _T._cuda().h2d(rn)
+    out = _Tensor._from_gpu(buf, requires_grad=t.requires_grad, _parents=(t,))
+
+    def bw(g, grads):
+        if t.requires_grad:
+            _T._acc(grads, t, g)        # STE：恒等
+
+    out._backward = bw
+    return out
+
+
 def _cat_channels(parts):
     """沿通道维（dim=1）拼接。注意 `tgai_go.train.cat` 的形参是 `dim`，不是 `axis`。"""
     import tgai_go.train as _T
@@ -188,6 +217,15 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     x = _as_tensor(x)
     w = _as_tensor(weight)
     if getattr(x, "device", "cpu") == "cuda":
+        # R141: CUDA conv2d 也消费 autocast policy（同 CPU R120：操作数舍入 fp16/bf16，fp32 累加/输出）。
+        try:
+            from .amp_api import autocast_dtype_for as _ac_dt_for_c
+            _ac_cuda = _ac_dt_for_c("conv2d")
+        except Exception:                      # noqa: BLE001
+            _ac_cuda = "fp32"
+        if _ac_cuda != "fp32":
+            x = _cuda_autocast_round(x, _ac_cuda)
+            w = _cuda_autocast_round(w, _ac_cuda)
         return _conv2d_cuda(x, w, bias, stride, padding, dilation, groups)
     _check_cpu(x, "conv2d")
     if isinstance(stride, int):
