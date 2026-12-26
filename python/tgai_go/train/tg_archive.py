@@ -474,6 +474,24 @@ def _apply_map_location(obj, map_location):
             if v not in (None, "cpu", "cpu:0"):
                 return _apply_map_location(obj, v)
         return obj
+    if callable(map_location):
+        # torch.load 兼容：map_location(storage_like, location) -> ndarray | device-str | None
+        def _mvc(x):
+            if isinstance(x, np.ndarray):
+                got = map_location(x, "cpu")
+                if got is None:
+                    return x
+                if isinstance(got, np.ndarray):
+                    return got
+                return _apply_map_location(x, got)
+            if isinstance(x, dict):
+                return {k: _mvc(v) for k, v in x.items()}
+            if isinstance(x, list):
+                return [_mvc(v) for v in x]
+            if isinstance(x, tuple):
+                return tuple(_mvc(v) for v in x)
+            return x
+        return _mvc(obj)
     dev = str(map_location)
     if not dev.startswith("cuda"):
         raise NotImplementedError(

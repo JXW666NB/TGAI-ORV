@@ -46,7 +46,9 @@ def to_torch_tree(obj):
     """
     import torch
     if isinstance(obj, np.ndarray):
-        return torch.from_numpy(np.ascontiguousarray(obj))
+        # 0-d ndarray: np.ascontiguousarray 会把 shape () 提升成 (1,) → 只有非连续才转
+        arr = obj if obj.flags.c_contiguous else np.ascontiguousarray(obj)
+        return torch.from_numpy(arr)
     if isinstance(obj, np.generic):
         return obj.item()
     if isinstance(obj, dict):

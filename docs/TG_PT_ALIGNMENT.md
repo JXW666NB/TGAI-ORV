@@ -64,7 +64,7 @@ zip entries: 272
 | U6 任意对象 | PKL（`allow_objects=True`，同 `weights_only=False` 信任边界）；**共享引用 / 循环引用** safe 模式现在也支持（ref 节点，R217） | ✅（R217 补） |
 | U7 语料缓存 | `orv_corpus/1`（窗口缓存，mmap `TGCorpus`）+ `orv_shard/1`（V3 分片容器，PackedCorpus 认 fmt=tg） | ✅ R216 |
 | U8 weights_only 默认安全 | `tg_load(weights_only=True, allow_objects=False)` 默认；遇 PKL 先拒 | ✅ |
-| U9a map_location | `'cpu'` / `'cuda'`（→ORV CUDA Tensor） / **dict 形式（R217）**；callable 不支持 | ✅（callable ✗） |
+| U9a map_location | `'cpu'` / `'cuda'`（→ORV CUDA Tensor） / **dict 形式（R217）** / **callable（R219：`fn(arr,'cpu')`→ndarray/device/None）** | ✅ |
 | U9b mmap | TG4 本身 mmap；TGCorpus/TG4 权重按名 mmap；**`tg_load(..., mmap=True)` → 数组为 mmap 只读视图（R218，零拷贝）** | ✅ |
 | U9c file-like | `tg_save/tg_load` 接受 file-like（BytesIO / open() 文件对象）——R218 | ✅ |
 | U10 ↔.pt / HF / GGUF | `tg_pt.py`（.TG↔.pt）；HF dense 导出（Llama/Qwen2/3）；GGUF f32/f16/q8_0 | ✅ dense；MoE ✗ |
@@ -94,3 +94,24 @@ zip entries: 272
 3. stride/非连续张量、共享 storage 的视图语义（现在只保值）。
 4. `map_location` callable。
 5. MoE 的 HF/GGUF 转换。
+
+
+## 4c. R219 收尾（真 `.pt` 验收 + 0-d 修复 + callable map_location）
+
+- **真 V2.7 `last_step.pt` 全量验收**（`D:\tgai_nlp\checkpoints\TGAI MINI\last_step.pt`, 61.6MB）：
+  `torch.load(weights_only=True)` → `pt_to_tg` → `tg_load` →（逐项比：81 model tensors / 62 optimizer state entries
+  (exp_avg, exp_avg_sq, 0-d step) / param_groups / 标量 / config）**0 mismatch**；
+  再 `tg_to_pt` → `torch.load` → 与原始 **0 mismatch**（含 dtype/shape/value）。
+- **修了一个真 bug**：`tg_pt.to_torch_tree` 里 `np.ascontiguousarray(0-d)` 把 `()` 变 `(1,)`
+  → 优化器 `step` 0-d Tensor 经 .TG 回 .pt 后 shape 从 `()` 变 `(1,)`。改成只在非连续时才 ascontiguousarray。
+- `map_location` **callable** 支持（torch 风格 `fn(arr, 'cpu')`，返回 ndarray / device str / None）。
+- 测试 `tests/test_tg_pt_real_ckpt_r219.py` 3 passed（无真文件时 skip）。
+
+## 5. 现状：`.pt` 用途已全部对齐（除注明外）
+
+- ✅ U1–U11 全部（含 R217 shared-refs/cycles/原子写、R218 file-like/mmap=True、R219 callable + 0-d 修复）。
+- ⚠ 非连续张量 / 共享 storage 视图：**值语义**一致（存 C-order 值）；`stride/storage_offset/`共享 storage 不保留 →
+  属于「视图元数据」差异，state_dict 场景无影响；如需逐 stride 保真可另做（当前不阻塞）。
+- ✗ `state_dict._metadata`（torch 的模块元数据属性）：不存（我们 state_dict 是普通 dict）。
+- ➖ MoE 的 HF/GGUF 转换：属「转换层」不是 `.pt` 对齐（dense 已有：Llama/Qwen2/Qwen3）。
+- ➖ TorchScript `.pt`：不支持（范围外）。
