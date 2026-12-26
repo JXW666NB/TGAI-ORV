@@ -347,6 +347,35 @@ def tg_inspect(path):
         r.close()
 
 
+def _apply_map_location(obj, map_location):
+    """torch-like map_location for tg_load: None/'cpu' -> unchanged; 'cuda' -> ORV CUDA tensors.
+
+    Arrays are converted to ORV `Tensor(device="cuda")` (a leaf: requires_grad=False,
+    same as torch.load); containers are walked recursively.
+    """
+    if map_location in (None, "cpu", "cpu:0"):
+        return obj
+    dev = str(map_location)
+    if not dev.startswith("cuda"):
+        raise NotImplementedError(
+            "tg_load map_location 只支持 None/'cpu'/'cuda'（收到 %r）" % (map_location,))
+    import tgai_go.train as _T
+
+    def mv(x):
+        if isinstance(x, np.ndarray):
+            a = x if x.flags.c_contiguous else np.ascontiguousarray(x)
+            return _T.tensor(a, device="cuda")
+        if isinstance(x, dict):
+            return {k: mv(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [mv(v) for v in x]
+        if isinstance(x, tuple):
+            return tuple(mv(v) for v in x)
+        return x
+
+    return mv(obj)
+
+
 def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None):
     """Load an object saved by :func:`tg_save`.
 
@@ -376,9 +405,7 @@ def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None):
                                  "请用 tg4.TG4 / checkpoints.load_tg 读权重")
     finally:
         r.close()
-    if map_location not in (None, "cpu", "cpu:0"):
-        raise NotImplementedError("tg_load map_location 目前只支持 None/'cpu'（数组 saved on CPU）")
-    return obj
+    return _apply_map_location(obj, map_location)
 
 
 # --------------------------------------------------------------------------
