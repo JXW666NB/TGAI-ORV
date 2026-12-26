@@ -41,7 +41,7 @@ def test_cuda_nll_loss_reductions_and_grads():
         loss = T.nll_loss(x, t, reduction=reduction)
         assert loss.device == "cuda"
         tx = torch.tensor(LSP, requires_grad=True, device="cuda")
-        tl = F.nll_loss(tx, torch.tensor(TGT), reduction=reduction)
+        tl = F.nll_loss(tx, torch.tensor(TGT, device="cuda"), reduction=reduction)
         np.testing.assert_allclose(_n(loss), tl.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
         if reduction != "none":
             loss.backward()
@@ -64,14 +64,14 @@ def test_cuda_nll_loss_ignore_index_and_weight():
         tkw = dict(kwargs)
         if "weight" in tkw:
             tkw["weight"] = torch.tensor(w, device="cuda")
-        tl = F.nll_loss(tx, torch.tensor(tgt2), reduction="mean", **tkw)
+        tl = F.nll_loss(tx, torch.tensor(tgt2, device="cuda"), reduction="mean", **tkw)
         tl.backward()
         np.testing.assert_allclose(_n(loss), tl.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
         np.testing.assert_allclose(_n(x.grad), tx.grad.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
     # reduction none + ignore: ignored row → 0 (no nan)
     x = T.tensor(LSP.copy()).cuda()
     v = T.nll_loss(x, T.tensor(tgt2.copy(), dtype="int64"), reduction="none")
-    tv = F.nll_loss(torch.tensor(LSP, device="cuda"), torch.tensor(tgt2), reduction="none")
+    tv = F.nll_loss(torch.tensor(LSP, device="cuda"), torch.tensor(tgt2, device="cuda"), reduction="none")
     np.testing.assert_allclose(_n(v), tv.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
 
 

@@ -247,7 +247,11 @@ def _nll_loss_cuda(a, tgt, weight, ignore_index, reduction):
 
 
 def _normalize_cuda(t, p, dim, eps):
-    """CUDA F.normalize: 范数用 CUDA sum/abs/max；denom=max(norm,eps)；零行 via where → 梯度 0（同 torch）。"""
+    """CUDA F.normalize: 范数用 CUDA sum/abs/max；denom=max(norm,eps)；零行 via where → 梯度 0（同 torch）。
+
+    p=2 时零行不能用 sqrt(0) 反传（0/0 → nan；V100 实测）：先 `sq_safe = where(zero, 1.0, sq)` 再开方，
+    然后 `y = where(zero, 0.0, t/denom)`，零行值 0 且梯度 0（对拍 torch F.normalize）。
+    """
     from . import where as _where
     pf = float(p)
     nd = len(tuple(t.shape))
@@ -257,19 +261,22 @@ def _normalize_cuda(t, p, dim, eps):
     if dd < 0 or dd >= nd:
         raise IndexError("normalize: dim=%r 越界（ndim=%d）" % (dim, nd) + "。修法：dim 取 [-ndim, ndim)")
     if pf == 2.0:
-        nrm = (t * t).sum(axis=dd, keepdims=True).sqrt()
-    elif pf == 1.0:
+        sq = (t * t).sum(axis=dd, keepdims=True)
+        zero = np.asarray(sq.to_numpy() < float(eps) * float(eps), dtype=bool)
+        if zero.any():
+            sq_safe = _where(zero, 1.0, sq)
+            nrm = sq_safe.sqrt()
+            denom = nrm.maximum(float(eps))
+            return _where(zero, 0.0, t / denom)
+        return t / sq.sqrt().maximum(float(eps))
+    if pf == 1.0:
         nrm = t.abs().sum(axis=dd, keepdims=True)
     elif pf == float("inf"):
         nrm = t.abs().max(axis=dd, keepdims=True)
     else:
         nrm = (t.abs() ** pf).sum(axis=dd, keepdims=True) ** (1.0 / pf)
     denom = nrm.maximum(float(eps))
-    y = t / denom
-    zero = np.asarray(nrm.to_numpy() < float(eps), dtype=bool)
-    if zero.any():
-        y = _where(zero, 0.0, y)
-    return y
+    return t / denom
 
 
 def mse_loss(input, target, reduction="mean"):
