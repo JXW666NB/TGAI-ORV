@@ -481,12 +481,10 @@ def searchsorted(sorted_sequence, values, *, out_int32=False, right=False,
         from . import _cuda as _cuda_fn, _wrap_dtype
         rt = _cuda_fn()
         arr = np.asarray(res.to_numpy(), np.int64)
+        dt = np.dtype("int32") if out_int32 else np.dtype("int64")
         return Tensor._from_gpu(rt.h2d(np.ascontiguousarray(arr.astype(np.float32))),
-                                dtype=_wrap_dtype(np.dtype("int64")))
+                                dtype=_wrap_dtype(dt))
     _require_not_cuda(s, v)
-    if out_int32:
-        raise NotImplementedError("searchsorted: out_int32=True 未实现"
-                                  + "。修法：用默认 int64 输出再 .to(int32)")
     sn = _np_raw(s)
     vn = _np_raw(v)
     if side is None:
@@ -509,6 +507,8 @@ def searchsorted(sorted_sequence, values, *, out_int32=False, right=False,
         res = np.empty(bshape + (vn.shape[-1],), dtype=np.int64)
         for idx in np.ndindex(*bshape):
             res[idx] = np.searchsorted(sb[idx], vb[idx], side=side)
+    if out_int32:
+        return Tensor(np.ascontiguousarray(np.asarray(res, np.int32)), dtype="int32")
     return Tensor(np.ascontiguousarray(np.asarray(res, np.int64)), dtype="int64")
 
 
