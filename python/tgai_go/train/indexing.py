@@ -853,6 +853,138 @@ def unique(input, sorted=True, return_inverse=False, return_counts=False, dim=No
     raise NotImplementedError("unique(dim=...) 暂未实现")
 
 
+def _scatter_add_cuda(t, dim, index, src):
+    """R156: CUDA scatter_add host-fallback（numpy 累加；grad: g→input，gather→src）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32).copy()
+    s = _as_tensor(src)
+    sv = np.asarray(s.to_numpy(), np.float32).astype(np.float32)
+    d = _norm_dim(dim, a.ndim, "dim")
+    idx = np.asarray(index.to_numpy() if isinstance(index, Tensor) else index, np.int64)
+    if idx.ndim != a.ndim or idx.shape != sv.shape:
+        raise ValueError("scatter_add: index 形状 %s 与 src %s 需为同维同形" % (idx.shape, sv.shape))
+    n = a.shape[d]
+    if idx.size and (int(idx.min()) < 0 or int(idx.max()) >= n):
+        raise IndexError("scatter_add index 越界 [0,%d)" % n)
+    out_np = a.copy()
+    for ctr in np.ndindex(idx.shape):
+        coords = list(ctr)
+        coords[d] = int(idx[ctr])
+        out_np[tuple(coords)] += sv[ctr]
+    need = bool(getattr(t, "requires_grad", False)) or bool(getattr(s, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(out_np.astype(np.float32))),
+                           requires_grad=need, _parents=(t, s))
+
+    def bw(g, grads):
+        gg = np.asarray(g.to_numpy(), np.float32)
+        if getattr(t, "requires_grad", False):
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(gg)))
+        if getattr(s, "requires_grad", False):
+            gs = np.zeros_like(sv)
+            for ctr in np.ndindex(idx.shape):
+                coords = list(ctr); coords[d] = int(idx[ctr])
+                gs[ctr] += gg[tuple(coords)]
+            _acc(grads, s, rt.h2d(np.ascontiguousarray(gs)))
+
+    out._backward = bw
+    return out
+
+
+def _scatter_cuda(t, dim, index, src, reduce):
+    """R156: CUDA scatter host-fallback（reduce None / 'add' / 'multiply'；反向同 CPU 语义）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32).copy()
+    s = _as_tensor(src)
+    sv = np.asarray(s.to_numpy(), np.float32).astype(np.float32)
+    d = _norm_dim(dim, a.ndim, "dim")
+    idx = np.asarray(index.to_numpy() if isinstance(index, Tensor) else index, np.int64)
+    if idx.ndim != a.ndim or idx.shape != sv.shape:
+        raise ValueError("scatter: index 形状 %s 与 src %s 需同维同形" % (idx.shape, sv.shape))
+    n = a.shape[d]
+    if idx.size and (int(idx.min()) < 0 or int(idx.max()) >= n):
+        raise IndexError("scatter index 越界 [0,%d)" % n)
+    out_np = a.copy()
+    if reduce is None:
+        for ctr in np.ndindex(idx.shape):
+            coords = list(ctr); coords[d] = int(idx[ctr])
+            out_np[tuple(coords)] = sv[ctr]
+    elif reduce == "add":
+        for ctr in np.ndindex(idx.shape):
+            coords = list(ctr); coords[d] = int(idx[ctr])
+            out_np[tuple(coords)] += sv[ctr]
+    elif reduce in ("multiply", "mul"):
+        for ctr in np.ndindex(idx.shape):
+            coords = list(ctr); coords[d] = int(idx[ctr])
+            out_np[tuple(coords)] *= sv[ctr]
+    else:
+        raise ValueError("scatter reduce 只支持 None/'add'/'multiply'")
+    need = bool(getattr(t, "requires_grad", False)) or bool(getattr(s, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(out_np.astype(np.float32))),
+                           requires_grad=need, _parents=(t, s))
+
+    def bw(g, grads):
+        gg = np.asarray(g.to_numpy(), np.float32)
+        if reduce in ("add",):
+            if getattr(t, "requires_grad", False):
+                _acc(grads, t, rt.h2d(np.ascontiguousarray(gg)))
+            if getattr(s, "requires_grad", False):
+                gs = np.zeros_like(sv)
+                for ctr in np.ndindex(idx.shape):
+                    coords = list(ctr); coords[d] = int(idx[ctr])
+                    gs[ctr] += gg[tuple(coords)]
+                _acc(grads, s, rt.h2d(np.ascontiguousarray(gs)))
+        elif reduce is None:
+            if getattr(s, "requires_grad", False):
+                gs = np.zeros_like(sv)
+                for ctr in np.ndindex(idx.shape):
+                    coords = list(ctr); coords[d] = int(idx[ctr])
+                    gs[ctr] = gg[tuple(coords)]
+                _acc(grads, s, rt.h2d(np.ascontiguousarray(gs)))
+            if getattr(t, "requires_grad", False):
+                dt = gg.copy()
+                for ctr in np.ndindex(idx.shape):
+                    coords = list(ctr); coords[d] = int(idx[ctr])
+                    dt[tuple(coords)] = 0.0
+                _acc(grads, t, rt.h2d(np.ascontiguousarray(dt)))
+
+    out._backward = bw
+    return out
+
+
+def _index_put_cuda(t, indices, values, accumulate):
+    """R156: CUDA index_put host-fallback（numpy 索引写/累加；反向同 CPU：只给 input 传 gg）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32).copy()
+    v = _as_tensor(values)
+    vv = (np.asarray(v.to_numpy(), np.float32).reshape(-1).astype(np.float32)
+          if not isinstance(values, (int, float, np.number)) else np.asarray(values, np.float32))
+    idx_tuple = []
+    for ix in indices:
+        if isinstance(ix, Tensor):
+            ix = ix.to_numpy()
+        idx_tuple.append(np.asarray(ix, np.int64))
+    if len(idx_tuple) == 0:
+        raise ValueError("index_put: indices 不能为空")
+    target_shape = np.broadcast_shapes(*[ix.shape for ix in idx_tuple])
+    if accumulate:
+        np.add.at(a, tuple(np.broadcast_to(ix, target_shape) for ix in idx_tuple), vv)
+    else:
+        a[tuple(np.broadcast_to(ix, target_shape) for ix in idx_tuple)] = \
+            vv if vv.ndim == 0 else np.broadcast_to(vv.reshape(target_shape), target_shape)
+    need = bool(getattr(t, "requires_grad", False)) or bool(getattr(v, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(a.astype(np.float32))),
+                           requires_grad=need, _parents=(t, v))
+    if getattr(t, "requires_grad", False):
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float32)
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(gg)))
+        out._backward = bw
+    return out
+
+
 def scatter_add(input, dim, index, src):
     """torch.scatter_add 语义（不原地；沿 dim 把 src 加到 input 的 index 位置）。
 
@@ -860,6 +992,8 @@ def scatter_add(input, dim, index, src):
     返回新 Tensor；对 input/src 的梯度按 gather/scatter-add 对偶处理（浮点）。
     """
     t = _as_tensor(input)
+    if _is_cuda(t) or _is_cuda(_as_tensor(src)):
+        return _scatter_add_cuda(t, dim, index, src)
     _require_not_cuda(t)
     a = _np_of(t).copy()
     d = _norm_dim(dim, a.ndim, "dim")
@@ -900,6 +1034,8 @@ def scatter_add(input, dim, index, src):
 def scatter(input, dim, index, src, reduce=None):
     """torch.scatter 语义（不原地；reduce=None 覆盖 / 'add' 累加 / 'multiply'）。"""
     t = _as_tensor(input)
+    if _is_cuda(t) or _is_cuda(_as_tensor(src)):
+        return _scatter_cuda(t, dim, index, src, reduce)
     _require_not_cuda(t)
     a = _np_of(t).copy()
     d = _norm_dim(dim, a.ndim, "dim")
@@ -966,6 +1102,8 @@ def index_put(input, indices, values, accumulate=False):
     CPU host reference：支持 int 索引序列；accumulate=True 为 +=。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _index_put_cuda(t, indices, values, accumulate)
     _require_not_cuda(t)
     a = _np_of(t).astype(np.float32).copy()
     v = _as_tensor(values)
