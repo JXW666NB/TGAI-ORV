@@ -306,11 +306,16 @@ def leaky_relu(input, negative_slope=0.01, inplace=False):
 # ---------------------------------------------------------------------------
 
 def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
-    """torch.isclose：|a-b| <= atol + rtol*|b|；返回 bool Tensor。"""
+    """torch.isclose：|a-b| <= atol + rtol*|b|；返回 bool Tensor。
+
+    R163: CUDA 输入走 host-fallback（numpy 比较 → bool CUDA 张量）；allclose 随之可用。
+    """
     a = _as_tensor(input)
     b = _as_tensor(other)
-    _require_cpu(a)
-    _require_cpu(b)
+    is_cuda = _is_cuda(a) or _is_cuda(b)
+    if not is_cuda:
+        _require_cpu(a)
+        _require_cpu(b)
     av = _as_f32(a)
     bv = _as_f32(b)
     with np.errstate(invalid="ignore"):
@@ -320,6 +325,10 @@ def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
     close = close | both_inf
     if equal_nan:
         close = close | (np.isnan(av) & np.isnan(bv))
+    if is_cuda:
+        from . import _cuda as _cuda_fn
+        from .stats_ops import _bool_cuda_tensor
+        return _bool_cuda_tensor(_cuda_fn().h2d(np.ascontiguousarray(close.astype(np.float32))))
     return Tensor(np.ascontiguousarray(np.asarray(close, dtype=bool)), dtype="bool")
 
 
