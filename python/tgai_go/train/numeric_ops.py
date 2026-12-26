@@ -58,12 +58,123 @@ def _norm_dim(dim, ndim, name="dim"):
 # ===========================================================================
 
 
+def _nan_to_num_cuda(t, nan, posinf, neginf):
+    """R157: CUDA nan_to_num host-fallback（grad 只过有限位置）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    nv = np.float32(0.0 if nan is None else nan)
+    pv = np.float32(_F32_MAX if posinf is None else posinf)
+    qv = np.float32(-_F32_MAX if neginf is None else neginf)
+    y = np.where(np.isnan(a), nv,
+                 np.where(np.isposinf(a), pv,
+                          np.where(np.isneginf(a), qv, a))).astype(np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(y)), requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(
+                np.asarray(g.to_numpy(), np.float32) * np.isfinite(a).astype(np.float32))))
+        out._backward = bw
+    return out
+
+
+def _pred_cuda(t, fn):
+    """R157: CUDA isnan/isinf/isfinite → bool CUDA Tensor（numpy 判定 → float 0/1 h2d → bool 壳）。"""
+    from . import _cuda as _cuda_fn
+    from .stats_ops import _bool_cuda_tensor
+    rt = _cuda_fn()
+    m = fn(np.asarray(t.to_numpy()))
+    return _bool_cuda_tensor(rt.h2d(np.ascontiguousarray(np.asarray(m, np.float32))))
+
+
+def _logcumsumexp_cuda(t, dim):
+    """R157: CUDA logcumsumexp host-fallback（numpy 前向 + 同 CPU O(n²) 反向；h2d 回 _acc）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float64)
+    if a.ndim == 0:
+        raise IndexError("logcumsumexp 需要至少 1 维输入" + "。修法：传入 dim 指定的张量")
+    d = _norm_dim(dim, a.ndim, "dim")
+    y = np.logaddexp.accumulate(a, axis=d)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(y.astype(np.float32))),
+                           requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float64)
+            xm = np.moveaxis(a, d, -1)
+            ym = np.moveaxis(y, d, -1)
+            gm = np.moveaxis(gg, d, -1)
+            n = xm.shape[-1]
+            if n == 0:
+                _acc(grads, t, rt.h2d(np.zeros(a.shape, np.float32)))
+                return
+            diff = xm[..., :, None] - ym[..., None, :]
+            mask = np.triu(np.ones((n, n), dtype=bool), 0)
+            D = np.exp(np.where(mask, diff, -np.inf))
+            dx = np.einsum("...ji,...i->...j", D, gm)
+            dx = np.moveaxis(dx, -1, d)
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+        out._backward = bw
+    return out
+
+
+def _diff_cuda(t, n, dim, prepend, append):
+    """R157: CUDA diff host-fallback（numpy diff；反向同 CPU 的 ± 差分累积；h2d 回 _acc）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    if a.ndim == 0:
+        raise RuntimeError("diff 需要至少 1 维输入" + "。修法：使用 (N,) 或 (..., N) 张量")
+    d = _norm_dim(dim, a.ndim, "dim")
+    n = int(n)
+    if n < 0:
+        raise RuntimeError("diff: n 必须 >= 0（收到 %d）" % n
+                           + "。修法：检查 diff 的阶数参数")
+    parts = []
+    pre_len = 0
+    if prepend is not None:
+        pa = _prepend_arr(prepend, a.shape, d, "prepend")
+        pre_len = int(pa.shape[d])
+        parts.append(pa)
+    parts.append(a)
+    if append is not None:
+        pa = _prepend_arr(append, a.shape, d, "append")
+        parts.append(pa)
+    padded = np.concatenate(parts, axis=d) if len(parts) > 1 else a
+    if padded.shape[d] < n:
+        raise RuntimeError("diff: dim=%d 长度 %d 小于 n=%d" % (d, padded.shape[d], n)
+                           + "。修法：减小 n 或加长输入")
+    y = np.diff(padded, n=n, axis=d) if n > 0 else padded
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(y.astype(np.float32))),
+                           requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gm = np.moveaxis(np.asarray(g.to_numpy(), np.float64), d, -1)
+            cur = gm
+            for _ in range(n):
+                L = cur.shape[-1] + 1
+                z = np.zeros(cur.shape[:-1] + (L,), np.float64)
+                z[..., :-1] -= cur
+                z[..., 1:] += cur
+                cur = z
+            cur = cur[..., pre_len:pre_len + a.shape[d]]
+            dx = np.moveaxis(cur, -1, d)
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+        out._backward = bw
+    return out
+
+
 def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
     """torch.nan_to_num：NaN→nan，+inf→posinf（默认 float32 max），-inf→neginf。
 
     梯度与 torch 一致：仅原值有限的位置通过（被替换的位置梯度 0）。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _nan_to_num_cuda(t, nan, posinf, neginf)
     _require_not_cuda(t)
     a = _np_of(t)
     nv = np.float32(0.0 if nan is None else nan)
@@ -88,6 +199,8 @@ def _bool_out(mask):
 def isnan(input):
     """torch.isnan → bool Tensor（无梯度）。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _pred_cuda(t, np.isnan)
     _require_not_cuda(t)
     return _bool_out(np.isnan(_np_of(t)))
 
@@ -95,6 +208,8 @@ def isnan(input):
 def isinf(input):
     """torch.isinf → bool Tensor（无梯度）。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _pred_cuda(t, np.isinf)
     _require_not_cuda(t)
     return _bool_out(np.isinf(_np_of(t)))
 
@@ -102,6 +217,8 @@ def isinf(input):
 def isfinite(input):
     """torch.isfinite → bool Tensor（无梯度）。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _pred_cuda(t, np.isfinite)
     _require_not_cuda(t)
     return _bool_out(np.isfinite(_np_of(t)))
 
@@ -120,6 +237,8 @@ def logcumsumexp(input, dim):
     CPU host 参考，长序列请用分块实现。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _logcumsumexp_cuda(t, dim)
     _require_not_cuda(t)
     a = _np_of(t).astype(np.float64)
     if a.ndim == 0:
@@ -186,6 +305,8 @@ def diff(input, n=1, dim=-1, prepend=None, append=None):
     第 n 阶前向差分。prepend/append 支持标量或同 ndim 数组（常数，不求导）。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _diff_cuda(t, n, dim, prepend, append)
     _require_not_cuda(t)
     a = _np_of(t)
     if a.ndim == 0:
@@ -348,7 +469,6 @@ def addmm(input, mat1, mat2, *, beta=1, alpha=1):
     a = _as_tensor(mat1)
     b = _as_tensor(mat2)
     inp = _as_tensor(input)
-    _require_not_cuda(a, b, inp)
     if a.ndim != 2 or b.ndim != 2:
         raise RuntimeError("addmm 需要 2-D mat1/mat2（收到 %dD x %dD）" % (a.ndim, b.ndim)
                            + "。修法：用 T.addmm 的 2D 形式，或改用 @ + 广播加法")
@@ -386,7 +506,6 @@ def outer(input, vec2):
     """torch.outer(input, vec2)：1-D × 1-D 的外积 [n, m]（可微）。"""
     a = _as_tensor(input)
     b = _as_tensor(vec2)
-    _require_not_cuda(a, b)
     if a.ndim != 1 or b.ndim != 1:
         raise RuntimeError("outer 需要 1-D 输入（收到 %dD x %dD）" % (a.ndim, b.ndim)
                            + "。修法：先 reshape(-1) 或改用 einsum")
@@ -418,7 +537,6 @@ def tensordot(a, b, dims=2):
     """torch.tensordot(a, b, dims=2)：通用张量收缩（ORV 算子组合 → 自动可微）。"""
     ta = _as_tensor(a)
     tb = _as_tensor(b)
-    _require_not_cuda(ta, tb)
     nda, ndb = int(ta.ndim), int(tb.ndim)
     da, db = _parse_tensordot_dims(dims, nda, ndb)
     da = [_norm_dim(x, nda, "dims") for x in da]
