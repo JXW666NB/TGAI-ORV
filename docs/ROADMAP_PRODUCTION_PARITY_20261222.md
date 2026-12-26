@@ -157,6 +157,7 @@
 - **R167 进展（nanmedian(dim) CPU）**：实现 dim/keepdim 版（values/indices/grad 对拍 torch）；本地 17 passed；CUDA dim 版仍未实现。
 - **R168 进展（embedding scale_grad_by_freq CPU）**：实现频率缩放梯度（对拍 torch）；CUDA/scale 与 sparse 仍明确拒绝；本地 9 passed。
 - **R169 进展（linalg.solve left=False）**：实现 X A = B（CPU+CUDA host-fallback）+ 梯度（对拍 torch）；本地 8 passed；CUDA 用例待 V100。
+- **R170 进展（AvgPool count_include_pad=False）**：实现有效元素均值分母（值+grad 对拍 torch）；本地 20 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
