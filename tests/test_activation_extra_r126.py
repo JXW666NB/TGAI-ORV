@@ -76,8 +76,12 @@ def test_xlogy_xlog1py():
     # grad where x != 0: d/dx = log(y), d/dy = x/y（x==0 处按 torch 0/0→0）
     g = np.array([1.0, 1.0, 1.0, 0.0], np.float32)
     o.backward(g)
-    np.testing.assert_allclose(np.asarray(a.grad), [0.0, np.log(2.0), np.log(3.0), 0.0], rtol=1e-5)
-    np.testing.assert_allclose(np.asarray(b.grad), [0.0, 0.5, 2.0 / 3.0, 0.0], rtol=1e-5)
+    # R142: 与 torch 对拍（torch: d/dx=log(y)（x==0,y>0 也算）；x==0 且 y<=0 → 0；d/dy=x/y，0/0→nan）
+    ta = torch.tensor(x_np.copy(), requires_grad=True)
+    tb = torch.tensor(y_np.copy(), requires_grad=True)
+    torch.xlogy(ta, tb).backward(torch.tensor(g))
+    np.testing.assert_allclose(np.asarray(a.grad), ta.grad.numpy(), rtol=1e-5, equal_nan=True)
+    np.testing.assert_allclose(np.asarray(b.grad), tb.grad.numpy(), rtol=1e-5, equal_nan=True)
     # xlog1py
     y2 = np.array([0.0, 1.0, -0.5], np.float32)
     x2 = np.array([0.0, 1.0, 2.0], np.float32)

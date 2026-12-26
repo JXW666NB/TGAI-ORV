@@ -206,8 +206,9 @@ def xlogy(input, other):
                  _parents=(a, b) if need else ())
     if need:
         with np.errstate(all="ignore"):
-            dx = np.where(zero, 0.0, np.log(xb))
-            dy = np.where(zero, 0.0, xa / xb)
+            # R142: torch 语义：dx = log(y)（x==0 且 y<=0 → 0）；dy = x/y（0/0 → nan）
+            dx = np.where(zero & (xb <= 0.0), 0.0, np.log(xb))
+            dy = xa / xb
         def bw(g, grads):
             gg = np.asarray(g, np.float32)
             if a.requires_grad:
@@ -235,9 +236,9 @@ def xlog1py(input, other):
         def bw(g, grads):
             gg = np.asarray(g, np.float32)
             if a.requires_grad:
-                _acc(grads, a, (gg * np.where(zero, 0.0, np.log1p(xb))).astype(np.float32))
+                _acc(grads, a, (gg * np.log1p(xb)).astype(np.float32))   # R142: torch 语义不掩码
             if b.requires_grad:
-                _acc(grads, b, (gg * np.where(zero, 0.0, xa / (1.0 + xb))).astype(np.float32))
+                _acc(grads, b, (gg * (xa / (1.0 + xb))).astype(np.float32))
         out._backward = bw
     return out
 
@@ -280,8 +281,14 @@ def entr(input):
 # ---------------------------------------------------------------------------
 
 def _act_where(cond, x, y):
-    from . import where as _w
-    return _w(cond, x, y)
+    """CUDA where 包装：x/y 都是 CPU 标量时 where() 会走 CPU 分支返回 CPU 张量；
+    这里直接调 `_where_cuda`（它会把 0-d 标量 .cuda()）。"""
+    from . import where as _w, _as_tensor as _at, _where_cuda
+    xt = _at(x)
+    yt = _at(y)
+    if getattr(xt, "device", "cpu") == "cuda" or getattr(yt, "device", "cpu") == "cuda":
+        return _w(cond, xt, yt)
+    return _where_cuda(np.asarray(cond, dtype=bool), xt, yt)
 
 
 def _relu6_cuda(t):
@@ -315,28 +322,95 @@ def _softshrink_cuda(t, lam):
 
 
 def _logsigmoid_cuda(t):
-    # log sigmoid(x) = min(x,0) − log(1+exp(−|x|))
-    return t.clamp(max=0.0) - ((t.abs() * (-1.0)).exp() + 1.0).log()
+    """CUDA logsigmoid：分段 where（避免 |x| 在 0 处 sign(0)=0 导致 x=0 梯度错）。
+
+    x>0: −log(1+exp(−x))；x<=0: x − log(1+exp(x))。两侧 clamp 后 exp 参数 ≤0，不溢出。
+    """
+    xn = np.asarray(t.to_numpy(), np.float32)
+    pos = xn > 0.0
+    xc = t.clamp(max=0.0)
+    v_neg = xc - (xc.exp() + 1.0).log()
+    xp = t.clamp(min=0.0)
+    v_pos = -(((xp * (-1.0)).exp() + 1.0).log())
+    return _act_where(pos, v_pos, v_neg)
 
 
 def _xlogy_cuda(a, b):
+    """CUDA xlogy（torch 梯度语义）：dx = log(y)（x==0 且 y<=0 → 0）；dy = x/y（0/0 → nan）。"""
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
     xa = np.asarray(a.to_numpy(), np.float32)
-    zero = xa == 0.0
-    sb = _act_where(zero, 1.0, b)          # x==0 处避开 log(0)
-    return _act_where(zero, 0.0, a * sb.log())
+    xb = np.asarray(b.to_numpy(), np.float32)
+    xa2, xb2 = np.broadcast_arrays(xa, xb)
+    shp = tuple(xa2.shape)
+    zero = xa2 == 0.0
+    with np.errstate(all="ignore"):
+        y = np.where(zero, 0.0, xa2 * np.log(xb2)).astype(np.float32)
+        dx = np.where(zero & (xb2 <= 0.0), 0.0, np.log(xb2)).astype(np.float32)
+        dy = (xa2 / xb2).astype(np.float32)
+    need = bool(getattr(a, "requires_grad", False) or getattr(b, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(y)), requires_grad=need,
+                           _parents=(a, b) if need else ())
+    if need:
+        dx_t = Tensor(np.ascontiguousarray(dx)).cuda()
+        dy_t = Tensor(np.ascontiguousarray(dy)).cuda()
+
+        def bw(g, grads):
+            if getattr(a, "requires_grad", False):
+                ga = rt.mul(g, dx_t._gpu)
+                if tuple(xa.shape) != shp:
+                    ga = rt.unbroadcast(ga, tuple(xa.shape))
+                _acc(grads, a, ga)
+            if getattr(b, "requires_grad", False):
+                gb = rt.mul(g, dy_t._gpu)
+                if tuple(xb.shape) != shp:
+                    gb = rt.unbroadcast(gb, tuple(xb.shape))
+                _acc(grads, b, gb)
+
+        out._backward = bw
+    return out
 
 
 def _xlog1py_cuda(a, b):
+    """CUDA xlog1py（torch 梯度语义）：dx = log1p(y)；dy = x/(1+y)（不做 x==0 掩码）。"""
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
     xa = np.asarray(a.to_numpy(), np.float32)
-    zero = xa == 0.0
-    sb = _act_where(zero, 0.0, b)
-    return _act_where(zero, 0.0, a * (sb + 1.0).log())
+    xb = np.asarray(b.to_numpy(), np.float32)
+    xa2, xb2 = np.broadcast_arrays(xa, xb)
+    shp = tuple(xa2.shape)
+    zero = xa2 == 0.0
+    with np.errstate(all="ignore"):
+        y = np.where(zero, 0.0, xa2 * np.log1p(xb2)).astype(np.float32)
+        dx = np.log1p(xb2).astype(np.float32)
+        dy = (xa2 / (1.0 + xb2)).astype(np.float32)
+    need = bool(getattr(a, "requires_grad", False) or getattr(b, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(y)), requires_grad=need,
+                           _parents=(a, b) if need else ())
+    if need:
+        dx_t = Tensor(np.ascontiguousarray(dx)).cuda()
+        dy_t = Tensor(np.ascontiguousarray(dy)).cuda()
+
+        def bw(g, grads):
+            if getattr(a, "requires_grad", False):
+                ga = rt.mul(g, dx_t._gpu)
+                if tuple(xa.shape) != shp:
+                    ga = rt.unbroadcast(ga, tuple(xa.shape))
+                _acc(grads, a, ga)
+            if getattr(b, "requires_grad", False):
+                gb = rt.mul(g, dy_t._gpu)
+                if tuple(xb.shape) != shp:
+                    gb = rt.unbroadcast(gb, tuple(xb.shape))
+                _acc(grads, b, gb)
+
+        out._backward = bw
+    return out
 
 
 def _logaddexp2_cuda(a, b):
     ln2 = 0.6931471805599453
     d = (a - b).abs()
-    m = (a + b - d) * 0.5                  # max(a,b)（同 maximum 的 (a+b−|a−b|)/2 恒等式）
+    m = (a + b + d) * 0.5                  # max(a,b) = (a+b+|a−b|)/2
     return m + ((d * (-ln2)).exp() + 1.0).log() * (1.0 / ln2)
 
 
