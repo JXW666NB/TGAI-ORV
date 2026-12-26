@@ -90,6 +90,7 @@ import math
 import os
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import zipfile
@@ -1612,7 +1613,8 @@ def eval_val_batches(P, cfg, kinds, cos, sin, batches,
 # ═════════════════════════════════════════════════════════════════════════
 # 存档 / 续训
 # ═════════════════════════════════════════════════════════════════════════
-def save_run(out_root, step, corpus, P, opt, sched, state_extra=None, extra_meta=None):
+def save_run(out_root, step, corpus, P, opt, sched, state_extra=None, extra_meta=None,
+             single_tg=False):
     """写一个完整 checkpoint（`params/` + `opt/` + `train_state.json` + `meta.json`）。"""
     d = ckpt.checkpoint_dir(out_root, step)
     os.makedirs(d, exist_ok=True)
@@ -1636,12 +1638,27 @@ def save_run(out_root, step, corpus, P, opt, sched, state_extra=None, extra_meta
         meta.update(extra_meta)
     with open(os.path.join(d, ckpt.CKPT_META), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
+    if single_tg:
+        # 额外打成一个单文件 `.TG`（safe OBJ，无 pickle）：out_root/step_%06d.tg
+        from tgai_go.train import tg_archive as _tga
+        tgp = os.path.join(out_root, "step_%06d.tg" % int(step))
+        _tga.tg_pack_checkpoint(tgp, d, metadata={"step": int(step),
+                                                  "kind": "v3_ckpt"})
+        print("[ckpt] single-file TG -> %s (%.1f MB)"
+              % (tgp, os.path.getsize(tgp) / 1e6), flush=True)
     return d
 
 
 def resolve_resume(path):
     """`--resume` 可以是具体 checkpoint 目录，也可以是 `--out` 根目录（取最新的）。"""
     path = os.path.abspath(os.path.expanduser(str(path)))
+    if os.path.isfile(path) and path.lower().endswith(".tg"):
+        # 单文件 `.TG` checkpoint（tg_pack_checkpoint 产物）→ 解到临时目录后按目录读
+        from tgai_go.train import tg_archive as _tga
+        td = tempfile.mkdtemp(prefix="tg_resume_")
+        _tga.tg_load_checkpoint(path, out_dir=td)
+        print("[resume] unpacked single-file TG -> %s" % td, flush=True)
+        return td
     if os.path.isfile(os.path.join(path, "train_state.json")):
         return path
     cks = ckpt.list_checkpoints(path)
@@ -1915,6 +1932,8 @@ def build_arg_parser():
                    help="checkpoint 根目录（写 step_%%06d 子目录）；不给则只训练不存档")
     g.add_argument("--ckpt-every", type=int, default=0, help="每 N 步存一次（0=只在结束时存）")
     g.add_argument("--keep", type=int, default=2, help="只保留最近 K 个 checkpoint")
+    g.add_argument("--ckpt-single-tg", dest="ckpt_single_tg", action="store_true",
+                   help="每个 checkpoint 额外打一个单文件 .TG（out_root/step_%%06d.tg，safe OBJ）")
     g.add_argument("--resume", default=None,
                    help="checkpoint 目录（或 --out 根目录，取最新的）")
     g.add_argument("--allow-lossy-int8", dest="allow_lossy_int8",
@@ -2909,7 +2928,8 @@ def main(argv=None):
                                            "val_history": val_history,
                                            "spikes": spikes[-50:],
                                            "history_tail": hist_tail},
-                             extra_meta={"loss": lv, "lr": float(lr)})
+                             extra_meta={"loss": lv, "lr": float(lr)},
+                             single_tg=bool(getattr(a, "ckpt_single_tg", False)))
                 rm = ckpt.rotate(a.out, int(a.keep))
                 print("[ckpt] %s rotated_out=%d" % (d, len(rm)), flush=True)
             if _spiked and str(a.on_spike) == "abort":
@@ -2972,7 +2992,8 @@ def main(argv=None):
                                           "spikes": spikes[-50:],
                                           "history_tail": hist_tail},
                              extra_meta={"loss": losses[-1] if losses else None,
-                                         "final": True})
+                                         "final": True},
+                             single_tg=bool(getattr(a, "ckpt_single_tg", False)))
         rm = ckpt.rotate(a.out, int(a.keep))
         print("[ckpt] final %s rotated_out=%d" % (final_dir, len(rm)), flush=True)
 

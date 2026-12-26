@@ -225,6 +225,13 @@ def rotate(root, keep=2):
     removed = []
     for _step, d in cks[:-keep]:
         shutil.rmtree(d, ignore_errors=True)
+        # `--ckpt-single-tg` 的伴生单文件（<dir>.tg）
+        tgp = d.rstrip("\\/") + ".tg"
+        if os.path.exists(tgp):
+            try:
+                os.remove(tgp)
+            except OSError:
+                pass
         removed.append(d)
     return removed
 
