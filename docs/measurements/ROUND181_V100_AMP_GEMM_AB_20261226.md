@@ -22,11 +22,28 @@
     需要 PyT amp16 的同配置对照（本轮已启动 `_r180_pyt_amp16`，下一轮比）与更长程 loss 轨迹。
 - 与 PyT amp16 生产日志 56.22s/步 相比：ORV amp gemm 仍 1.26× 慢 → 待本轮 PyT amp16 自测确认后定靶。
 
+## PyT amp16 V100 同配置 3 步（本轮补测，公平 amp 对 amp）
+
+| step | loss | gnorm | sec | tok/s |
+|---:|---:|---:|---:|---:|
+| 1 | 11.6705 | 0.782 | 60.596 | 3240 |
+| 2 | 11.6711 | 0.811 | 55.682 | 3379 |
+| 3 | 11.6678 | 0.833 | 55.354 | 3435 |
+
+- mean **57.21s/步**；平均 tok/s 3280.4；peak 25.93 GB；fwd_ms ~1.1s、opt_ms ~1.2s（PyT 口径）
+- **ORV amp gemm 70.96s vs PyT amp16 57.21s → ORV 仍慢 1.240×**
+- PyT fp32 95.69 → amp16 57.21 = **1.67× 提速**；ORV fp32 96.83 → amp gemm 70.96 = **1.365×**
+  → ORV 的 AMP 收益只有 PyT 的 ~一半，还剩 ~24% 的差距要追
+- 质量（各自同 init 对各自 fp32）：PyT amp16 gnorm 0.782/0.811/0.833 vs fp32 0.777/0.809/0.838（+0.64%/+0.25%/−0.6%），
+  loss rel ~3.4e-5 → 与 ORV amp 的扰动幅度（+0.85%/2.3%/1.7%，loss 2.5e-5–6.6e-5）**同量级**；
+  **AMP 质量差异目前看属正常 fp16 舍入级**，但需更长程（10 步）loss 轨迹确认。
+
 ## 证据（V100）
 - `D:\orv_r133\_r180_orv_amp_gemm\{run.log, result.json, train_log.jsonl}` — losses [11.70064992, 11.70238117, 11.69765755]
+- `D:\orv_r133\_r180_pyt_amp16\{run.log, _history.json}` — step_sec 60.596/55.682/55.354，peak 25.93GB
 - 对照 `_r180_orv_fp32/`、`_r180_pyt_fp32/`（R180）
 
 ## 下一步
-1. 读 `_r180_pyt_amp16`（同配置 PyT amp16 3 步）→ 算 ORV amp vs PyT amp16 的速度/质量差。
-2. 试 `--amp both`（gemm+mlp）/ `--amp-no-cache`，看还能不能靠近 56.22s。
-3. 如果 AMP 质量需要更长期验证 → 10 步 loss 轨迹（or 对比 PyT amp16 同初值）。
+1. 试 `--amp both`（gemm+mlp）/ `--amp-no-cache`，看还能不能靠近 57.2s。
+2. 若不够 → 用分段 profile（fwd/bwd/opt）定位 ORV amp 慢在哪（PyT amp16 fwd_ms 1.1s vs ORV 的 R51 fp32 fwd 24.5s 口径待统一）。
+3. AMP 质量长程确认（10 步 loss 轨迹）+ step1 漂移同初值对照。
