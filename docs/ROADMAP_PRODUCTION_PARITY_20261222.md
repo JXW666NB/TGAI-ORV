@@ -139,6 +139,7 @@
 - **R149 进展（linalg CUDA）**：det/inv/solve/cholesky（GpuBuf 梯度→numpy→h2d）+ 非可微全量 host-fallback；guard 体系解除；V100 11 passed。
 - **R150 进展（CUDA 回归审计）**：V100 `-k cuda` 105 passed/1 skipped；本地全量 1773/169/24（同基线）；R133–R149 总结与已知边界入档。
 - **R151 进展（einsum CUDA）**：host-fallback（numpy 值 + CUDA Tensor；GpuBuf grad→VJP→h2d）；28 case 对拍 torch.einsum；V100 62 passed。
+- **R152 进展（nonzero/unique/searchsorted CUDA）**：host-fallback 三个 + bucketize 随之可用；V100 8 passed。余：sort/argsort/topk/median/kthvalue/quantile/masked_select/gather。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
