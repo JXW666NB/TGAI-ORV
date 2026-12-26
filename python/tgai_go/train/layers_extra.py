@@ -180,12 +180,13 @@ class AvgPool1d(Module):
 class _BatchNorm(Module):
     """两遍法 BatchNorm：均值 → 中心化后求方差；训练时更新 running 统计。"""
 
-    def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True):
+    def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True, track_running_stats=True):
         super().__init__()
         self.num_features = int(num_features)
         self.eps = float(eps)
         self.momentum = float(momentum)
         self.affine = bool(affine)
+        self.track_running_stats = bool(track_running_stats)   # R171
         if affine:
             self.weight = Parameter(np.ones(self.num_features, np.float32))
             self.bias = Parameter(np.zeros(self.num_features, np.float32))
@@ -213,20 +214,22 @@ class _BatchNorm(Module):
             raise ValueError("BatchNorm 的 num_features=%d 与输入通道 %d 不一致"
                              % (self.num_features, C) + "。修法：按输入通道数建 BatchNorm")
         reduce_axes = [0] + list(range(2, len(shape)))
-        if getattr(self, "training", True):
+        # R171: track_running_stats=False → 永远用 batch 统计（train/eval 都是），且不更新 running 统计
+        if getattr(self, "training", True) or not getattr(self, "track_running_stats", True):
             m = self._reduce(x, reduce_axes)                     # [C]
             m3 = m.reshape(*([1, C] + [1] * (len(shape) - 2)))
             d = x - m3
             v = self._reduce(d * d, reduce_axes)                 # [C]（总体方差）
-            mn = np.asarray(m.to_numpy(), np.float32).reshape(-1)
-            vn = np.asarray(v.to_numpy(), np.float32).reshape(-1)
-            n = 1
-            for ax in reduce_axes:
-                n *= shape[ax]
-            mom = self.momentum
-            self.running_mean = (1 - mom) * self.running_mean + mom * mn
-            unb = vn * (n / max(n - 1, 1))
-            self.running_var = (1 - mom) * self.running_var + mom * unb
+            if getattr(self, "track_running_stats", True):
+                mn = np.asarray(m.to_numpy(), np.float32).reshape(-1)
+                vn = np.asarray(v.to_numpy(), np.float32).reshape(-1)
+                n = 1
+                for ax in reduce_axes:
+                    n *= shape[ax]
+                mom = self.momentum
+                self.running_mean = (1 - mom) * self.running_mean + mom * mn
+                unb = vn * (n / max(n - 1, 1))
+                self.running_var = (1 - mom) * self.running_var + mom * unb
         else:
             m3 = _like(self.running_mean.reshape(*([1, C] + [1] * (len(shape) - 2))), x)
             d = x - m3
