@@ -132,6 +132,7 @@
 - **R142 进展（activation CUDA + 梯度别名 bug）**：activation_extra 10 函数 CUDA 化；修 CPU+CUDA xlogy/xlog1py 梯度；修 `_acc` in-place 累加导致的共享梯度缓冲别名（a+b+|a−b| 梯度错）→ 改 out-of-place。V100 16 passed / 全 CUDA 71 passed。
 - **R143 进展（dropout/gumbel CUDA + 探针）**：修 dropout/gumbel_softmax CUDA 设备混用；embedding CUDA 验证；列剩余 device-drop 清单（trace/linalg/lgamma…）；V100 17 passed。
 - **R144 进展（misc_ops/linalg CUDA guard）**：`_np` 集中 guard → 13 个 misc + linalg 族 CUDA 输入抛 NotImplementedError（不再静默回 CPU）；V100 15 passed；全量 1773 passed/156 skipped/24 failed。
+- **R145 进展（misc CUDA trace/trapezoid/block_diag）**：三个 device-drop 算子改 CUDA 组合实现（可微）；V100 12 passed；全量 1773 passed/159 skipped/24 failed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
