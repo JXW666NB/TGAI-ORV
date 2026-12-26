@@ -357,6 +357,57 @@ def diff(input, n=1, dim=-1, prepend=None, append=None):
 # ===========================================================================
 
 
+def _bincount_cuda(t, weights, minlength):
+    """R159: CUDA bincount host-fallback（numpy bincount；weighted 对 weights 可微）。"""
+    from . import _cuda as _cuda_fn, _wrap_dtype, _acc
+    rt = _cuda_fn()
+    iv = np.asarray(t.to_numpy())
+    if iv.ndim != 1:
+        raise RuntimeError("bincount 只支持 1-D 输入（收到 %dD）" % iv.ndim
+                           + "。修法：先 reshape(-1)")
+    if not np.issubdtype(iv.dtype, np.integer):
+        raise RuntimeError("bincount 的 input 必须是整数 dtype（收到 %s）" % iv.dtype
+                           + "。修法：用 int64 Tensor（T.int64）或 .to(...)")
+    if iv.size and int(iv.min()) < 0:
+        raise RuntimeError("bincount: input 不能含负数（min=%d）" % int(iv.min())
+                           + "。修法：先过滤/偏移到非负")
+    ml = int(minlength)
+    if ml < 0:
+        raise RuntimeError("bincount: minlength 必须 >= 0（收到 %d）" % ml
+                           + "。修法：传非负整数")
+    out_len = max(ml, int(iv.max()) + 1 if iv.size else 0)
+    if weights is None:
+        if iv.size == 0:
+            cnt64 = np.zeros(out_len, np.int64)
+        else:
+            cnt64 = np.bincount(iv, minlength=ml).astype(np.int64)
+        return Tensor._from_gpu(rt.h2d(np.ascontiguousarray(cnt64.astype(np.float32))),
+                                 dtype=_wrap_dtype(np.dtype("int64")))
+    w = _as_tensor(weights)
+    wv = np.asarray(w.to_numpy(), np.float32).reshape(-1)
+    if wv.size != iv.size:
+        raise RuntimeError("bincount: weights 长度 %d != input 长度 %d"
+                           % (wv.size, iv.size) + "。修法：给每个 input 元素一个 weight")
+    if iv.size == 0:
+        cnt = np.zeros(out_len, np.float32)
+    else:
+        cnt = np.bincount(iv, weights=wv.astype(np.float64),
+                          minlength=ml).astype(np.float32)
+    need = bool(getattr(w, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(cnt.astype(np.float32))),
+                           requires_grad=need, _parents=(w,) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float32)
+            dw = gg[iv].astype(np.float32)
+            if _is_cuda(w):
+                _acc(grads, w, rt.h2d(np.ascontiguousarray(dw)))
+            else:
+                _accum_grad(grads, w, dw)
+        out._backward = bw
+    return out
+
+
 def bincount(input, weights=None, minlength=0):
     """torch.bincount(input, weights=None, minlength=0)：1-D 非负整数计数。
 
@@ -364,6 +415,8 @@ def bincount(input, weights=None, minlength=0):
     dL/dw_i = g[input_i]）。input 必须是整数 dtype（float 输入报错，同 torch）。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _bincount_cuda(t, weights, minlength)
     _require_not_cuda(t)
     iv = _np_raw(t)
     if iv.ndim != 1:
