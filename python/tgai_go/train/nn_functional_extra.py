@@ -35,9 +35,12 @@ def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0,
     scale_grad_by_freq/sparse 非默认 → NotImplementedError。
     """
     w = _as_tensor(weight)
-    if scale_grad_by_freq or sparse:
-        raise NotImplementedError("embedding: scale_grad_by_freq/sparse 未实现（torch 默认 False）"
+    if sparse:
+        raise NotImplementedError("embedding: sparse 未实现（torch 默认 False）"
                                   + "。修法：保持默认，或改用 nn.Embedding")
+    if scale_grad_by_freq and getattr(w, "device", "cpu") == "cuda":
+        raise NotImplementedError("embedding: CUDA 的 scale_grad_by_freq 未实现"
+                                  + "。修法：先用 CPU 权重或保持默认 False")
     if isinstance(input, Tensor):
         idx = np.asarray(input.to_numpy() if input.device == "cuda" else input.data)
     else:
@@ -87,6 +90,10 @@ def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0,
             def bw(g, grads):
                 gg = np.asarray(g, np.float64).reshape(flat.size, wshape[1])
                 dx = np.zeros_like(wd)
+                if scale_grad_by_freq:
+                    # R168: torch —— 每个出现位置的 grad 先除以该 index 的出现次数（freq 含 padding 出现）
+                    freq = np.bincount(flat, minlength=vocab).astype(np.float64)
+                    gg = gg / freq[flat][:, None]
                 if pi is not None:
                     keep = flat != pi
                     np.add.at(dx, flat[keep], gg[keep])
