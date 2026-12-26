@@ -21,6 +21,7 @@ CUDA = pytest.mark.skipif(not _has_cuda(), reason="没有可用 CUDA 设备")
 
 X = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]], np.float32)
 IDX = np.array([[0, 2, 1], [1, 1, 0]], np.int64)
+IDX_ND = np.array([[0, 2, 1], [2, 0, 1]], np.int64)   # no duplicate targets (reduce=None deterministic)
 SRC = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], np.float32)
 W = np.array([[0.3, -0.7, 1.1], [2.0, 0.5, -1.5]], np.float32)
 
@@ -48,10 +49,10 @@ def test_cuda_scatter_none_and_add():
     # reduce=None (overwrite)
     x = T.tensor(X.copy(), requires_grad=True).cuda()
     s = T.tensor(SRC.copy(), requires_grad=True).cuda()
-    out = T.scatter(x, 1, IDX, s)
+    out = T.scatter(x, 1, IDX_ND, s)
     tx = torch.tensor(X, requires_grad=True, device="cuda")
     ts = torch.tensor(SRC, requires_grad=True, device="cuda")
-    tout = torch.scatter(tx, 1, torch.tensor(IDX, device="cuda"), ts)
+    tout = torch.scatter(tx, 1, torch.tensor(IDX_ND, device="cuda"), ts)
     np.testing.assert_allclose(out.to_numpy(), tout.detach().cpu().numpy())
     (out * T.tensor(W).cuda()).sum().backward()
     (tout * torch.from_numpy(W).cuda()).sum().backward()
@@ -79,8 +80,8 @@ def test_cuda_index_put_values_and_grad():
         out = T.index_put(x, (rows, cols), T.tensor(vals.copy()).cuda(), accumulate=accumulate)
         assert out.device == "cuda"
         tx = torch.tensor(X, requires_grad=True, device="cuda")
-        tout = torch.index_put(tx, (torch.from_numpy(rows), torch.from_numpy(cols)),
-                               torch.from_numpy(vals), accumulate=accumulate)
+        tout = torch.index_put(tx, (torch.from_numpy(rows).cuda(), torch.from_numpy(cols).cuda()),
+                               torch.from_numpy(vals).cuda(), accumulate=accumulate)
         np.testing.assert_allclose(out.to_numpy(), tout.detach().cpu().numpy())
         (out * T.tensor(W).cuda()).sum().backward()
         (tout * torch.from_numpy(W).cuda()).sum().backward()
