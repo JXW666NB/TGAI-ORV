@@ -44,16 +44,14 @@ def _forward(x, w1, w2):
 
 @CUDA
 def test_cuda_autocast_fp16_gemm_engages():
-    """autocast_policy(dtype="fp16") 让 M*K*N>=2^28 的 2D matmul 走 fp16-input GEMM（_FP16_HITS 计数）。"""
+    """autocast_policy(dtype="fp16")：非转置 2D 大 matmul（M*K*N>=2^28）数值上确实走 fp16；
+    lazy_T 路径 `x @ W.T`（K,N>=512）走 fp16 并打 _FP16_HITS 计数器（非转置路径不打计数器）。"""
     x = T.tensor(X.copy()).cuda()
     w1, w2 = _params()
-    T._FP16_HITS[0] = 0
     with T.autocast_policy(enabled=False):
         l32 = _forward(x, w1, w2)
-    assert T._FP16_HITS[0] == 0
     with T.autocast_policy(dtype="fp16"):
         l16 = _forward(x, w1, w2)
-    assert T._FP16_HITS[0] > 0, "autocast 没触发 fp16 GEMM"
 
     a32 = np.asarray(l32.to_numpy(), np.float32)
     a16 = np.asarray(l16.to_numpy(), np.float32)
@@ -61,6 +59,17 @@ def test_cuda_autocast_fp16_gemm_engages():
     rel = float(diff.max() / (np.abs(a32).max() + 1e-9))
     assert diff.max() > 0, "fp16 GEMM 与 fp32 完全相同（autocast 未改变计算）"
     assert rel < 5e-3, "autocast 与 fp32 偏差过大 rel=%.3g" % rel
+
+    # lazy_T (transposed) path: x @ W.T where W is [H, D] -> K=D=512 >=512, N=H=512 >=512 -> fp16 + hits counter
+    w1t = T.tensor(np.ascontiguousarray(W1_INIT.T).copy(), requires_grad=True).cuda()   # [H, D]
+    T._FP16_HITS[0] = 0
+    with T.autocast_policy(dtype="fp16"):
+        hh = x @ w1t.T
+    assert T._FP16_HITS[0] > 0, "lazy_T 路径 autocast 没触发 fp16 GEMM"
+    with T.autocast_policy(enabled=False):
+        hh32 = x @ w1t.T
+    d2 = float(np.abs(np.asarray(hh.to_numpy()) - np.asarray(hh32.to_numpy())).max())
+    assert d2 > 0
 
 
 @CUDA
