@@ -47,3 +47,11 @@
 - `D:\orv_r133\_r185_gdump_pyt\{g.step0,g.step1}`（1090）
 - `D:\orv_r133\_r185_pytinit_params\`（1091 npy）、`_r185_orv_sameinit\`、`_r185_pyt_sameinit\`
 - 本机：`_r52_5090/r185_cmp_small.py`（比较脚本，V100 上运行过）
+
+
+## 补：V100 全量 1328 分片的数据顺序已验证一致（本轮）
+
+`PackedCorpus(paths, seq=1024, seed=42).take(4)` vs PyT `PackedDataset(D, seed=42).order(0)[:4]` → `get_batch`：
+**ids 4096/4096 全等、labels 全等、seg 全等（0 mismatch）**（`r186_data_order_check.py`，V100 实跑 34.5s）。
+→ 上面的 step0 2e-5 CE 差**不是**数据顺序造成的，而是 V100 上浮点路径（cuBLAS/归约顺序）差；且它没有放大（step1 gnorm −1.3e-5）。
+- 注：`expand_data_paths(specs)` 吃的是 **list**（传字符串会被按字符拆开 → 去 glob 出 system32 的 .bin → 报 `--bin-dtype` 错），脚本里要写 `[D]`。
