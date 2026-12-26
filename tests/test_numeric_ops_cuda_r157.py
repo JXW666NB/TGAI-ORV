@@ -30,11 +30,12 @@ def test_cuda_nan_to_num_and_predicates():
     t = T.tensor(a.copy(), requires_grad=True).cuda()
     y = T.nan_to_num(t)
     assert y.device == "cuda"
-    ty = torch.nan_to_num(torch.tensor(a, requires_grad=True, device="cuda"))
+    tx = torch.tensor(a, requires_grad=True, device="cuda")
+    ty = torch.nan_to_num(tx)
     np.testing.assert_allclose(y.to_numpy(), ty.detach().cpu().numpy())
     (y * 2.0).sum().backward()
     (ty * 2.0).sum().backward()
-    np.testing.assert_allclose(t.grad.to_numpy(), ty.grad.cpu().numpy(), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(t.grad.to_numpy(), tx.grad.cpu().numpy(), rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(t.grad.to_numpy(),
                                np.where(np.isfinite(a), 2.0, 0.0).astype(np.float32), rtol=1e-5, atol=1e-6)
     x = T.tensor(np.array([[1.0, np.nan, np.inf, -np.inf]], np.float32)).cuda()
