@@ -756,7 +756,8 @@ class Tensor:
             return
         if dev != "cuda":
             raise ValueError("Tensor device 只接受 cpu/cuda，收到 %r" % (dev,) + "。修法：这是驱动/内核级失败；把完整错误、GPU 型号与驱动版本一起反馈（TG_DEBUG=1 可出更多日志）")
-        arr = np.ascontiguousarray(np.asarray(data, dtype=np.float32))
+        _arr = np.asarray(data, dtype=np.float32)
+        arr = _arr if _arr.ndim == 0 else np.ascontiguousarray(_arr)   # R139: 0-d 不升成 (1,)
         self.data = None
         self._gpu = _cuda().h2d(arr)
 

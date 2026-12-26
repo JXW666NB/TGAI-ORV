@@ -7103,7 +7103,10 @@ class CudaRuntime:
 
     def h2d(self, arr, dtype=np.float32, cache_slot=None):
         """异步 H2D。cache_slot 命中时复用上一份设备缓冲，避免每步重传小索引。"""
-        src = np.ascontiguousarray(np.asarray(arr), dtype=dtype)
+        # R139: np.ascontiguousarray 会把 0-d 提升成 shape (1,)（numpy 语义）→ 0 维张量 .cuda() 变 (1,)。
+        # 0-d 本来就不需要「连续化」，原样保留 0-d。
+        _raw = np.asarray(arr, dtype=dtype)
+        src = _raw if _raw.ndim == 0 else np.ascontiguousarray(_raw)
         if cache_slot:
             key = (src.shape, src.dtype.str, src.tobytes())
             hit = self._h2d_cache.get(cache_slot)
