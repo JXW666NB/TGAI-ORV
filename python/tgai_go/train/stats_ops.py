@@ -536,6 +536,24 @@ def median(input, dim=None, keepdim=False):
     return kthvalue(t, k, dim=d, keepdim=keepdim)
 
 
+def _nanmedian_dim_np(a, d, keepdim):
+    """R167: numpy nanmedian along dim → (values, indices)（lower median；NaN 忽略；全 NaN → nan, idx 0）。"""
+    am = np.moveaxis(a, d, -1)
+    valid = ~np.isnan(am)
+    key = np.where(valid, am, np.inf)
+    order = np.argsort(key, axis=-1, kind="stable")
+    cnt = valid.sum(axis=-1)
+    kk = np.maximum((cnt - 1) // 2, 0)
+    idx = np.take_along_axis(order, kk[..., None], axis=-1)[..., 0]
+    vals = np.take_along_axis(am, idx[..., None], axis=-1)[..., 0]
+    vals = np.where(cnt > 0, vals, np.nan).astype(np.float32)
+    idx = np.where(cnt > 0, idx, 0).astype(np.int64)
+    if keepdim:
+        vals = np.expand_dims(vals, d)
+        idx = np.expand_dims(idx, d)
+    return vals, idx
+
+
 def _nanmedian_cuda(t):
     """R162: CUDA nanmedian(dim=None) host-fallback —— numpy nanmedian 值 + 同 CPU 的 grad 约定（首个中位数位置）。"""
     from . import _cuda as _cuda_fn, _acc
@@ -604,8 +622,28 @@ def nanmedian(input, dim=None, keepdim=False):
                 _acc(grads, t, dx.reshape(a.shape))
             y._backward = bw
         return y
-    raise NotImplementedError("nanmedian(dim=...) 尚未实现"
-                              + "。修法：用 dim=None 或在调用方自行处理 NaN")
+    # R167: dim 指定 → (values, indices) namedtuple（忽略 NaN；lower median；全 NaN → nan, idx 0）
+    d = _norm_dim(dim, a.ndim, "dim")
+    vals, idx = _nanmedian_dim_np(a, d, bool(keepdim))
+    need = bool(isinstance(t, Tensor) and getattr(t, "requires_grad", False))
+    from collections import namedtuple
+    _NanmedianResult = namedtuple("NanmedianResult", ["values", "indices"])
+    vt = np.ascontiguousarray(vals) if vals.ndim > 0 else vals
+    y = Tensor(vt, requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g, np.float32)
+            idx_b = idx
+            if keepdim:
+                gg = np.squeeze(gg, axis=d)
+                idx_b = np.squeeze(idx, axis=d)
+            dx = np.zeros_like(a, dtype=np.float32)
+            dxm = np.moveaxis(dx, d, -1)
+            np.put_along_axis(dxm, idx_b[..., None], gg[..., None].astype(np.float32), axis=-1)
+            _acc(grads, t, np.moveaxis(dxm, -1, d).astype(np.float32))
+        y._backward = bw
+    it = np.ascontiguousarray(idx) if idx.ndim > 0 else idx
+    return _NanmedianResult(y, Tensor(it, dtype="int64"))
 
 
 def _quantile_np(a, q, d=None, keepdim=False):
