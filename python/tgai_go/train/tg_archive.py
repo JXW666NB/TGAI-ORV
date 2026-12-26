@@ -275,7 +275,7 @@ def _archive_section(path):
     return r
 
 
-def tg_save(path, obj, *, allow_objects=None, metadata=None):
+def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None):
     """Save an object into a `.TG` TG4 container (dual-mode general serialization).
 
     * ``allow_objects=None`` (default): pure tensor/primitive object trees go to
@@ -287,6 +287,10 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None):
 
     The resulting file is still a TG4 container: old TG4 readers ignore the new
     sections; TGAI GO model loading must only use ``weights_only=True`` paths.
+
+    ``optimizer=``: optional optimizer state (dict of arrays/scalars, safe OBJ
+    encoded) written into the ``SEC_OPT`` section of the same file.  Read it
+    back with ``tg_load(path, with_optimizer=True) -> (obj, opt_state)``.
     """
     if allow_objects is not None and not isinstance(allow_objects, bool):
         raise TypeError("allow_objects must be True/False/None")
@@ -317,7 +321,21 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None):
             arc = {"kind": "tg_archive", "schema": 1, "mode": "safe",
                    "requires_objects": False, "kind_hint": _kind_of(obj), "metadata": meta}
             extras = [(tg4.SEC_OBJ, payload)]
-    tg4.write_tg4_stream(path, iter(()), _PLACEHOLDER_CFG, arc=arc, extra_sections=extras)
+    opt_payload = None
+    if optimizer is not None:
+        try:
+            _m2, _b2 = _encode_safe(optimizer)
+        except TypeError as exc:
+            raise TypeError("tg_save(optimizer=...) 需为 safe 可编码对象"
+                            "（dict/ndarray/标量…）：%s" % (exc,))
+        _js2 = json.dumps(_m2, ensure_ascii=False).encode("utf-8")
+        if len(_js2) > _MAX_MANIFEST_BYTES:
+            raise ValueError("optimizer manifest 过大：%d > 上限 %d"
+                             % (len(_js2), _MAX_MANIFEST_BYTES))
+        opt_payload = _OBJ_MAGIC + _HDR.pack(len(_js2)) + _js2 + _b2
+        arc["has_optimizer"] = True
+    tg4.write_tg4_stream(path, iter(()), _PLACEHOLDER_CFG, arc=arc,
+                         extra_sections=extras, opt=opt_payload)
     return path
 
 
@@ -338,6 +356,7 @@ def tg_inspect(path):
                                       or arc.get("requires_objects", False)),
             "has_obj": bool(r.has_section(tg4.SEC_OBJ)),
             "has_pickle": bool(r.has_section(tg4.SEC_PICKLE)),
+            "has_optimizer": bool(r.has_section(tg4.SEC_OPT)),
             "kind_hint": arc.get("kind_hint") or arc.get("kind"),
             "metadata": arc.get("metadata", {}),
             "n_tensors": len(r.names()),
@@ -376,7 +395,8 @@ def _apply_map_location(obj, map_location):
     return mv(obj)
 
 
-def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None):
+def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None,
+            with_optimizer=False):
     """Load an object saved by :func:`tg_save`.
 
     Security: a container with ``SEC_PICKLE`` is **never unpickled** unless the
@@ -386,6 +406,7 @@ def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None):
     if allow_objects:
         weights_only = False
     r = tg4.TG4(path)
+    opt_payload = None
     try:
         arc = r.json_section(tg4.SEC_ARC) or {}
         if r.has_section(tg4.SEC_PICKLE):
@@ -403,9 +424,70 @@ def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None):
                 raise TGArchiveError("TG archive 缺 OBJ/PKL section")
             raise TGArchiveError("这是普通 TGModel/TG4 模型容器，不是 tg_save 对象归档；"
                                  "请用 tg4.TG4 / checkpoints.load_tg 读权重")
+        if with_optimizer and r.has_section(tg4.SEC_OPT):
+            opt_payload = r.raw_section(tg4.SEC_OPT)
     finally:
         r.close()
-    return _apply_map_location(obj, map_location)
+    obj = _apply_map_location(obj, map_location)
+    if not with_optimizer:
+        return obj
+    if opt_payload is None:
+        return obj, None
+    if opt_payload.startswith(_OBJ_MAGIC):
+        opt_obj = _decode_safe(opt_payload)[0]
+    else:
+        opt_obj = json.loads(opt_payload.decode("utf-8"))
+    return obj, _apply_map_location(opt_obj, map_location)
+
+
+_MODEL_FORMAT = "orv_model/1"
+
+
+def tg_save_model(path, module, *, config=None, metadata=None):
+    """Save an ORV nn.Module as a **safe** .TG model archive.
+
+    Stores ``{"format": "orv_model/1", "class", "config", "state_dict"}``
+    (state_dict is numpy arrays, no pickle).  Reload with
+    ``tg_load_model(path, model=fresh_model)`` or get the dict back.
+    For a pickled whole-object roundtrip (torch.save(model) style) use
+    ``tg_save(path, module)`` — it auto-falls back to PKL and loads with
+    ``tg_load(path, allow_objects=True)``.
+    """
+    if not hasattr(module, "state_dict"):
+        raise TypeError("tg_save_model 需要带 state_dict() 的模块对象")
+    sd = {str(k): np.asarray(v) for k, v in module.state_dict().items()}
+    cls = type(module)
+    obj = {"format": _MODEL_FORMAT,
+           "class": "%s.%s" % (cls.__module__, cls.__qualname__),
+           "config": config,
+           "state_dict": sd}
+    meta = {"format": _MODEL_FORMAT, "n_params": len(sd)}
+    if metadata:
+        meta.update(dict(metadata))
+    tg_save(path, obj, metadata=meta)
+    return path
+
+
+def tg_load_model(path, *, model=None, strict=True, map_location=None):
+    """Load a model archive written by `tg_save_model`.
+
+    ``model=None`` -> returns the dict (``class`` / ``config`` / ``state_dict``).
+    ``model=<ORV Module>`` -> loads the state dict into it and returns it.
+    """
+    obj = tg_load(path, map_location=map_location)
+    if not isinstance(obj, dict) or obj.get("format") != _MODEL_FORMAT:
+        raise TGArchiveError("不是 tg_save_model 的 model archive（format=%r）"
+                             % (obj.get("format") if isinstance(obj, dict)
+                                else type(obj).__name__,))
+    if model is None:
+        return obj
+    sd = obj["state_dict"]
+    if strict:
+        model.load_state_dict(sd)
+    else:
+        cur = model.state_dict()
+        model.load_state_dict({k: sd[k] for k in cur if k in sd})
+    return model
 
 
 # --------------------------------------------------------------------------

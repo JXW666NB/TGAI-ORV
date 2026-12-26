@@ -195,7 +195,8 @@ def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_has
     if train is not None:
         payloads.append((SEC_TRAIN, json.dumps(train, ensure_ascii=False).encode("utf-8")))
     if opt is not None:
-        payloads.append((SEC_OPT, json.dumps(opt, ensure_ascii=False).encode("utf-8")))
+        payloads.append((SEC_OPT, bytes(opt) if isinstance(opt, (bytes, bytearray))
+                         else json.dumps(opt, ensure_ascii=False).encode("utf-8")))
     if per_tensor_hash:
         hb = bytearray()
         for n, res in ent_meta:
@@ -367,7 +368,8 @@ def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=Fal
         if train is not None:
             payloads.append((SEC_TRAIN, json.dumps(train, ensure_ascii=False).encode("utf-8")))
         if opt is not None:
-            payloads.append((SEC_OPT, json.dumps(opt, ensure_ascii=False).encode("utf-8")))
+            payloads.append((SEC_OPT, bytes(opt) if isinstance(opt, (bytes, bytearray))
+                             else json.dumps(opt, ensure_ascii=False).encode("utf-8")))
         if per_tensor_hash:
             payloads.append((SEC_HASH, b"".join(hashes[m["name"]] for m in meta)))
         if extra_sections:
