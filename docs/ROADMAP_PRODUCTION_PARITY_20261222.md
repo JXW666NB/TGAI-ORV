@@ -164,6 +164,7 @@
 - **R174 本地全量回归**：1809 passed / 228 skipped / 24 failed（同基线，+36 passed）；V100 待补队列 5 项。
 - **R176 进展（pooling ceil_mode）**：MaxPool/AvgPool ceil_mode=True（ceil 尺寸+裁窗+inpad 分母）；值+grad 对拍 torch；本地 40 passed。
 - **R177 进展（BatchNorm reset_running_stats）**：torch 同名方法；本地 20 passed。
+- **R179 进展（V100 验证 + 2 个 bug 修复）**：pending 5 项全部 V100 通过；修 nanmedian lower-median 与 isclose inf 语义；全量 -k cuda 164 passed / 1 skipped。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

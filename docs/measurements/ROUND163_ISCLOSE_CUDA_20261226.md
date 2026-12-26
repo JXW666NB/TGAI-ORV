@@ -1,5 +1,7 @@
 # R163 — `elementwise_math.isclose` CUDA host-fallback（`allclose` 随之可用）
 
+> **R179 更新（V100 已验证）**：配额恢复后 V100 已跑通；本文件中的 pending / 429 说明为历史。结果与修复见 `ROUND179_V100_VERIFY_AND_FIXES_20261226.md`。
+
 > R162 之后的 CUDA gap 静态盘点：elementwise_math 的 erf/erfc/sigmoid/gelu_exact 已有 `_cuda_unary` 内核路径；
 > shape_view 的 diag/diag_embed 已有 R109 CUDA 内核；剩下的显式 host-only 是 `isclose` / `allclose`。
 

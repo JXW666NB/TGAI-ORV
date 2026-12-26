@@ -1,5 +1,7 @@
 # R162 — `stats_ops.nanmedian(dim=None)` CUDA host-fallback
 
+> **R179 更新（V100 已验证）**：配额恢复后 V100 已跑通；本文件中的 pending / 429 说明为历史。结果与修复见 `ROUND179_V100_VERIFY_AND_FIXES_20261226.md`。
+
 > V100 探针（R161 后）：`nanmedian`（dim=None 与 dim=1）→ NotImplementedError；`logical_not` 的 CUDA 路径其实早就存在
 > （探针传的是 `x > 0` 的 numpy bool 数组 → 走 CPU；`stats_ops.gt(x,0.0)` 得到 CUDA bool Tensor 再 logical_not 是 CUDA 的），
 > `zeros_like/ones_like/full_like/empty_like` 在 CUDA 输入下也返回 CUDA — 这三个不需要改。
