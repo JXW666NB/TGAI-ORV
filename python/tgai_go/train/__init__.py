@@ -3085,7 +3085,47 @@ def topk(input, k, dim=-1, largest=True, sorted=True):
     """近似：并列时名次跟 numpy.argpartition，不保证和 PyTorch 的稳定排序一致。"""
     t = _as_tensor(input)
     if getattr(t, "device", "cpu") == "cuda":
-        raise NotImplementedError("CUDA topk 尚未实现" + "。修法：看 docs/OP_COVERAGE.md 的支持矩阵；或用已有算子组合实现（ops_plugin.register）")
+        # R153: CUDA host-fallback —— 与 CPU 同一套 numpy argpartition 逻辑；values 可微（scatter 回）
+        rt = _cuda()
+        k = int(k)
+        axis = int(dim)
+        if axis < 0:
+            axis += t.ndim
+        n = int(t.shape[axis])
+        if k < 0 or k > n:
+            raise ValueError("topk 的 k=%d 超出维度长度 %d" % (k, n) + "。修法：检查上面给出的形状：左边最后一维要等于右边倒数第二维；需要广播时先 reshape")
+        data = np.asarray(t.to_numpy(), np.float32)
+        if k == 0:
+            shape = list(data.shape)
+            shape[axis] = 0
+            idx = np.zeros(shape, dtype=np.int64)
+            values = np.zeros(shape, dtype=np.float32)
+        else:
+            if largest:
+                part = np.argpartition(data, n - k, axis=axis)
+                idx = np.take(part, np.arange(n - k, n), axis=axis)
+            else:
+                part = np.argpartition(data, k - 1, axis=axis)
+                idx = np.take(part, np.arange(0, k), axis=axis)
+            values = np.take_along_axis(data, idx, axis=axis)
+            if sorted:
+                key = -values if largest else values
+                order = np.argsort(key, axis=axis)
+                idx = np.take_along_axis(idx, order, axis=axis)
+                values = np.take_along_axis(values, order, axis=axis)
+        saved_idx = np.array(idx, dtype=np.int64, copy=True)
+        it = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(saved_idx.astype(np.float32))),
+                              dtype=_wrap_dtype(np.dtype("int64")))
+        vt = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(np.asarray(values, np.float32))),
+                              requires_grad=t.requires_grad, _parents=(t,))
+        if t.requires_grad:
+            def bw(g, grads):
+                full = np.zeros(data.shape, dtype=np.float32)
+                if k:
+                    np.put_along_axis(full, saved_idx, np.asarray(g.to_numpy(), dtype=np.float32), axis=axis)
+                _acc(grads, t, rt.h2d(np.ascontiguousarray(full)))
+            vt._backward = bw
+        return vt, it
     k = int(k)
     axis = int(dim)
     if axis < 0:

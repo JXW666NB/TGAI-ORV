@@ -270,14 +270,42 @@ def _argsort_index(a, d, descending, stable):
 
 def argsort(input, dim=-1, descending=False, stable=False):
     """torch.argsort 语义（返回 int64 索引张量；不可微，沿 dim 排序；NaN 排在最后）。"""
+    if isinstance(input, Tensor) and _is_cuda(input):
+        a = np.asarray(input.to_numpy())                       # R153 host fallback
+        d = _norm_dim(dim, a.ndim, "dim")
+        return _cuda_int64_result(_argsort_index(a, d, descending, stable))
     a = _as_np(input)
     d = _norm_dim(dim, a.ndim, "dim")
     return _argsort_index(a, d, descending, stable)
 
 
+def _sort_cuda(t, dim, descending, stable):
+    """R153: CUDA sort —— numpy 排序 + CUDA values/indices；values 梯度按 order scatter 回。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy())
+    d = _norm_dim(dim, a.ndim, "dim")
+    idx_cpu = _argsort_index(a, d, descending, stable)
+    order = np.asarray(idx_cpu.to_numpy(), np.int64)
+    vals = np.take_along_axis(a, order, axis=d)
+    need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(vals.astype(np.float32))),
+                           requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float32)
+            dx = np.zeros(a.shape, np.float32)
+            np.put_along_axis(dx, order, gg, axis=d)
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx)))
+        out._backward = bw
+    return out, _cuda_int64_result(idx_cpu)
+
+
 def sort(input, dim=-1, descending=False, stable=False):
     """torch.sort 语义：返回 (values Tensor, indices int64 Tensor)；values 可微。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _sort_cuda(t, dim, descending, stable)
     a = _as_np(t)
     d = _norm_dim(dim, a.ndim, "dim")
     idx = _argsort_index(a, d, descending, stable)
