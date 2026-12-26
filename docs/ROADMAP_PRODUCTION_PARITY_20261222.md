@@ -129,6 +129,7 @@
 - **R139 进展（0-d CUDA shape + AMP e2e）**：修 `ascontiguousarray` 把 0-d CUDA 张量升成 (1,)（CE 返回标量、`.cuda()` 形状 ()）；V100 autocast fp16 GEMM + GradScaler + AdamW 端到端 3 步（overflow skip/backoff、state_dict tg 往返回归）；V100 6 passed；回退基线确认全量无回归（24 failed 同列表）。
 - **R140 进展（AMP 速度/显存测量）**：默认 ORV 4.18 ms vs torch 0.67；默认 CE 是瓶颈（1.57ms）；TG_CE_FAST=1 → ORV 1.15–1.24，autocast 1.05–1.10×；autocast 不省显存（21.5 vs 19.0 MiB）。
 - **R141 进展（CUDA conv autocast）**：修 CUDA conv2d padding 的 mask 设备 bug；CUDA conv 消费 autocast policy（fp16/bf16 操作数舍入 + STE）；V100 10 passed（4 新 + 6 CPU）。
+- **R142 进展（activation CUDA + 梯度别名 bug）**：activation_extra 10 函数 CUDA 化；修 CPU+CUDA xlogy/xlog1py 梯度；修 `_acc` in-place 累加导致的共享梯度缓冲别名（a+b+|a−b| 梯度错）→ 改 out-of-place。V100 16 passed / 全 CUDA 71 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
