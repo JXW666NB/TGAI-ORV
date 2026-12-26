@@ -38,6 +38,32 @@
   loss rel ~3.4e-5 → 与 ORV amp 的扰动幅度（+0.85%/2.3%/1.7%，loss 2.5e-5–6.6e-5）**同量级**；
   **AMP 质量差异目前看属正常 fp16 舍入级**，但需更长程（10 步）loss 轨迹确认。
 
+## `--amp both`（gemm+mlp）没有额外收益
+
+| | step0 | step1 | step2 | mean | loss 轨迹 | gnorm |
+|---|---:|---:|---:|---:|---|---|
+| amp gemm | 70.631 | 70.841 | 71.396 | 70.96 | 11.700650/11.702381/11.697658 | 0.827/0.853/0.850 |
+| amp both | 70.782 | 71.307 | 71.606 | 71.23 | 11.700650/11.702442/11.697742 | 0.827/0.842/0.829 |
+
+→ 与 gemm 同速（差 0.3s≈噪声），loss 第 1/2 步略不同（~2e-5 rel）。**结论：用 `--amp gemm` 即可；`--amp both` 不必开。**
+
+## 阶段拆解（`TG_DP_TIMING=1`，amp gemm 1-step，`_r182_orv_amp_gemm_timing`）
+
+`[phase] fwd=15.9548s bwd=52.3676s opt=2.2366s total=70.6736s rest=0.1147s`
+
+| 阶段 | ORV fp32 (R51) | ORV amp gemm | 变化 |
+|---|---:|---:|---:|
+| fwd | 24.53s | **15.95s** | 1.54× 快 |
+| bwd | 67.82s | **52.37s** | 1.30× 快 |
+| opt | 2.27s | **2.24s** | 持平 |
+| total | 94.7s | **70.67s** | 1.34× |
+
+- 与 PyT amp16 (57.21s) 的 13.5s 差距：主要在 bwd（52.37s = 74% 的总时间，含 grad-ckpt 重算）。
+  PyT 日志的 fwd_ms=1.1s / opt_ms=1.2s 是其 Trainer 自己的口径（非完整 fwd），不可直接比 — 需要读 PyT 源码确认其计时定义，
+  或在 PyT 侧按同一口径（整 fwd / bwd / opt）插桩，才能说差距在哪个阶段。
+- 观察：bwd 52.37s ≈ fwd 15.95s × 3.3 → grad_ckpt 重算 + backward 的占比很高；下一步可看 checkpoint 重算是否有明显冗余
+  （如重算缓存 QKV/QK-norm/RoPE 的加速点）。
+
 ## 证据（V100）
 - `D:\orv_r133\_r180_orv_amp_gemm\{run.log, result.json, train_log.jsonl}` — losses [11.70064992, 11.70238117, 11.69765755]
 - `D:\orv_r133\_r180_pyt_amp16\{run.log, _history.json}` — step_sec 60.596/55.682/55.354，peak 25.93GB
