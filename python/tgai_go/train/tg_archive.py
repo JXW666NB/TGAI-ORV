@@ -23,6 +23,7 @@ This module is a first implementation of the design in
 ``docs/TG_DUAL_MODE_GENERAL_OBJECT_20261222.md``.  It does not convert models to
 HF/GGUF (separate work) and does not yet migrate ``ckpt.save_checkpoint``.
 """
+import io
 import json
 import os
 import pickle
@@ -377,4 +378,84 @@ def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None):
         r.close()
     if map_location not in (None, "cpu", "cpu:0"):
         raise NotImplementedError("tg_load map_location 目前只支持 None/'cpu'（数组 saved on CPU）")
+    return obj
+
+
+# --------------------------------------------------------------------------
+# Checkpoint-directory archive: one .TG file for a whole V3-style ckpt dir
+# --------------------------------------------------------------------------
+# V3 `v3_pretrain.save_run` writes a directory: params/*.npy + opt/** + json.
+# The helpers below pack that directory into ONE `.TG` (safe OBJ, no pickle) so
+# a checkpoint can be copied/locked as a single file (like a single `.pt`),
+# and unpack it back to an equivalent directory.
+_CKPT_FORMAT = "orv_checkpoint_dir/1"
+
+
+def tg_pack_checkpoint(path, ckpt_dir, *, metadata=None):
+    """Pack a V3-style checkpoint directory into ONE `.TG` (safe OBJ, no pickle).
+
+    * ``*.npy``   -> decoded as ndarray and stored natively by the safe codec
+    * ``*.json``  -> parsed to plain Python objects (so tg_load is inspectable)
+    * everything else (``t.txt``, ``dtype.txt``, raw blobs) -> stored as bytes
+
+    Returns ``path``.  ``tg_unpack_checkpoint`` restores an equivalent directory.
+    """
+    root = os.path.abspath(ckpt_dir)
+    if not os.path.isdir(root):
+        raise TGArchiveError("tg_pack_checkpoint: 不是目录 %r" % (ckpt_dir,))
+    arrays, jsons, blobs = {}, {}, {}
+    for dp, _dn, fns in os.walk(root):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
+            with open(p, "rb") as f:
+                raw = f.read()
+            if fn.endswith(".npy"):
+                arrays[rel] = np.load(io.BytesIO(raw), allow_pickle=False)
+            elif fn.endswith(".json"):
+                try:
+                    jsons[rel] = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    blobs[rel] = raw
+            else:
+                blobs[rel] = raw
+    obj = {"format": _CKPT_FORMAT, "arrays": arrays, "json": jsons, "blobs": blobs}
+    meta = {"format": _CKPT_FORMAT, "n_arrays": len(arrays),
+            "n_json": len(jsons), "n_blobs": len(blobs),
+            "n_files": len(arrays) + len(jsons) + len(blobs)}
+    if metadata:
+        meta.update(dict(metadata))
+    tg_save(path, obj, metadata=meta)
+    return path
+
+
+def tg_load_checkpoint(path, out_dir=None):
+    """Load (and optionally materialize) a checkpoint packed by tg_pack_checkpoint.
+
+    Returns the decrypted dict: ``{"format", "arrays", "json", "blobs"}``.
+    If ``out_dir`` is given, writes an equivalent directory there.
+    """
+    obj = tg_load(path)
+    if not isinstance(obj, dict) or obj.get("format") != _CKPT_FORMAT:
+        raise TGArchiveError("不是 checkpoint archive（format=%r）"
+                             % (obj.get("format") if isinstance(obj, dict) else type(obj).__name__,))
+    if out_dir is not None:
+        root = os.path.abspath(out_dir)
+        os.makedirs(root, exist_ok=True)
+        for rel, arr in obj["arrays"].items():
+            p = os.path.join(root, rel)
+            if os.path.isabs(rel) or ".." in rel.split("/"):
+                raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            np.save(p, arr)
+        for rel, v in obj["json"].items():
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(v, f, ensure_ascii=False)
+        for rel, b in obj["blobs"].items():
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(b)
     return obj

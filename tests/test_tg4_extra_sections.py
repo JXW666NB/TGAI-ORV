@@ -77,3 +77,21 @@ def test_old_tg4_without_extra_still_reads(tmp_path):
         np.testing.assert_array_equal(r.get("w"), tensors["w"])
         assert not r.has_section(tg4.SEC_OBJ)
         assert not r.has_section(tg4.SEC_PICKLE)
+
+
+def test_write_tg4_opt_section(tmp_path):
+    """SEC_OPT: optimizer-state JSON section (design doc §2 id 6) via opt= on both writers."""
+    tensors = {"w": np.arange(4, dtype=np.float32)}
+    opt = {"kind": "optimizer", "class": "Muon", "state_keys": ["m", "v"], "step": 3}
+    p = str(tmp_path / "w.tg")
+    tg4.write_tg4(p, tensors, CFG, train={"step": 3}, opt=opt)
+    with tg4.TG4(p) as r:
+        assert r.json_section(tg4.SEC_OPT) == opt
+        assert r.json_section(tg4.SEC_TRAIN) == {"step": 3}
+        np.testing.assert_array_equal(r.get("w"), tensors["w"])
+    p = str(tmp_path / "s.tg")
+    tg4.write_tg4_stream(p, iter([("w", tensors["w"])]), CFG,
+                         train={"step": 3}, opt=opt)
+    with tg4.TG4(p) as r:
+        assert r.json_section(tg4.SEC_OPT) == opt
+        np.testing.assert_array_equal(r.get("w"), tensors["w"])

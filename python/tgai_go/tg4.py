@@ -167,7 +167,7 @@ def _dec(buf, dtype, shape):
 
 
 def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_hash=False,
-              extra_sections=None):
+              extra_sections=None, opt=None):
     """写 TG4。`tensors`: {name: ndarray}；`cfg`: 架构字段（见 _pack_header）。
 
     布局（确定性）：
@@ -194,6 +194,8 @@ def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_has
         payloads.append((SEC_ARC, json.dumps(arc, ensure_ascii=False).encode("utf-8")))
     if train is not None:
         payloads.append((SEC_TRAIN, json.dumps(train, ensure_ascii=False).encode("utf-8")))
+    if opt is not None:
+        payloads.append((SEC_OPT, json.dumps(opt, ensure_ascii=False).encode("utf-8")))
     if per_tensor_hash:
         hb = bytearray()
         for n, res in ent_meta:
@@ -322,7 +324,7 @@ class TG4(object):
         self.close()
 
 def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=False,
-                     tok=None, extra_sections=None):
+                     tok=None, extra_sections=None, opt=None):
     """**流式**写 TG4：items 是 (name, ndarray) 的迭代器，写一个释放一个。
 
     为什么需要：3B 模型 983 个张量合计 fp32 约 12 GB，而 write_tg4 要求全部同时在内存
@@ -364,6 +366,8 @@ def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=Fal
             payloads.append((SEC_ARC, json.dumps(arc, ensure_ascii=False).encode("utf-8")))
         if train is not None:
             payloads.append((SEC_TRAIN, json.dumps(train, ensure_ascii=False).encode("utf-8")))
+        if opt is not None:
+            payloads.append((SEC_OPT, json.dumps(opt, ensure_ascii=False).encode("utf-8")))
         if per_tensor_hash:
             payloads.append((SEC_HASH, b"".join(hashes[m["name"]] for m in meta)))
         if extra_sections:
