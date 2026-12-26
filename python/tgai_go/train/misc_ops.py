@@ -133,6 +133,16 @@ def trace(input):
 def argwhere(input):
     """torch.argwhere(input)：非零元素坐标 [N, ndim]（int64）。"""
     x = _as_tensor(input)
+    if getattr(x, "device", "cpu") == "cuda":
+        # R147: CUDA —— numpy argwhere → int64 索引；索引经 fp32 h2d 传输（<=2^24 精确）
+        from . import _cuda as _cuda_fn, _wrap_dtype
+        rt = _cuda_fn()
+        a = np.asarray(x.to_numpy())
+        idx = np.argwhere(a != 0).astype(np.int64)
+        if idx.size == 0:
+            idx = np.zeros((0, a.ndim), np.int64)
+        buf = rt.h2d(np.ascontiguousarray(idx.astype(np.float32)))
+        return Tensor._from_gpu(buf, dtype=_wrap_dtype(np.dtype("int64")))
     a = _np(x)
     idx = np.argwhere(a != 0).astype(np.int64)
     if idx.size == 0:
@@ -156,6 +166,13 @@ def clip(input, min=None, max=None):
 def signbit(input):
     """torch.signbit(input)：符号位（bool Tensor；-0.0 → True）。"""
     x = _as_tensor(input)
+    if getattr(x, "device", "cpu") == "cuda":
+        # R147: CUDA —— numpy signbit（含 -0.0）→ float 0/1 h2d → CUDA bool Tensor
+        from . import _cuda as _cuda_fn
+        from .stats_ops import _bool_cuda_tensor
+        rt = _cuda_fn()
+        sb = np.signbit(np.asarray(x.to_numpy(), np.float32))
+        return _bool_cuda_tensor(rt.h2d(np.ascontiguousarray(sb.astype(np.float32))))
     a = _np(x)
     return Tensor(np.signbit(a), dtype="bool")
 

@@ -28,7 +28,7 @@ def test_cuda_misc_ops_guards():
     x = T.tensor(np.array([[1.0, 2.0], [3.0, 4.0]], np.float32)).cuda()
     cases = [
         # R145: trace / block_diag / trapezoid 已 CUDA 化（见 test_misc_ops_cuda_r145.py）
-        ("signbit", lambda: T.signbit(x)),
+        # R147: signbit / argwhere 已 CUDA 化（见 test_misc_ops_cuda_r147.py）
         ("lgamma", lambda: T.lgamma(x)),
         ("digamma", lambda: T.digamma(x)),
         ("erfinv", lambda: T.erfinv(x * 0.2)),
@@ -37,7 +37,6 @@ def test_cuda_misc_ops_guards():
         ("histc", lambda: T.histc(x)),
         ("cummax", lambda: T.cummax(x, dim=1)),
         ("cummin", lambda: T.cummin(x, dim=1)),
-        ("argwhere", lambda: T.argwhere(x)),
     ]
     for nm, fn in cases:
         try:
