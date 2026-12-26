@@ -119,3 +119,23 @@ def test_cuda_reduction_none_shape_and_broadcast():
         np.testing.assert_allclose(_npv(vb), tv.detach().cpu().numpy(), rtol=1e-6, atol=1e-6)
     except Exception as e:  # ORV CUDA broadcast add may be unimplemented — report clearly, do not hide
         pytest.skip("CUDA broadcast in ORV arithmetic not available: %s" % str(e)[:120])
+
+@CUDA
+def test_cuda_guards_for_host_numpy_losses():
+    """nll_loss/kl_div/bce/bce_with_logits/normalize/one_hot 还是 numpy-host 实现：CUDA 输入要明确报错，
+    不能静默返回 CPU 张量（device drop）。"""
+    x = T.tensor(A.copy()).cuda()
+    idx = T.tensor(np.array([0, 1], np.int64), dtype="int64").cuda()
+    cases = [("nll_loss", lambda: T.nll_loss(x, idx)),
+             ("kl_div", lambda: T.kl_div(x, x)),
+             ("binary_cross_entropy", lambda: T.binary_cross_entropy(x, x)),
+             ("binary_cross_entropy_with_logits", lambda: T.binary_cross_entropy_with_logits(x, x)),
+             ("normalize", lambda: T.normalize(x, dim=1)),
+             ("one_hot", lambda: T.one_hot(idx))]
+    for nm, fn in cases:
+        try:
+            y = fn()
+            raise AssertionError("%s: CUDA 输入应报 NotImplementedError，实际 device=%s"
+                                 % (nm, getattr(y, "device", "?")))
+        except NotImplementedError as e:
+            assert ("CUDA" in str(e)) or (nm in str(e))

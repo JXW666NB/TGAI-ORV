@@ -103,6 +103,16 @@ def _is_cuda(t):
     return getattr(t, "device", "cpu") == "cuda"
 
 
+def _cuda_guard(name, *tensors):
+    """CUDA 输入但目前是 host-numpy 实现的算子：明确报错（以前会静默返回 CPU 张量）。"""
+    for t in tensors:
+        if getattr(t, "device", "cpu") == "cuda":
+            raise NotImplementedError(
+                "%s: CUDA 输入尚未实现（当前为 numpy host 实现，以前会静默返回 CPU 张量）" % name
+                + "。修法：先 .cpu() 再算（仅值/日志），或改用 CUDA 可用的组合"
+                  "（如 T.log_softmax + T.cross_entropy；回归损失 mse/l1/smooth_l1/huber 已支持 CUDA）")
+
+
 def _elementwise_loss_cuda(a, b, kind, reduction, param=None):
     """CUDA 组合实现（tensor ops + autograd）。
 
@@ -189,6 +199,7 @@ def nll_loss(input, target, weight=None, ignore_index=-100, reduction="mean"):
     """torch.nn.functional.nll_loss: input 为 log-probs [N,C]（或 [C]），target 为类别；支持 ignore_index / weight."""
     a = _as_tensor(input)
     tgt = _as_tensor(target)
+    _cuda_guard("nll_loss", a, tgt)
     xa = _np(a).astype(np.float64)
     tg = np.asarray(_raw(tgt)).astype(np.int64).reshape(-1)
     if xa.ndim == 1:
@@ -243,6 +254,7 @@ def kl_div(input, target, reduction="mean", log_target=False):
     """torch.nn.functional.kl_div: target*log(target/input)（input 为 log-probs；或 log_target=True 时两者为 log-probs）."""
     a = _as_tensor(input)
     b = _as_tensor(target)
+    _cuda_guard("kl_div", a, b)
     xa = _np(a).astype(np.float64); xb = _np(b).astype(np.float64)
     if xa.shape != xb.shape:
         try:
@@ -295,6 +307,7 @@ def kl_div(input, target, reduction="mean", log_target=False):
 def binary_cross_entropy(input, target, weight=None, reduction="mean"):
     """torch.nn.functional.binary_cross_entropy: -(t log x + (1-t) log(1-x))；支持 weight."""
     a = _as_tensor(input); b = _as_tensor(target)
+    _cuda_guard("binary_cross_entropy", a, b)
     xa = _np(a).astype(np.float64); xb = _np(b).astype(np.float64)
     with np.errstate(all="ignore"):
         v = -(xb * np.log(xa) + (1.0 - xb) * np.log(1.0 - xa))
@@ -348,6 +361,7 @@ def binary_cross_entropy_with_logits(input, target, weight=None, reduction="mean
     pos_weight: 每元素乘子 lw = 1 + (pos_weight - 1) * t（正样本加权；同 torch）。
     """
     a = _as_tensor(input); b = _as_tensor(target)
+    _cuda_guard("binary_cross_entropy_with_logits", a, b)
     xa = _np(a).astype(np.float64); xb = _np(b).astype(np.float64)
     with np.errstate(all="ignore"):
         base = np.maximum(xa, 0.0) - xa * xb + np.log1p(np.exp(-np.abs(xa)))
@@ -374,6 +388,7 @@ def binary_cross_entropy_with_logits(input, target, weight=None, reduction="mean
 def one_hot(tensor, num_classes=-1):
     """torch.nn.functional.one_hot: 整数张量 → 末维加 num_classes 的 int64 one-hot；num_classes=-1 → max+1."""
     t = _as_tensor(tensor)
+    _cuda_guard("one_hot", t)
     arr = np.asarray(_raw(t))
     if np.issubdtype(arr.dtype, np.floating):
         raise RuntimeError("one_hot: 需要整数张量（收到 float）" + "。修法：先 .long()")
@@ -404,6 +419,7 @@ def normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
     注意：零行（norm < eps）时按 torch 语义梯度为 0（不是 1/eps•g；torch 的 norm 在 0 处梯度 0）。
     """
     t = _as_tensor(input)
+    _cuda_guard("normalize", t)
     pf = float(p)
     d = int(dim)
     xa = _np(t).astype(np.float64)
