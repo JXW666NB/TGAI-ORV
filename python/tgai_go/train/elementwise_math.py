@@ -320,9 +320,12 @@ def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
     bv = _as_f32(b)
     with np.errstate(invalid="ignore"):
         close = np.less_equal(np.abs(av - bv), atol + rtol * np.abs(bv))
-    # torch 语义：同号 ±inf 视为 close（|inf-inf| 的 NaN 被当成 True），异号 inf 不 close
-    both_inf = np.isinf(av) & np.isinf(bv) & (np.sign(av) == np.sign(bv))
-    close = close | both_inf
+    # R179: numpy/torch isclose 的 inf 语义 —— 一边 finite 一边 inf → False（否则 finite vs -inf 的
+    #   |a−b|=inf <= atol+rtol*inf=inf 会误判 True）；两边 inf 同号 → True，异号 → False。
+    fin_a = np.isfinite(av)
+    fin_b = np.isfinite(bv)
+    both_inf = np.isinf(av) & np.isinf(bv)
+    close = (close & fin_a & fin_b) | (both_inf & (np.sign(av) == np.sign(bv)))
     if equal_nan:
         close = close | (np.isnan(av) & np.isnan(bv))
     if is_cuda:

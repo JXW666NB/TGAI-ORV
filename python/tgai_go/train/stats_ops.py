@@ -554,13 +554,23 @@ def _nanmedian_dim_np(a, d, keepdim):
     return vals, idx
 
 
+def _nanmedian_lower_np(a):
+    """R179: torch.nanmedian(dim=None) 语义 —— 忽略 NaN；**偶数 count 取 lower median**（不是 np.nanmedian 的平均值）。
+    例: [2, 4] → 2（torch）；np.nanmedian → 3 ✗。全 NaN → nan。"""
+    a1 = np.asarray(a, np.float64).reshape(-1)
+    valid = a1[~np.isnan(a1)]
+    if valid.size == 0:
+        return float("nan")
+    k = (valid.size - 1) // 2
+    return float(np.partition(valid, k)[k])
+
+
 def _nanmedian_cuda(t):
-    """R162: CUDA nanmedian(dim=None) host-fallback —— numpy nanmedian 值 + 同 CPU 的 grad 约定（首个中位数位置）。"""
+    """R162: CUDA nanmedian(dim=None) host-fallback —— lower median 值 + 同 CPU 的 grad 约定（首个中位数位置）。"""
     from . import _cuda as _cuda_fn, _acc
     rt = _cuda_fn()
     a = np.asarray(t.to_numpy(), np.float32)
-    with np.errstate(all="ignore"):
-        v = np.nanmedian(a)
+    v = _nanmedian_lower_np(a)
     need = bool(getattr(t, "requires_grad", False))
     v32 = np.asarray(np.float32(v), np.float32)
     y = Tensor._from_gpu(rt.h2d(v32), requires_grad=False)
@@ -595,8 +605,7 @@ def nanmedian(input, dim=None, keepdim=False):
     _require_cpu(t)
     a = np.asarray(_np(t), dtype=np.float32)
     if dim is None:
-        with np.errstate(all="ignore"):
-            v = np.nanmedian(a)
+        v = _nanmedian_lower_np(a)          # R179: lower median（偶数 count），与 torch.nanmedian 一致
         need = bool(isinstance(t, Tensor) and getattr(t, "requires_grad", False))
         y = Tensor(np.asarray(np.float32(v)), requires_grad=False)
         if need:
