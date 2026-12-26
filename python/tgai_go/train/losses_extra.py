@@ -99,14 +99,54 @@ def _elementwise_loss(input, target, fwd, bwd, reduction, t_inputs, name):
     return out
 
 
+def _is_cuda(t):
+    return getattr(t, "device", "cpu") == "cuda"
+
+
+def _elementwise_loss_cuda(a, b, kind, reduction, param=None):
+    """CUDA 组合实现（tensor ops + autograd）。
+
+    CUDA 的 where 尚未实现（R135 探针），所以 smooth_l1/huber 用 clamp(max=) 变形：
+      u = |d|.clamp(max=beta) -> 0.5/beta*u^2 + (|d| - u)   （u<beta 时 = 0.5 d^2/beta；否则 |d|-0.5beta）
+    结果与 torch 对拍一致（V100）。
+    """
+    d = a - b
+    if kind == "mse":
+        v = d * d
+    elif kind == "l1":
+        v = d.abs()
+    elif kind == "smooth_l1":
+        ab = d.abs(); u = ab.clamp(max=param)
+        v = (0.5 / param) * (u * u) + (ab - u)
+    elif kind == "huber":
+        ab = d.abs(); u = ab.clamp(max=param)
+        v = 0.5 * (u * u) + param * (ab - u)
+    else:
+        raise ValueError("_elementwise_loss_cuda: unknown kind %r" % (kind,))
+    if reduction == "mean":
+        return v.mean()
+    if reduction == "sum":
+        return v.sum()
+    if reduction == "none":
+        return v
+    raise ValueError("reduction 必须是 'mean'/'sum'/'none'，收到 %r" % (reduction,)
+                     + "。修法：用 torch 的三选一")
+
+
 def mse_loss(input, target, reduction="mean"):
     """torch.nn.functional.mse_loss: (input - target)^2，按 reduction 归约。"""
+    a = _as_tensor(input); b = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(b):
+        return _elementwise_loss_cuda(a, b, "mse", reduction)
     return _elementwise_loss(input, target, lambda x, y: (x - y) ** 2,
                              lambda x, y: 2.0 * (x - y), reduction, (input, target), "mse_loss")
 
 
 def l1_loss(input, target, reduction="mean"):
     """torch.nn.functional.l1_loss: |input - target|，按 reduction 归约。"""
+    a = _as_tensor(input); b = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(b):
+        return _elementwise_loss_cuda(a, b, "l1", reduction)
     return _elementwise_loss(input, target, lambda x, y: np.abs(x - y),
                              lambda x, y: np.sign(x - y), reduction, (input, target), "l1_loss")
 
@@ -116,6 +156,9 @@ def smooth_l1_loss(input, target, beta=1.0, reduction="mean"):
     be = float(beta)
     if be <= 0:
         raise ValueError("smooth_l1_loss: beta 必须 > 0，收到 %r" % (beta,))
+    a = _as_tensor(input); b = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(b):
+        return _elementwise_loss_cuda(a, b, "smooth_l1", reduction, param=be)
     return _elementwise_loss(
         input, target,
         lambda x, y: np.where(np.abs(x - y) < be, 0.5 * (x - y) ** 2 / be, np.abs(x - y) - 0.5 * be),
@@ -128,6 +171,9 @@ def huber_loss(input, target, delta=1.0, reduction="mean"):
     de = float(delta)
     if de <= 0:
         raise ValueError("huber_loss: delta 必须 > 0，收到 %r" % (delta,))
+    a = _as_tensor(input); b = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(b):
+        return _elementwise_loss_cuda(a, b, "huber", reduction, param=de)
     return _elementwise_loss(
         input, target,
         lambda x, y: np.where(np.abs(x - y) < de, 0.5 * (x - y) ** 2, de * (np.abs(x - y) - 0.5 * de)),
