@@ -825,6 +825,15 @@ def _einsum_lhs_terms(subscripts, ops):
     return exp_terms, rhs, ell
 
 
+def _einsum_host_array(o):
+    """einsum 内部：Tensor → numpy float32（CUDA → to_numpy）。"""
+    if isinstance(o, Tensor):
+        if getattr(o, "device", "cpu") == "cuda":
+            return np.asarray(o.to_numpy(), np.float32)
+        return np.asarray(o.data, np.float32)
+    return np.asarray(o, np.float32)
+
+
 def _einsum_normalize(exp_terms, rhs, ops):
     """Compress diagonals + explicit broadcast -> unique-letter terms & arrays."""
     sizes = {}
@@ -842,7 +851,7 @@ def _einsum_normalize(exp_terms, rhs, ops):
                 sizes[c] = n
     norm_arrays, norm_terms, infos = [], [], []
     for t2, o in zip(exp_terms, ops):
-        arr = np.asarray(o.data if isinstance(o, Tensor) else o, dtype=np.float32)
+        arr = _einsum_host_array(o)
         uniq = "".join(dict.fromkeys(t2))          # 保序去重
         compressed = len(uniq) < len(t2)
         if compressed:
@@ -918,15 +927,14 @@ def einsum(subscripts, *operands):
 
     支持 `"ij,jk->ik"`、`"bhid,bhjd->bhij"`、`"...ij,...jk->...ik"`、`"ij,jk,kl->il"`、
     `"ii->i"`、`"ii->"`、隐式输出（`"ij,jk"`）、0-d 标量操作数。CPU host（numpy），
-    autograd 走通用 VJP；CUDA 未实现（明确报错）。
+    autograd 走通用 VJP。**R151: CUDA 输入走 host-fallback**（numpy 算值 → CUDA Tensor；
+    反向 GpuBuf 梯度 to_numpy → 同一 VJP → h2d 回 `_acc`）。
     """
     ops = [o if isinstance(o, Tensor) else _tensor(o) for o in operands]
     if not ops:
         raise ValueError("einsum 至少需要 1 个操作数" + "。修法：传入至少一个张量")
-    if any(getattr(o, "device", "cpu") == "cuda" for o in ops):
-        raise NotImplementedError("CUDA einsum 尚未实现"
-                                  + "。修法：在 CPU 上算（.cpu()），或改用 matmul/transpose 组合")
-    if not all(np.issubdtype(np.asarray(o.data).dtype, np.floating) for o in ops):
+    is_cuda = any(getattr(o, "device", "cpu") == "cuda" for o in ops)
+    if not is_cuda and not all(np.issubdtype(np.asarray(o.data).dtype, np.floating) for o in ops):
         raise NotImplementedError("einsum 目前只支持浮点张量"
                                   + "。修法：先转成 float32 张量")
     exp_terms, rhs, _ell = _einsum_lhs_terms(subscripts, ops)
@@ -936,13 +944,31 @@ def einsum(subscripts, *operands):
     if out_data.ndim > 0:                 # 保留 0-d（torch einsum('i,i->') 给 0-d）
         out_data = np.ascontiguousarray(out_data)
     need = any(o.requires_grad for o in ops)
-    out = Tensor(out_data, requires_grad=need, _parents=tuple(ops))
 
-    def bw(g, grads):
-        for i, o in enumerate(ops):
-            if o.requires_grad:
-                gi = _einsum_vjp_general(norm_arrays, norm_terms, rhs, infos, sizes, g, i)
-                _acc(grads, o, gi)
+    if not is_cuda:
+        out = Tensor(out_data, requires_grad=need, _parents=tuple(ops))
 
-    out._backward = bw
+        def bw(g, grads):
+            for i, o in enumerate(ops):
+                if o.requires_grad:
+                    gi = _einsum_vjp_general(norm_arrays, norm_terms, rhs, infos, sizes, g, i)
+                    _acc(grads, o, gi)
+
+        out._backward = bw
+        return out
+
+    # R151: CUDA host-fallback（值 numpy；反向 GpuBuf → numpy → VJP → h2d）
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
+    out = Tensor._from_gpu(rt.h2d(np.asarray(out_data, np.float32)), requires_grad=need,
+                           _parents=tuple(ops))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float32)
+            for i, o in enumerate(ops):
+                if o.requires_grad:
+                    gi = _einsum_vjp_general(norm_arrays, norm_terms, rhs, infos, sizes, gg, i)
+                    _acc(grads, o, rt.h2d(np.ascontiguousarray(gi.astype(np.float32))))
+
+        out._backward = bw
     return out
