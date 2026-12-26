@@ -46,6 +46,8 @@ def _out_tensor(arr, parents, requires_grad, backward):
 def index_select(x, dim, index):
     """沿 dim 取行（torch.index_select 语义）。反向把梯度 atomicAdd 回原位置。"""
     x = _as_tensor(x)
+    if isinstance(index, Tensor):
+        index = index.to_numpy()                 # R155: 允许 Tensor 索引（CPU 或 CUDA）
     idx = np.asarray(index, np.int64).reshape(-1)
     shape = tuple(int(s) for s in x.shape)
     d = int(dim)
@@ -103,6 +105,20 @@ def index_select(x, dim, index):
     # 兜底：outer>1 时走主机（正确但慢；文档已注明）
     arr = _np_of(x).reshape(outer, n_src, inner)
     gathered = arr[:, idx, :].reshape(out_shape)
+
+    if _is_cuda(x):
+        # R155: CUDA outer>1 —— host numpy 值 + CUDA Tensor；梯度 h2d 回去（此前 _out_tensor 返 CPU = device drop）
+        from . import _acc
+        out_buf = rt.h2d(np.ascontiguousarray(gathered.astype(np.float32)))
+        out = Tensor._from_gpu(out_buf, requires_grad=need, _parents=(x,))
+        if need:
+            def bw_hc(g, grads):
+                gg = np.asarray(g.to_numpy(), np.float32).reshape(outer, out_rows, inner)
+                dx = np.zeros((outer, n_src, inner), np.float32)
+                np.add.at(dx, (slice(None), idx, slice(None)), gg)
+                _acc(grads, x, rt.h2d(np.ascontiguousarray(dx.reshape(shape).astype(np.float32))))
+            out._backward = bw_hc
+        return out
 
     def bw_h(g, grads):
         gg = np.asarray(g, np.float32).reshape(outer, out_rows, inner)
@@ -326,9 +342,63 @@ def sort(input, dim=-1, descending=False, stable=False):
     return out, idx
 
 
+def _gather_cuda(t, dim, index):
+    """R155: CUDA gather host-fallback（numpy take_along_axis；grad scatter 回；index 可 CPU/CUDA Tensor 或 ndarray）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    idx = np.asarray(index.to_numpy() if isinstance(index, Tensor) else index, np.int64)
+    d = _norm_dim(dim, a.ndim, "dim")
+    if idx.ndim != a.ndim:
+        raise ValueError("gather: index ndim %d 必须等于 input ndim %d" % (idx.ndim, a.ndim))
+    for ax in range(a.ndim):
+        if ax != d and idx.shape[ax] > a.shape[ax]:
+            raise ValueError("gather: index 形状 %s 在非 dim 轴 %d 超过 input %s"
+                             % (idx.shape, ax, a.shape))
+    n = a.shape[d]
+    if idx.size and (int(idx.min()) < 0 or int(idx.max()) >= n):
+        raise IndexError("gather index 越界 [0,%d)" % n)
+    src = a
+    if idx.shape != a.shape:
+        sl = []
+        for ax, sz in enumerate(idx.shape):
+            sl.append(slice(None) if ax == d else slice(0, sz))
+        src = a[tuple(sl)]
+    out = np.take_along_axis(src, idx, axis=d)
+    need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
+    ot = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(out.astype(np.float32))),
+                          requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float32)
+            dx = np.zeros(a.shape, np.float32)
+            outer = int(np.prod(idx.shape[:d])) if d else 1
+            inner = int(np.prod(idx.shape[d + 1:])) if d + 1 < idx.ndim else 1
+            if idx.shape == a.shape:
+                g2 = gg.reshape(outer, idx.shape[d], inner)
+                i2 = idx.reshape(outer, idx.shape[d], inner)
+                dx2 = dx.reshape(outer, n, inner)
+                for o in range(outer):
+                    for k in range(inner):
+                        np.add.at(dx2[o, :, k], i2[o, :, k], g2[o, :, k])
+            else:
+                dx2 = np.zeros(a.shape, np.float32)
+                flat_idx = np.indices(idx.shape).reshape(idx.ndim, -1)
+                for col in range(flat_idx.shape[1]):
+                    coords = tuple(int(flat_idx[ax, col]) for ax in range(idx.ndim))
+                    src_coords = coords[:d] + (int(idx[coords]),) + coords[d + 1:]
+                    dx2[src_coords] += gg[coords]
+                dx = dx2
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+        ot._backward = bw
+    return ot
+
+
 def gather(input, dim, index):
     """torch.gather 语义：out 与 index 同形；非 dim 维需与 input 一致；dim 维可不同。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _gather_cuda(t, dim, index)
     _require_not_cuda(t)
     a = _as_np(t)
     idx = np.asarray(_as_np(index), np.int64)
@@ -384,9 +454,33 @@ def gather(input, dim, index):
     return ot
 
 
+def _masked_select_cuda(t, mask):
+    """R155: CUDA masked_select host-fallback（numpy 广播 mask 取值；grad 放回 True 位置）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    m = np.asarray(mask.to_numpy() if isinstance(mask, Tensor) else mask)
+    if m.dtype != np.bool_:
+        m = m.astype(bool)
+    mm = np.broadcast_to(m, a.shape)
+    need = bool(getattr(t, "requires_grad", False)) and np.issubdtype(a.dtype, np.floating)
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(a[mm].astype(np.float32))),
+                           requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float32).reshape(-1)
+            dx = np.zeros(a.shape, np.float32)
+            dx[mm] = gg
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx)))
+        out._backward = bw
+    return out
+
+
 def masked_select(input, mask):
     """torch.masked_select 语义：返回 1 维张量（mask 与 input 广播后 True 位置的元素）；可微。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _masked_select_cuda(t, mask)
     a = _as_np(t)
     m = _as_np(mask)
     if m.dtype != np.bool_:
