@@ -143,6 +143,67 @@ def _elementwise_loss_cuda(a, b, kind, reduction, param=None):
                      + "。修法：用 torch 的三选一")
 
 
+def _cuda_weight(wt):
+    """weight / pos_weight → CUDA 张量（CPU 标量/数组自动 .cuda()；None → None）。"""
+    if wt is None:
+        return None
+    t = _as_tensor(wt)
+    if getattr(t, "device", "cpu") != "cuda":
+        t = t.cuda()
+    return t
+
+
+def _cuda_reduce_loss(v, reduction, name):
+    if reduction == "none":
+        return v
+    if reduction == "sum":
+        return v.sum()
+    if reduction == "mean":
+        return v.mean()
+    raise ValueError(name + ": reduction 必须是 mean/sum/none，收到 %r" % (reduction,))
+
+
+def _bce_with_logits_cuda(a, b, weight, reduction, pos_weight):
+    """CUDA: max(x,0) − x·t + log(1+exp(−|x|))；autograd 自动给 x/t 梯度（=sigmoid(x)−t）。"""
+    v = a.clamp(min=0.0) - a * b + ((a.abs() * (-1.0)).exp() + 1.0).log()
+    if pos_weight is not None:
+        pw = _cuda_weight(pos_weight)
+        lw = 1.0 + (pw - 1.0) * b
+        v = v * lw
+    if weight is not None:
+        v = v * _cuda_weight(weight)
+    return _cuda_reduce_loss(v, reduction, "binary_cross_entropy_with_logits")
+
+
+def _bce_cuda(a, b, weight, reduction):
+    """CUDA: −(t·log x + (1−t)·log(1−x))；autograd 自动给梯度。"""
+    v = -(b * a.log() + (1.0 - b) * (1.0 - a).log())
+    if weight is not None:
+        v = v * _cuda_weight(weight)
+    return _cuda_reduce_loss(v, reduction, "binary_cross_entropy")
+
+
+def _kl_div_cuda(a, b, reduction, log_target):
+    """CUDA kl_div；log_target=False 用 T.where 掩掉 t<=0 的项（t·log t → 0）。"""
+    from . import where as _where
+    if log_target:
+        v = b.exp() * (b - a)
+    else:
+        cond = np.asarray(b.to_numpy() > 0, dtype=bool)
+        safe = _where(cond, b, 1.0)
+        v = _where(cond, b * (safe.log() - a), 0.0)
+    if reduction == "batchmean":
+        n = int(v.shape[0]) if len(tuple(v.shape)) else 1
+        return v.sum() / float(n)
+    if reduction == "none":
+        return v
+    if reduction == "sum":
+        return v.sum()
+    if reduction == "mean":
+        return v.mean()
+    raise ValueError("kl_div: reduction 必须是 batchmean/sum/mean/none，收到 %r" % (reduction,))
+
+
 def mse_loss(input, target, reduction="mean"):
     """torch.nn.functional.mse_loss: (input - target)^2，按 reduction 归约。"""
     a = _as_tensor(input); b = _as_tensor(target)
@@ -254,6 +315,8 @@ def kl_div(input, target, reduction="mean", log_target=False):
     """torch.nn.functional.kl_div: target*log(target/input)（input 为 log-probs；或 log_target=True 时两者为 log-probs）."""
     a = _as_tensor(input)
     b = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(b):
+        return _kl_div_cuda(a, b, reduction, log_target)
     _cuda_guard("kl_div", a, b)
     xa = _np(a).astype(np.float64); xb = _np(b).astype(np.float64)
     if xa.shape != xb.shape:
@@ -307,6 +370,8 @@ def kl_div(input, target, reduction="mean", log_target=False):
 def binary_cross_entropy(input, target, weight=None, reduction="mean"):
     """torch.nn.functional.binary_cross_entropy: -(t log x + (1-t) log(1-x))；支持 weight."""
     a = _as_tensor(input); b = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(b):
+        return _bce_cuda(a, b, weight, reduction)
     _cuda_guard("binary_cross_entropy", a, b)
     xa = _np(a).astype(np.float64); xb = _np(b).astype(np.float64)
     with np.errstate(all="ignore"):
@@ -361,6 +426,8 @@ def binary_cross_entropy_with_logits(input, target, weight=None, reduction="mean
     pos_weight: 每元素乘子 lw = 1 + (pos_weight - 1) * t（正样本加权；同 torch）。
     """
     a = _as_tensor(input); b = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(b):
+        return _bce_with_logits_cuda(a, b, weight, reduction, pos_weight)
     _cuda_guard("binary_cross_entropy_with_logits", a, b)
     xa = _np(a).astype(np.float64); xb = _np(b).astype(np.float64)
     with np.errstate(all="ignore"):

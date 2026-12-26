@@ -126,10 +126,9 @@ def test_cuda_guards_for_host_numpy_losses():
     不能静默返回 CPU 张量（device drop）。"""
     x = T.tensor(A.copy()).cuda()
     idx = T.tensor(np.array([0, 1], np.int64), dtype="int64").cuda()
+    # R137: kl_div / binary_cross_entropy / binary_cross_entropy_with_logits 已 CUDA 化 →
+    # 仍为 host-numpy（报错）的只剩这三个：
     cases = [("nll_loss", lambda: T.nll_loss(x, idx)),
-             ("kl_div", lambda: T.kl_div(x, x)),
-             ("binary_cross_entropy", lambda: T.binary_cross_entropy(x, x)),
-             ("binary_cross_entropy_with_logits", lambda: T.binary_cross_entropy_with_logits(x, x)),
              ("normalize", lambda: T.normalize(x, dim=1)),
              ("one_hot", lambda: T.one_hot(idx))]
     for nm, fn in cases:
