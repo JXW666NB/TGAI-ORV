@@ -143,6 +143,7 @@
 - **R153 进展（sort/argsort/topk CUDA）**：host-fallback（values 可微 scatter，indices int64）；V100 11 passed。
 - **R154 进展（kthvalue/median/quantile CUDA + 0-d quantile 修复）**：host-fallback 三个 + nanquantile；修 quantile 标量形状 (1,)→0-d；V100 11 passed。
 - **R155 进展（gather/masked_select CUDA + index_select outer>1 修复）**：host-fallback 两个；修 index_select outer>1 返回 CPU 的 device drop；V100 3 passed（合跑 22）。
+- **R156 进展（scatter_add/scatter/index_put CUDA + index_put grad 语义修复）**：host-fallback 三个；修 accumulate=False 梯度应为 0；V100 20 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
