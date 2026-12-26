@@ -2256,6 +2256,13 @@ def main(argv=None):
              int(a.top_k), int(a.csa), n_csa, len(kinds) - n_csa, len(params),
              nparam / 1e6, _now() - t_build0, seed), flush=True)
 
+    # ★ 诊断/对拍钩子：从 `save_params` 产物目录直接灌初值（不恢复优化器/step；同初值 step1 漂移用）。
+    _init_params_dir = os.environ.get("TG_INIT_FROM_PARAMS")
+    if _init_params_dir:
+        _n_loaded = load_params(_init_params_dir, P)
+        print("[init] TG_INIT_FROM_PARAMS -> loaded %d params from %s"
+              % (_n_loaded, _init_params_dir), flush=True)
+
     # 位置编码表：按层类型（local/global）给出；hetero_rope 时两套 (θ,partial) 不同
     _rope_tables = make_rope_tables(cfg, a.seq)
     cos, sin = _rope_tables["local"]
