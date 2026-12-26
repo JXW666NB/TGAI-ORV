@@ -300,7 +300,7 @@ def make_rope_tables(cfg, seq):
 # ═════════════════════════════════════════════════════════════════════════
 # 小工具
 # ═════════════════════════════════════════════════════════════════════════
-def _dump_grad_norms(params, path):
+def _dump_grad_norms(params, path, names=None):
     """把**每个参数**的梯度范数落成 JSON（诊断用，`TG_DP_DUMP_GRADS=<path>`）。
 
     为什么需要它：两条归约路径的**总** gnorm 差 10.3%（11.850 vs 10.741），
@@ -331,7 +331,8 @@ def _dump_grad_norms(params, path):
                 rows.append([i, int(p.numel()), "err:%r" % (exc2,)])
     try:
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"n": len(rows), "rows": rows}, f)
+            json.dump({"n": len(rows), "rows": rows,
+                       "names": list(names) if names is not None else None}, f)
         print("[dpdump] 已写出 %d 个参数的梯度平方和 → %s" % (len(rows), path), flush=True)
     except OSError as exc:                           # noqa: BLE001
         print("[dpdump] 写文件失败（%r）" % (exc,), flush=True)
@@ -2707,7 +2708,8 @@ def main(argv=None):
             _dump_path = os.environ.get("TG_DP_DUMP_GRADS")
             if _dump_path:
                 _dump_grad_norms(params, "%s.rank%d.step%d"
-                                 % (_dump_path, int(getattr(_dp, "rank", 0)), int(step)))
+                                 % (_dump_path, int(getattr(_dp, "rank", 0)), int(step)),
+                                 names=param_names(P))
             gscale = 1.0
             if float(a.grad_clip) > 0:
                 if _defer_clip:
