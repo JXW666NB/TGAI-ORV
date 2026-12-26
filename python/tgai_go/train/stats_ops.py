@@ -604,7 +604,10 @@ def quantile(input, q, dim=None, keepdim=False):
         else:
             parts = [_quantile_np(a, float(v), d=d, keepdim=keepdim) for v in qa.reshape(-1)]
             y = np.stack(parts, axis=0).reshape(tuple(qa.shape) + parts[0].shape)
-    return Tensor(np.ascontiguousarray(np.asarray(y, dtype=np.float32)), requires_grad=False)
+    _arr = np.asarray(y, dtype=np.float32)
+    if _arr.ndim > 0:                         # R154b: 保留 0-d 标量（ascontiguousarray(0-d) -> (1,)）
+        _arr = np.ascontiguousarray(_arr)
+    return Tensor(_arr, requires_grad=False)
 
 
 def nanquantile(input, q, dim=None, keepdim=False):
@@ -629,7 +632,10 @@ def nanquantile(input, q, dim=None, keepdim=False):
                 parts = [np.nanquantile(a, float(v), axis=d, method="linear", keepdims=bool(keepdim))
                          for v in np.asarray(qa).reshape(-1)]
                 y = np.stack(parts, axis=0).reshape(tuple(np.asarray(qa).shape) + parts[0].shape)
-    return Tensor(np.ascontiguousarray(np.asarray(y, dtype=np.float32)), requires_grad=False)
+    _arr = np.asarray(y, dtype=np.float32)
+    if _arr.ndim > 0:                         # R154b: 保留 0-d 标量（ascontiguousarray(0-d) -> (1,)）
+        _arr = np.ascontiguousarray(_arr)
+    return Tensor(_arr, requires_grad=False)
 
 
 # ---------------------------------------------------------------------------
