@@ -384,9 +384,82 @@ def _kth_indices(a_f32, d_axis, k):
     return np.take(order, k, axis=d_axis)
 
 
+def _cuda_kthvalue(t, k, dim, keepdim):
+    """R154: CUDA kthvalue host-fallback（numpy 值 + CUDA 壳；grad scatter 回；indices int64 CUDA）。"""
+    from . import _cuda as _cuda_fn, _wrap_dtype
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    if a.ndim == 0:
+        raise RuntimeError("kthvalue: 0-d 输入不支持" + "。修法：传入至少 1-D")
+    d = _norm_dim(dim, a.ndim, "dim")
+    n = a.shape[d]
+    k = int(k)
+    if k < 1 or k > n:
+        raise IndexError("kthvalue: k=%d 越界（dim=%d 长度 %d）" % (k, d, n)
+                         + "。修法：k 取 [1, 该维长度]")
+    idx = _kth_indices(a, d, k - 1)
+    idx_keep = np.expand_dims(idx, d)
+    vals = np.take_along_axis(a, idx_keep, axis=d)
+    if not keepdim:
+        vals = np.squeeze(vals, axis=d)
+        idx_out = idx
+    else:
+        idx_out = idx_keep
+    need = bool(getattr(t, "requires_grad", False))
+    vals = np.asarray(vals, dtype=np.float32)
+    if vals.ndim > 0:
+        vals = np.ascontiguousarray(vals)
+    y = Tensor._from_gpu(rt.h2d(vals), requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), dtype=np.float32)
+            gk = gg if keepdim else np.expand_dims(gg, d)
+            dx = np.zeros_like(a, dtype=np.float32)
+            np.put_along_axis(dx, idx_keep, gk.astype(np.float32), axis=d)
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx)))
+        y._backward = bw
+    from collections import namedtuple
+    K = namedtuple("KthvalueResult", ["values", "indices"])
+    idx_arr = np.asarray(idx_out, dtype=np.int64)
+    if idx_arr.ndim > 0:
+        idx_arr = np.ascontiguousarray(idx_arr)
+    return K(y, Tensor._from_gpu(rt.h2d(np.ascontiguousarray(idx_arr.astype(np.float32))),
+                                 dtype=_wrap_dtype(np.dtype("int64"))))
+
+
+def _cuda_median(t, dim, keepdim):
+    """R154: CUDA median host-fallback（dim=None → 全张量中位数 + 梯度到 lower-middle 位置；dim 给 → kthvalue）。"""
+    from . import _cuda as _cuda_fn
+    if dim is not None:
+        a = np.asarray(t.to_numpy(), np.float32)
+        d = _norm_dim(dim, a.ndim, "dim")
+        return _cuda_kthvalue(t, (a.shape[d] + 1) // 2, d, keepdim)
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    vals = np.sort(a.reshape(-1))
+    n = vals.size
+    if n == 0:
+        raise RuntimeError("median: 空张量没有中位数" + "。修法：传入非空张量")
+    idx_flat = (n - 1) // 2
+    med = np.float32(vals[idx_flat])
+    need = bool(getattr(t, "requires_grad", False))
+    y = Tensor._from_gpu(rt.h2d(np.asarray(med, np.float32)), requires_grad=need,
+                         _parents=(t,) if need else ())
+    if need:
+        pos = np.argsort(a.reshape(-1), kind="stable")[idx_flat]
+        def bw(g, grads):
+            dx = np.zeros(a.size, dtype=np.float32)
+            dx[pos] = np.asarray(g.to_numpy(), np.float32).reshape(-1)[0]
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.reshape(a.shape))))
+        y._backward = bw
+    return y
+
+
 def kthvalue(input, k, dim=-1, keepdim=False):
     """torch.kthvalue → (values, indices) named tuple-like (k is 1-based)."""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _cuda_kthvalue(t, k, dim, keepdim)
     _require_cpu(t)
     a = np.asarray(_np(t), dtype=np.float32)
     if a.ndim == 0:
@@ -430,6 +503,8 @@ def kthvalue(input, k, dim=-1, keepdim=False):
 def median(input, dim=None, keepdim=False):
     """torch.median：dim=None → 全张量中位数（Tensor）；指定 dim → namedtuple (values, indices)。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _cuda_median(t, dim, keepdim)
     _require_cpu(t)
     a = np.asarray(_np(t), dtype=np.float32)
     if dim is None:
@@ -511,6 +586,9 @@ def _quantile_np(a, q, d=None, keepdim=False):
 def quantile(input, q, dim=None, keepdim=False):
     """torch.quantile（线性插值）：q ∈ [0,1] 标量或 1-D Tensor；CPU host 前向（无梯度）。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return quantile(Tensor(np.ascontiguousarray(t.to_numpy())), q, dim=dim,
+                        keepdim=keepdim).cuda()                       # R154 host fallback
     _require_cpu(t)
     a = np.asarray(_np(t), dtype=np.float32)
     qq = _np(q) if not isinstance(q, (int, float)) else q
@@ -532,6 +610,9 @@ def quantile(input, q, dim=None, keepdim=False):
 def nanquantile(input, q, dim=None, keepdim=False):
     """torch.nanquantile（忽略 NaN，线性插值）。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return nanquantile(Tensor(np.ascontiguousarray(t.to_numpy())), q, dim=dim,
+                           keepdim=keepdim).cuda()                    # R154 host fallback
     _require_cpu(t)
     a = np.asarray(_np(t), dtype=np.float32)
     qa = np.asarray(q, dtype=np.float64) if not isinstance(q, (int, float)) else float(q)
