@@ -103,7 +103,7 @@ tg_load_model(path) -> 权重 dict + cfg (+tokenizer)
   - `tg_inspect` 无需解析对象/不 unpickle，返回 sections/mode/requires_objects/metadata；
   - 普通 TG4 模型文件仍读作模型，不会被误当 TGArchive；
   - 测试 `tests/test_tg_archive.py` + `test_tg4_extra_sections.py`：本机 **11 passed**（含毒丸对象验证 safe 加载不执行 `__reduce__`、`__reduce__` 仅在显式 allow 后触发）。
-- [ ] **尚未做**：`SEC_OPT` 真正写优化器状态（当前 optimizer 打包为 PKL 或 safe 嵌套对象）；`ckpt.save_checkpoint` 单文件迁移；HF qwen3/更全验收；TGArchive→`.pt` 互转；ORV Tensor 带 requires_grad 的“整模型”封装（当前只保存其数值 ndarray）。
+- [ ] **尚未做**：`SEC_OPT` 真正写优化器状态（当前 optimizer 打包为 PKL 或 safe 嵌套对象）；`ckpt.save_checkpoint` 单文件迁移；HF qwen3/更全验收；~~TGArchive→`.pt` 互转~~（**R191 已做**：`tg_pt.py` `tg_to_pt`/`pt_to_tg`，4 测）；ORV Tensor 带 requires_grad 的“整模型”封装（当前只保存其数值 ndarray）。
 - [x] 安全边界（R55）：OBJ 编码/解码递归深度上限 64、节点数 2,000,000、单数组 8 GiB、总 blob 32 GiB、manifest 64 MiB；损坏/越界 node、数组 shape/byte 长度不匹配、非法 dtype、截断/坏 magic 统一 `TGArchiveError`（`tests/test_tg_archive_limits.py` 6 passed）。`map_location` 仍仅支持 None/'cpu'。
 - [x] 2026-12-22 增补 `python/tgai_go/train/tg_bridge.py`（`tgai_go.train` 导出）：
   - `tg_export_safetensors(tg_path, out_path, map_names=False, metadata=None)`：纯 numpy safetensors 写出（无强制 safetensors 依赖）；通用保留 TG4 tensor 名；测试 roundtrip。
