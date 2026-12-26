@@ -148,7 +148,7 @@ def block_attn_res_cat(blocks, partial_block, w, norm_w, eps=1e-6):
     """cat 向量化版：把 n 个 block + partial 拼成一个张量，全套打分恒定 ~7 个算子。
 
     2026-12-04：逐 block 实现在 4090 上要 ~4.8 ms/次（13 blocks），而 PyT 用
-    stack+einsum 只要几个算子。ORV 的 CUDA `stack` 未实现，但 `cat` 有（含反向），
+    stack+einsum 只要几个算子。ORV 的 CUDA `stack` 当时未实现（R112 已补；R151 起 einsum 也 CUDA 了），`cat` 有（含反向），
     B=1 时沿 dim0 拼接等价于多 batch 拼行，可直接做整批 matmul / softmax / 加权和。
     数学与 `block_attn_res` 完全一致（logit = (t@(γ·w))/sqrt(mean(t²)+eps)）。
 

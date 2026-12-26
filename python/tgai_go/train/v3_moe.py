@@ -61,8 +61,9 @@ def route_top1(hn, router_w):
 
     ## 为什么不用 `T.topk`
 
-    实测：`T.topk` 在 CUDA 上**未实现**（只有 CPU 路径）：
-    `NotImplementedError: CUDA topk 尚未实现`。
+    历史（R153 之前）：`T.topk` 在 CUDA 上**未实现**（只有 CPU 路径）：
+    `NotImplementedError: CUDA topk 尚未实现`。R153 已接 CUDA host-fallback；
+    这里的等价替代仍保留（无需 topk，避免额外约束）。
 
     top_k=1 时有等价替代：
         s_all = softmax(router(x));  gate = max(s_all, dim=-1)   ← 梯度流到最大项

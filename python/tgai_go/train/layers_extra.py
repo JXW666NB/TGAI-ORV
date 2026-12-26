@@ -8,11 +8,11 @@
   代价：每次前向一次 mask 的主机生成与拷贝（与张量同大小），大张量时比 cuDNN 的原生 dropout 慢。
 * **池化**：用 `gather_flat`（阶段 B 已验证前/反向与 torch 逐位一致，反向是 scatter-add）实现，
   **CPU 与 CUDA 同一条路径**。窗口索引在主机侧按形状构造（Python 循环，大形状有主机开销）。
-  - `AvgPool`：等价 `count_include_pad=True`（torch 默认）；`count_include_pad=False` 未实现。
+  - `AvgPool`：`count_include_pad=True`（torch 默认）/ False（有效元素均值，R170）；`divisor_override`（R172）；`ceil_mode`（R176）—— 均对拍 torch。
   - `MaxPool`：需要窗口内的 argmax，CUDA 上要先 `to_numpy()`（**一次主机往返**）；并列最大值取
     “第一个”（与 torch 的 CPU 实现一致，CUDA 的 cuDNN 在并列时不保证）。
 * **BatchNorm**：两遍法（先均值、再中心化后算方差），只用已有 `mean/mul/add`，CPU/CUDA 通用；
-  训练时更新 running_mean/running_var，推理时用它们。`track_running_stats=False` 未实现。
+  训练时更新 running_mean/running_var，推理时用它们。`track_running_stats=False`（恒 batch 统计，R171）、`momentum=None`（累积平均 + num_batches_tracked，R173）、`reset_running_stats()`（R177）已支持。
 """
 import numpy as np
 
