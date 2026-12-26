@@ -43,3 +43,34 @@
   sqrt(sum(rows)) = **0.820326** = step0 gnorm 0.820 ✓ → 名称/行顺序可信。
 - 下一步：`FP.map_weights/set_orv` 造 ORV 的 PyT-init checkpoint → `--init-from` → V100 同初值 2 步 dump（带名字）
   + PyT 侧同初值 dump（需在 V100 的 `train_v3.py` 加 `TG_PYT_DUMP_GRADS` 钩子）→ 精确逐参数 step1 归因。
+
+
+## R187 补：TG_LAUNCH_STATS 全量 kernel 发射计数（V100 amp gemm，B4×accum2，1 步）
+
+`TG_LAUNCH_STATS=1 TG_LAUNCH_TRACE=1`（`_r187_launchstats/run.log`）：**total=128,238 launches / 步**（accum=2 → 64,119/微步）：
+
+| kernel | count | 占比 |
+|---|---:|---:|
+| cast_f16_to_f32 | 35,408 | 27.6% |
+| cast_f32_to_f16 | 32,475 | 25.3% |
+| ewise_scale_v4 | 14,733 | 11.5% |
+| ewise_add_v4 | 13,890 | 10.8% |
+| transpose2d | 2,720 | 2.1% |
+| cat_place | 2,512 | 2.0% |
+| index_gather8 | 2,510 | 2.0% |
+| gather_rows | 2,350 | 1.8% |
+| mul_bcast8 | 2,236 | 1.7% |
+| cast2_f32_to_f16 | 1,810 | 1.4% |
+| scatter_add_rows | 1,272 | 1.0% |
+| cat_extract | 1,104 | 0.9% |
+| situ_glu_fwd | 1,088 | 0.8% |
+| ewise_mul_v4 | 1,040 | 0.8% |
+| index_scatter_add8 | 1,034 | 0.8% |
+
+- **cast 家族 = 67,883 次 = 53% 的 launch** → AMP gemm 的收益被 cast 吃掉（提速 1.365× vs PyT 1.67×）。
+  机制：`_sgemm_f16` 只缓存**权重** fp16 影子（`pinned` + `_cast_f16_cached`，903 次），**激活每次现 cast**
+  （`_cast_flat_ptr_into`/`_cast2_flat_ptr_into`）；同一条激活（如 attn 的 x 用于 q/k/v…）被重复 cast。
+- trace 前 50k 的 top 站点：`_cast_flat_ptr_into<-_sgemm_f16<-_sgemm<-gemm_nt` 3430；`cast_f16_to_f32<-_f16_add<-_newton_schulz5_gpu_fp16` 2654 + 1991×3 + 1327×2（**Newton–Schulz 里也大量 cast**）；
+  `add<-_acc<-bw<-_backward_cuda` 2598；`gather_rows<-index_select<-moe_dispatch_orv<-moe_topk_orv` 1884；`situ_glu<-situ_gate_orv` 1024；`index_gather<-_getitem_cuda<-__getitem__<-moe_dispatch_orv` 1024；`cat_place<-_cat_cuda` 1024。
+- 另：`ewise_scale_v4` 14.7k（`scale`/`scale_inplace`）与 `ewise_add_v4` 13.9k（`add`）来自 autograd 的逐节点梯度累积/缩放。
+- 结论：下一步 speed 优化应从 **减少 cast launch**（激活 cast 缓存/合并、NS 的 cast 链）与 **减少逐节点 add/scale**（grad 累积融合）下手；`TG_LAUNCH_LEAN` 历史上只有 −1.3%（默认关），不是大头。
