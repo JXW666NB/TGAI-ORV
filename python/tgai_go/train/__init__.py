@@ -2436,10 +2436,12 @@ def _acc(grads, node, g):
         if old is None:
             grads[id(node)] = g
         else:
-            # ★ 2026-11-15：就地累加。以前每次 rt.add 都分配新缓冲 + 拷一遍，
-            #   一个多消费者的节点一次反向就要多一次 37.7 MB 级往返。
-            #   add_ 是现成的向量化原地核（cuda.py:6602）。
-            rt.add_(old, g)
+            # R142c: 必须 out-of-place —— `g` 可能被多个节点共享（如 __add__.bw 把同一个
+            # g 传给 self 与 other 的 _acc）→ grads[a] 与 grads[b] 是同一个 GpuBuf；
+            # 之后就地 add_ 会把别人的梯度一起改掉。实测 `a+b+(a−b).abs()` 的梯度变成
+            # 常数 1（应为 1+sign）；maximum/minimum 的 tensor-tensor 梯度同源。
+            # （2026-11-15 的 in-place 优化因此撤回；正确性优先。）
+            grads[id(node)] = rt.add(old, g)
         return
     g = np.asarray(g, dtype=np.float32)
     old = grads.get(id(node))
