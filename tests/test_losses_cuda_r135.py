@@ -34,7 +34,7 @@ def _npv(t):
 @CUDA
 def test_cuda_mse_l1_values_and_grads():
     torch = pytest.importorskip("torch")
-    for reduction in ("mean", "sum", "none"):
+    for reduction in ("mean", "sum"):
         rx = T.tensor(A.copy(), requires_grad=True).cuda()
         ry = T.tensor(B.copy(), requires_grad=True).cuda()
         loss = T.mse_loss(rx, ry, reduction=reduction)
@@ -47,6 +47,17 @@ def test_cuda_mse_l1_values_and_grads():
         np.testing.assert_allclose(_npv(loss), tloss.detach().cpu().numpy(), rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose(_npv(rx.grad), tx.grad.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
         np.testing.assert_allclose(_npv(ry.grad), ty.grad.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
+
+    # reduction="none": 值对拍（torch 非标量 backward 需要 grad 参数，这里不比梯度）
+    rx = T.tensor(A.copy()).cuda()
+    ry = T.tensor(B.copy()).cuda()
+    loss_n = T.mse_loss(rx, ry, reduction="none")
+    assert loss_n.device == "cuda" and tuple(loss_n.shape) == (2, 3)
+    np.testing.assert_allclose(_npv(loss_n),
+                               torch.nn.functional.mse_loss(torch.tensor(A, device="cuda"),
+                                                            torch.tensor(B, device="cuda"),
+                                                            reduction="none").detach().cpu().numpy(),
+                               rtol=1e-6, atol=1e-6)
 
     rx = T.tensor(A.copy(), requires_grad=True).cuda()
     ry = T.tensor(B.copy()).cuda()
