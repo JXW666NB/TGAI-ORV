@@ -207,7 +207,14 @@ class TinyVLM(T.nn.Module):
         self.n_image = self.vision.n_tokens
 
     def forward(self, images, ids):
-        vt = self.projector(self.vision(images))     # [B,Ni,d_lm]
+        if len(tuple(images.shape)) == 5:
+            # 多图： [B,N,C,H,W] → 每张图各出 Ni 个 token → 拼成 [B, N*Ni, d_lm]
+            # （注意：padding 图目前也会产生 token；attention mask 留给上层，见 multimodal_data）
+            B, N = int(images.shape[0]), int(images.shape[1])
+            v = self.projector(self.vision(images.reshape(B * N, *images.shape[2:])))
+            vt = v.reshape(B, N * self.n_image, self.d_lm)
+        else:
+            vt = self.projector(self.vision(images))     # [B,Ni,d_lm]
         tt = self.embed(ids)                          # [B,Nt,d_lm]
         seq, info = build_image_text_sequence(vt, tt)
         for blk in self.fusion:
@@ -218,7 +225,7 @@ class TinyVLM(T.nn.Module):
 
     def text_logits(self, images, ids):
         logits = self.forward(images, ids)
-        ni = int(self.n_image)
+        ni = int(self.n_image) * (int(images.shape[1]) if len(tuple(images.shape)) == 5 else 1)
         nt = int(ids.shape[1])
         B = int(ids.shape[0])
         return logits.reshape(B, ni + nt, self.vocab_size)[:, ni:, :]
