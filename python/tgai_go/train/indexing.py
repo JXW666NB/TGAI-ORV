@@ -232,6 +232,26 @@ def _require_not_cuda(*ts):
             raise NotImplementedError("该索引算子暂不支持 CUDA 张量（host 参考实现）")
 
 
+def _cuda_int64_result(cpu_t):
+    """R152: CPU int64 Tensor → CUDA int64 Tensor（h2d fp32 传输，同 R147 argwhere / R149 matrix_rank）。"""
+    from . import _cuda as _cuda_fn, _wrap_dtype
+    rt = _cuda_fn()
+    arr = np.asarray(cpu_t.to_numpy(), np.float32)
+    return Tensor._from_gpu(rt.h2d(np.ascontiguousarray(arr)), dtype=_wrap_dtype(np.dtype("int64")))
+
+
+def _cuda_result_tensor(cpu_t):
+    """R152: CPU 结果 Tensor → CUDA：float → .cuda()；int64/bool → _from_gpu 保 dtype。"""
+    arr = np.asarray(cpu_t.to_numpy())
+    if arr.dtype == np.bool_ or np.issubdtype(arr.dtype, np.integer):
+        from . import _cuda as _cuda_fn, _wrap_dtype
+        rt = _cuda_fn()
+        dt = np.dtype("bool") if arr.dtype == np.bool_ else np.dtype("int64")
+        return Tensor._from_gpu(rt.h2d(np.ascontiguousarray(arr.astype(np.float32))),
+                                dtype=_wrap_dtype(dt))
+    return Tensor(np.ascontiguousarray(arr.astype(np.float32))).cuda()
+
+
 def _int64_dtype():
     from . import int64
     return int64
@@ -659,6 +679,11 @@ def argmin(input, dim=None, keepdim=False):
 
 def nonzero(input, as_tuple=False):
     """torch.nonzero 语义：[N, ndim] int64 或 as_tuple=True 时每维一个 1D int64 tensor。"""
+    if isinstance(input, Tensor) and _is_cuda(input):
+        r = nonzero(Tensor(np.ascontiguousarray(input.to_numpy())), as_tuple=as_tuple)  # R152 host fallback
+        if as_tuple:
+            return tuple(_cuda_int64_result(x) for x in r)
+        return _cuda_int64_result(r)
     a = _as_np(input)
     nz = np.nonzero(a != 0)
     if as_tuple:
@@ -670,6 +695,12 @@ def nonzero(input, as_tuple=False):
 
 def unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None):
     """torch.unique 语义（1-D 或按 dim；sorted=True 升序；返回唯一值/可选的 inverse/counts）。"""
+    if isinstance(input, Tensor) and _is_cuda(input):
+        r = unique(Tensor(np.ascontiguousarray(input.to_numpy())), sorted=sorted,   # R152 host fallback
+                   return_inverse=return_inverse, return_counts=return_counts, dim=dim)
+        if isinstance(r, tuple):
+            return tuple(_cuda_result_tensor(x) for x in r)
+        return _cuda_result_tensor(r)
     a = _as_np(input)
     if dim is None:
         flat = a.reshape(-1)

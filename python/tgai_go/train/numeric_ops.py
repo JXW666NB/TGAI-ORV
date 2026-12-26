@@ -299,6 +299,16 @@ def searchsorted(sorted_sequence, values, *, out_int32=False, right=False,
     """
     s = _as_tensor(sorted_sequence)
     v = _as_tensor(values)
+    if _is_cuda(s) or _is_cuda(v):
+        # R152: host fallback —— numpy 查表 → int64 CUDA 结果
+        res = searchsorted(Tensor(np.ascontiguousarray(s.to_numpy())),
+                           Tensor(np.ascontiguousarray(v.to_numpy())),
+                           out_int32=out_int32, right=right, side=side, sorter=sorter)
+        from . import _cuda as _cuda_fn, _wrap_dtype
+        rt = _cuda_fn()
+        arr = np.asarray(res.to_numpy(), np.int64)
+        return Tensor._from_gpu(rt.h2d(np.ascontiguousarray(arr.astype(np.float32))),
+                                dtype=_wrap_dtype(np.dtype("int64")))
     _require_not_cuda(s, v)
     if out_int32:
         raise NotImplementedError("searchsorted: out_int32=True 未实现"
