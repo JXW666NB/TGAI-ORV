@@ -26,7 +26,7 @@ V100 能出网（实测 `https://ntfy.sh` 200、GitHub clone 可达）。所以�
 5. 保活：`v100_ops_ensure.py`（检查 `Win32_Process` 命令行是否含 `v100_ops_agent.py`，没有就 `Popen` 拉起）
    + `v100_ops_ensure.bat` → `schtasks /create /tn V100_OPS_ENSURE /sc minute /mo 5 /tr D:\orv_ops\v100_ops_ensure.bat /f`
    （查询：下次运行 9:25:00；「只使用交互式」= 需已登录桌面会话）。
-6. **杀死-复活测试**：09:21:20 通过 `py` 杀 agent → 客户端如预期 TIMEOUT → 等 9:25 计划任务 → 再 ping。
+6. **杀死-复活测试**：09:21:20 通过 `py` 杀 agent → 客户端如预期 TIMEOUT → 9:25 计划任务到点 → **09:25:43 ping 回来 pong（host DESKTOP-5F9M8MB）** ✓ → 计划任务保活有效。
 
 ## 3. 验证（实测）
 
