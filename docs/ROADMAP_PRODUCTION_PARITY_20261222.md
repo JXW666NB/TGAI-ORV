@@ -123,6 +123,7 @@
 - **R133 进展（V100 CUDA 实测 + 标量加减修复）**：UU 远程终端恢复 V100；torch 2.6 交叉 83 passed、CUDA 42 passed；修 `x+1`/`x-1`/`1-x`/`maximum|minimum(scalar)`/`cosine_similarity` 的 CUDA 混用报错；2 个 CUDA 测试 V100 passed；host-numpy 新算子 CUDA device-drop 待统一。
 - **R134 进展（V100 ntfy ops 通道）**：`tools/v100_ops_agent.py` + `v100_ops_client.py`；V100 ping/exec 实测通过；`V100_OPS_ENSURE` 每 5 分钟保活；不再依赖 UU 窗口。
 - **R135 进展（losses CUDA）**：mse/l1/smooth_l1/huber 的 CUDA tensor-op 组合路径（clamp 恒等式代 where）+ grad 对拍 torch.cuda；nll/kl_div/bce/bce_logits/normalize/one_hot 加 _cuda_guard。V100 11 passed；全量 1773 passed/120 skipped/23 failed。
+- **R136 进展（CUDA where）**：`T.where` CUDA mask 组合 `x*m+y*(1-m)` + autograd；V100 3 个 CUDA where 测试与 torch.where 值/梯度对拍通过。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
