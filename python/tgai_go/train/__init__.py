@@ -6836,6 +6836,9 @@ from .tg_archive import (tg_save, tg_load, tg_inspect,  # noqa: E402,F401
                          tg_pack_checkpoint, tg_load_checkpoint,
                          tg_pack_checkpoint_stream, tg_unpack_checkpoint_stream,
                          tg_save_model, tg_load_model)
+# R216: TG corpus caches (tokenized windows + V3 shard container)
+from .tg_corpus import (TGCorpus, tg_save_corpus, tg_load_corpus,  # noqa: E402,F401
+                        tg_pack_shard, tg_load_shard, tg_shard_probe)
 # R52 / M1: TG4 → safetensors / dense HF directory export bridge
 from .tg_bridge import (tg_export_safetensors, tg_export_hf_dir, tg_export_gguf,  # noqa: E402,F401
                         orv_to_hf_name)

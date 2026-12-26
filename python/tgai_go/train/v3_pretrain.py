@@ -561,14 +561,14 @@ def expand_data_paths(specs):
         spec = os.path.expanduser(str(spec))
         got = []
         if os.path.isdir(spec):
-            for ext in ("*.npz", "*.npy", "*.bin"):
+            for ext in ("*.npz", "*.npy", "*.bin", "*.tg"):
                 got.extend(glob.glob(os.path.join(spec, ext)))
         elif os.path.isfile(spec):
             got.append(spec)
         else:
             got.extend(glob.glob(spec, recursive=True))
         got = [p for p in got if os.path.isfile(p)
-               and os.path.splitext(p)[1].lower() in (".npz", ".npy", ".bin")]
+               and os.path.splitext(p)[1].lower() in (".npz", ".npy", ".bin", ".tg")]
         got.sort()
         for p in got:
             key = os.path.normcase(os.path.abspath(p))
@@ -616,6 +616,23 @@ def probe_shard(path, seq, bin_dtype=None):
             return ShardInfo(path, "stream", n_tokens=n_tok, n_windows=n_tok // seq)
         raise SystemExit("npy 张量维度应为 1 或 2，实际 %s：%s。修法：导出成 (N,T) 或扁平流"
                          % (shape, path))
+    if ext == ".tg":
+        from tgai_go.train import tg_corpus as _TGC
+        md = _TGC.tg_shard_probe(path)
+        shp = md["shape"]
+        if len(shp) == 2:
+            n_rows, width = int(shp[0]), int(shp[1])
+            return ShardInfo(path, "tg", n_rows=n_rows, width=width,
+                             n_tokens=n_rows * width,
+                             n_windows=n_rows * (width // seq),
+                             has_labels=md.get("has_labels", False))
+        if len(shp) == 1:
+            n_tok = int(shp[0])
+            return ShardInfo(path, "tg", n_tokens=n_tok,
+                             n_windows=n_tok // seq,
+                             has_labels=md.get("has_labels", False))
+        raise SystemExit("TG shard 的 input_ids 维度应为 1 或 2，实际 %s：%s"
+                         % (shp, path))
     # .bin
     if not bin_dtype:
         raise SystemExit(
@@ -740,6 +757,12 @@ class PackedCorpus(object):
         elif info.fmt == "bin":
             ids = np.memmap(info.path, dtype=_BIN_DTYPES[str(self.bin_dtype)], mode="r")
             lab, seg = None, None
+        elif info.fmt == "tg":
+            from tgai_go.train import tg_corpus as _TGC
+            _d = _TGC.tg_load_shard(info.path)
+            ids = np.asarray(_d["input_ids"])
+            lab = np.asarray(_d["labels"]) if _d.get("labels") is not None else None
+            seg = np.asarray(_d["seg_id"]) if _d.get("seg_id") is not None else None
         else:                                   # pragma: no cover
             raise SystemExit("未知分片格式 %r" % (info.fmt,))
         got = (ids, lab, seg)
@@ -752,7 +775,7 @@ class PackedCorpus(object):
         info = self.infos[si]
         ids, lab, seg = self._load(si)
         Tlen = self.seq
-        if info.fmt in ("npz", "npy2d"):
+        if info.fmt in ("npz", "npy2d") or (info.fmt == "tg" and info.n_rows is not None):
             n_win = info.width // Tlen
             row = int(k) // n_win
             off = (int(k) % n_win) * Tlen
@@ -814,7 +837,7 @@ class PackedCorpus(object):
         """开训前先扫第一个分片的头部：max(token id) 必须 < vocab（早失败）。"""
         ids, _lab, _seg = self._load(0)
         info = self.infos[0]
-        if info.fmt in ("npz", "npy2d"):
+        if info.fmt in ("npz", "npy2d") or (info.fmt == "tg" and info.n_rows is not None):
             n = min(int(info.n_rows), int(n_rows))
             block = np.asarray(ids[:n])
         else:
