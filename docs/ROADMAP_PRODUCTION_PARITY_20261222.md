@@ -147,6 +147,7 @@
 - **R157 进展（numeric_ops CUDA）**：nan_to_num/isnan/isinf/isfinite/logcumsumexp/diff host-fallback；addmm/outer/tensordot 解 guard 走组合；V100 4 passed。
 - **R158 进展（prod/amax/amin/cumprod CUDA）**：host-fallback 四个；V100 3 passed；any/all 探针 ValueError 追查为CPU 同样现象（Tensor.__gt__ 返 ndarray），非 CUDA bug。
 - **R159 进展（bincount CUDA）**：numeric_ops 最后一个 host-only op 接 CUDA；V100 2 passed；numeric_ops CUDA 全覆盖。
+- **R160 进展（CUDA 回归审计 #2）**：V100 `-k cuda` 157 passed/1 skipped（+52）；本地 1773/221/24（同基线）；R151–R159 总结与剩余 gap 入档。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
