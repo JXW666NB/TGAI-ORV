@@ -1,0 +1,90 @@
+# `.pt` 拆解 → `.TG` 对齐表（R217，2026-12-27）
+
+> 目标：`.TG ≈ .pt`，用户换 API 后语义无感。本文从**实测**的一个 V2.7 `.pt` 文件出发，
+> 列出 `.pt` 的用途、`.TG` 的对应能力与差距。
+
+## 1. `.pt` 文件里到底是什么（实测 `D:\tgai_nlp\checkpoints\TGAI MINI\last_step.pt`, 61.6 MB）
+
+```
+zip entries: 272
+  last_step.pt/data.pkl                28,606 B   ← 对象图（pickle PROTO 2）
+  last_step.pt/data/0 .. data/265       266 个   ← 原始 storage 字节（64B 对齐）
+  last_step.pt/.format_version          b"1"
+  last_step.pt/.storage_alignment       b"64"
+  last_step.pt/byteorder                b"little"
+  last_step.pt/version                  b"3\n"
+  last_step.pt/.data/serialization_id   ...
+```
+
+`data.pkl` 顶层是个 dict（**checkpoint dict**），实测内容：
+
+| key | 类型 / 形状 |
+|---|---|
+| `epoch` | int (18) |
+| `global_step` | int (110850) |
+| `best_ppl` | float |
+| `model_state_dict` | `OrderedDict[str, Tensor]` 81 个，`token_embedding.weight` (8192,192), `blocks.0.ln1.weight`, `blocks.0.attn.q_proj.weight`, `blocks.0.attn.rope.cos` (1,1,128,32) … 共 6,738,624 参数，全 fp32 |
+| `optimizer_state_dict` | `{"state": {i: {"step": 0-d Tensor, "exp_avg": Tensor, "exp_avg_sq": Tensor}}, "param_groups":[{"lr", "betas":(0.9,0.95), "eps", "weight_decay", "amsgrad", "maximize", "foreach": None, "capturable", "differentiable", "fused", "decoupled_weight_decay", "params":[68 个 index]}]}`，state 62 条 |
+| `model_config` | dict 9 个标量（vocab_size/d_model/n_layers/n_heads…） |
+
+- `torch.load(..., weights_only=True)` **能读**这个文件（全是 Tensor + 基础类型 + dict/list/tuple）。
+- `torch.save(obj, f)` 的语义：**pickle 任意 Python 对象图**，其中 Tensor 用 persistent_id
+  指向 storage；同一 storage 可被多个 Tensor 共享（view / tied weights）；支持文件名或 file-like 对象。
+- `torch.load(f, map_location=..., weights_only=..., mmap=...)`：torch 2.6+ 默认 `weights_only=True`
+  （限制反序列化白名单；False 才执行任意 pickle 代码）；`map_location` 可为 str/device/dict/callable；
+  `mmap=True` 可零拷贝映射。
+- `.pt` 还有另一种形态：`torch.jit.save` 的 TorchScript 归档（`code/` + `constants.pkl`）——
+  与 `torch.save` 的 .pt 不是一回事，**不在对齐范围**（ORV 无 TorchScript）。
+
+## 2. `.pt` 的用途（从实测 + V2.7 `train.py`）
+
+| # | 用途 | 例子 |
+|---|---|---|
+| U1 | `state_dict` | `{"name": Tensor}` / `OrderedDict`（推理/续训） |
+| U2 | **完整 checkpoint dict** | `{epoch, global_step, model_state_dict, optimizer_state_dict, scheduler_state_dict, best_ppl, model_config}`（含 str/int/float/bool/None/tuple/list） |
+| U3 | **优化器状态** | `{"state": {i: {step(0-d tensor), exp_avg, exp_avg_sq}}, "param_groups": [...]}`；step 是 0 维 Tensor |
+| U4 | scheduler / 训练标量状态 | dict of ints/floats/lists |
+| U5 | **整个模型对象** | `torch.save(model)`（pickle 模块对象 + 类路径） |
+| U6 | **任意 Python 对象** | dataclass / list of tuples / numpy arrays / 共享引用 / 循环引用 |
+| U7 | **语料缓存** | V2.7 旧 `.pt` = `{inputs, targets, masks}` Tensor；多模态 `[(image_path,text)]`、pack units list |
+| U8 | `weights_only=True` **安全加载** | 只允许 Tensor+基础类型；任意对象要显式 `weights_only=False` |
+| U9 | `map_location` / `mmap=True` / file-like | 加载到 cpu/cuda；零拷贝；`with open(...) as f` |
+| U10 | 格式互操作 | `.pt → safetensors/HF/GGUF`（转换工具链） |
+| U11 | 原子写习惯 | 先 `.tmp` 再 `os.replace`（V2.7 `_atomic_save`） |
+
+## 3. `.TG` 对齐矩阵（R217 后）
+
+| `.pt` 能力 | `.TG` 对应 | 状态 |
+|---|---|---|
+| U1 state_dict（ndarray / ORV Tensor，任意 dtype、0-d、空） | `tg_save` safe OBJ / `tg_load` | ✅（R52…） |
+| U2 checkpoint dict（含 model_config / 标量 / tuple / None） | `tg_save` safe OBJ；`--ckpt-single-tg` 单文件；`tg_pack_checkpoint(_stream)` | ✅（R211-213） |
+| U3 优化器状态 | `tg_save(..., optimizer=opt.state_dict())` → **SEC_OPT**；`tg_load(with_optimizer=True)`；ORV 各 optimizer 有 torch 风格 `state_dict/load_state_dict`（R132） | ✅ R215 |
+| U4 scheduler/标量 | safe OBJ dict | ✅ |
+| U5 整个模型 | `tg_save_model` / `tg_load_model`（safe：class+config+state_dict）；`tg_save(path, module)`→PKL 整对象 | ✅ R215 |
+| U6 任意对象 | PKL（`allow_objects=True`，同 `weights_only=False` 信任边界）；**共享引用 / 循环引用** safe 模式现在也支持（ref 节点，R217） | ✅（R217 补） |
+| U7 语料缓存 | `orv_corpus/1`（窗口缓存，mmap `TGCorpus`）+ `orv_shard/1`（V3 分片容器，PackedCorpus 认 fmt=tg） | ✅ R216 |
+| U8 weights_only 默认安全 | `tg_load(weights_only=True, allow_objects=False)` 默认；遇 PKL 先拒 | ✅ |
+| U9a map_location | `'cpu'` / `'cuda'`（→ORV CUDA Tensor） / **dict 形式（R217）**；callable 不支持 | ✅（callable ✗） |
+| U9b mmap | TG4 本身 mmap；`TGCorpus`/TG4 权重按名 mmap；`tg_load` 整体是 copy；无 `mmap=True` 开关 | ⚠ 部分 |
+| U9c file-like | `tg_save/tg_load` 只接受 path | ✗ |
+| U10 ↔.pt / HF / GGUF | `tg_pt.py`（.TG↔.pt）；HF dense 导出（Llama/Qwen2/3）；GGUF f32/f16/q8_0 | ✅ dense；MoE ✗ |
+| U11 原子写 | `tg_save` 直接 open(path,'wb')（非原子）；checkpoint 层 single-tg 也非原子 | ✗ 待补 |
+| 共享 storage / view 的 stride | safe 存 C-order 值（逐值相同，stride/共享 storage 丢失）；**同对象重复引用** R217 起保留 identity | ⚠ |
+| state_dict `_metadata` 属性 | 未保存（我们存普通 dict） | ✗ 可忽略 |
+| TorchScript `.pt` | 不支持（范围外） | — |
+
+## 4. R217 本轮实际改了什么
+
+- `tg_archive._enc_value/_dec_value`：safe OBJ 增加 **memo + `{"t":"ref","id":n}`** 节点 →
+  共享引用与**循环引用**在 safe 模式下也能往返（`tg_save({"a":arr,"b":arr})` 后 `o["a"] is o["b"]`）。
+  兼容：无 id 的旧 manifest 照常解；旧 reader 遇 ref 会报 unknown node（新特性文件用新 reader 读）。
+- `_apply_map_location`：支持 torch 风格 **dict** map_location（取目标 device；全 cpu→不动；未知→NotImplementedError）。
+- 测试 `tests/test_tg_shared_refs_r217.py` 5 passed（共享 ndarray / 共享容器 / 自引用 dict+list / tied weights / dict map_location）。
+
+## 5. 还差的（按重要性）
+
+1. **file-like 对象**（`with open(p,'rb') as f: tg_load(f)`）与 `mmap=True` 开关。
+2. **原子写**（`.tmp` + `os.replace`）——`tg_save`/single-tg 目前直接写目标路径。
+3. stride/非连续张量、共享 storage 的视图语义（现在只保值）。
+4. `map_location` callable。
+5. MoE 的 HF/GGUF 转换。

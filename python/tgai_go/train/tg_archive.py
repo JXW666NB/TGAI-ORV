@@ -81,8 +81,15 @@ def _to_numpy(x):
     return np.array(x.detach().cpu().numpy(), copy=True)
 
 
-def _enc_value(x, active, depth=0, counter=None):
-    """Encode one safe object.  Raises TypeError for unsupported/cyclic input."""
+def _enc_value(x, active, depth=0, counter=None, memo=None):
+    """Encode one safe object.  Raises TypeError for unsupported/cyclic input.
+
+    ``memo`` (id(obj) -> node id) makes **shared references** (and reference
+    cycles) encodable: a repeated occurrence of the same object becomes
+    ``{"t": "ref", "id": n}`` instead of a duplicated copy — matching
+    torch.save, which keeps object identity/storage sharing
+    (e.g. a tied weight referenced from two state_dict keys).
+    """
     if depth > _MAX_DEPTH:
         raise ValueError("safe TG object 嵌套深度超过上限 %d（请改用 PKL/allow_objects=True）"
                          % _MAX_DEPTH)
@@ -100,6 +107,18 @@ def _enc_value(x, active, depth=0, counter=None):
             # JSON has no NaN/Inf: keep IEEE bits
             return {"t": "float", "v": struct.pack("<d", x).hex()}
         return {"t": "scalar", "v": x}
+    oid = id(x)
+    if memo is not None and oid in memo:
+        return {"t": "ref", "id": memo[oid]}
+
+    def _nid(node):
+        if memo is None:
+            return node
+        nid = len(memo)
+        memo[oid] = nid
+        node["id"] = nid
+        return node
+
     if t is np.ndarray or _is_tensor_like(x):
         arr = x if t is np.ndarray else _to_numpy(x)
         if arr.dtype.hasobject:
@@ -111,30 +130,37 @@ def _enc_value(x, active, depth=0, counter=None):
         n = int(arr.nbytes)
         if n > _MAX_ARRAY_BYTES:
             raise ValueError("safe TG array 过大：%d bytes > 上限 %d" % (n, _MAX_ARRAY_BYTES))
-        return {"t": "array", "dtype": arr.dtype.str, "shape": shape,
-                "nbytes": n, "raw": arr.tobytes(order="C")}
+        return _nid({"t": "array", "dtype": arr.dtype.str, "shape": shape,
+                     "nbytes": n, "raw": arr.tobytes(order="C")})
     # containers: check cycles via active id set
-    oid = id(x)
     if oid in active:
         raise TypeError("cyclic container requires PKL (allow_objects=True)")
     if t is dict:
         active.add(oid)
         try:
-            return {"t": "dict", "items": [[_enc_value(k, active, depth + 1, counter),
-                                            _enc_value(v, active, depth + 1, counter)]
-                                          for k, v in x.items()]}
+            node = _nid({"t": "dict", "items": []})
+            for k, v in x.items():
+                node["items"].append([_enc_value(k, active, depth + 1, counter, memo),
+                                      _enc_value(v, active, depth + 1, counter, memo)])
+            return node
         finally:
             active.discard(oid)
     if t is list:
         active.add(oid)
         try:
-            return {"t": "list", "items": [_enc_value(v, active, depth + 1, counter) for v in x]}
+            node = _nid({"t": "list", "items": []})
+            for v in x:
+                node["items"].append(_enc_value(v, active, depth + 1, counter, memo))
+            return node
         finally:
             active.discard(oid)
     if t is tuple:
         active.add(oid)
         try:
-            return {"t": "tuple", "items": [_enc_value(v, active, depth + 1, counter) for v in x]}
+            node = _nid({"t": "tuple", "items": []})
+            for v in x:
+                node["items"].append(_enc_value(v, active, depth + 1, counter, memo))
+            return node
         finally:
             active.discard(oid)
     try:
@@ -142,9 +168,11 @@ def _enc_value(x, active, depth=0, counter=None):
         if t is OrderedDict:
             active.add(oid)
             try:
-                return {"t": "odict", "items": [[_enc_value(k, active, depth + 1, counter),
-                                                 _enc_value(v, active, depth + 1, counter)]
-                                                for k, v in x.items()]}
+                node = _nid({"t": "odict", "items": []})
+                for k, v in x.items():
+                    node["items"].append([_enc_value(k, active, depth + 1, counter, memo),
+                                          _enc_value(v, active, depth + 1, counter, memo)])
+                return node
             finally:
                 active.discard(oid)
     except Exception:
@@ -155,7 +183,7 @@ def _enc_value(x, active, depth=0, counter=None):
 
 def _encode_safe(obj):
     """Return (manifest_dict, blob_bytes).  No pickle is used."""
-    tree = _enc_value(obj, set(), 0, [0])
+    tree = _enc_value(obj, set(), 0, [0], {})
     blob = bytearray()
 
     def freeze(node):
@@ -192,6 +220,11 @@ def _dec_value(node, blob, memo, depth=0, counter=None):
     if not isinstance(node, dict) or "t" not in node:
         raise TGArchiveError("malformed OBJ node")
     typ = node["t"]
+    if typ == "ref":
+        nid = node.get("id")
+        if nid is None or nid not in memo:
+            raise TGArchiveError("OBJ dangling ref %r" % (nid,))
+        return memo[nid]
     if typ == "scalar":
         return node["v"]
     if typ == "float":
@@ -216,13 +249,27 @@ def _dec_value(node, blob, memo, depth=0, counter=None):
             raise TGArchiveError("OBJ array byte length mismatch")
         arr = np.frombuffer(blob, dtype=np.dtype(node["dtype"]), count=nb // np.dtype(node["dtype"]).itemsize,
                             offset=off).reshape(shape).copy()
+        if "id" in node:
+            memo[int(node["id"])] = arr
         return arr
-    if typ in ("list", "tuple"):
+    if typ == "list":
+        out = []
+        if "id" in node:
+            memo[int(node["id"])] = out
+        for ch in node["items"]:
+            out.append(_dec_value(ch, blob, memo, depth + 1, counter))
+        return out
+    if typ == "tuple":
         vals = [_dec_value(ch, blob, memo, depth + 1, counter) for ch in node["items"]]
-        return vals if typ == "list" else tuple(vals)
+        out = tuple(vals)
+        if "id" in node:
+            memo[int(node["id"])] = out
+        return out
     if typ in ("dict", "odict"):
         from collections import OrderedDict
         d = OrderedDict() if typ == "odict" else {}
+        if "id" in node:
+            memo[int(node["id"])] = d
         for k, v in node["items"]:
             d[_dec_value(k, blob, memo, depth + 1, counter)] = _dec_value(
                 v, blob, memo, depth + 1, counter)
@@ -334,8 +381,19 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None):
                              % (len(_js2), _MAX_MANIFEST_BYTES))
         opt_payload = _OBJ_MAGIC + _HDR.pack(len(_js2)) + _js2 + _b2
         arc["has_optimizer"] = True
-    tg4.write_tg4_stream(path, iter(()), _PLACEHOLDER_CFG, arc=arc,
-                         extra_sections=extras, opt=opt_payload)
+    # 原子写（同 torch/V2.7 `_atomic_save` 习惯）：先写 .tmp 再 os.replace
+    out_path = str(path) + ".tmp"
+    try:
+        tg4.write_tg4_stream(out_path, iter(()), _PLACEHOLDER_CFG, arc=arc,
+                             extra_sections=extras, opt=opt_payload)
+        os.replace(out_path, str(path))
+    except BaseException:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -373,6 +431,12 @@ def _apply_map_location(obj, map_location):
     same as torch.load); containers are walked recursively.
     """
     if map_location in (None, "cpu", "cpu:0"):
+        return obj
+    if isinstance(map_location, dict):
+        # torch 兼容 dict 形式（storage -> location）；这里没有 storage 标签，统一取目标 device
+        for v in map_location.values():
+            if v not in (None, "cpu", "cpu:0"):
+                return _apply_map_location(obj, v)
         return obj
     dev = str(map_location)
     if not dev.startswith("cuda"):
