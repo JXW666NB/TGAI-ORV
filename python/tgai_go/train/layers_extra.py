@@ -238,6 +238,12 @@ class _BatchNorm(Module):
             y = y.mean(axis=ax)
         return y
 
+    def reset_running_stats(self):
+        """torch 同名方法：running_mean=0、running_var=1、num_batches_tracked=0（R177）。"""
+        self.running_mean = np.zeros(self.num_features, np.float32)
+        self.running_var = np.ones(self.num_features, np.float32)
+        self.num_batches_tracked = 0
+
     def forward(self, x):
         x = _as_tensor(x)
         shape = tuple(int(s) for s in x.shape)
