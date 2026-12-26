@@ -272,7 +272,7 @@ def _trapezoid_cuda(y, x, dx, dim):
         wsh = [1] * nd
         wsh[d] = n
         w_t = Tensor(w.reshape(wsh)).cuda()
-        return (y * w_t).sum(dim=d) * float(dx)
+        return (y * w_t).sum(axis=d) * float(dx)
     xt = _as_tensor(x)
     if getattr(xt, "device", "cpu") != "cuda":
         xt = xt.cuda()
@@ -288,7 +288,7 @@ def _trapezoid_cuda(y, x, dx, dim):
         dxs = dxs.reshape(*wsh)
     else:
         dxs = xt[idx_hi] - xt[idx_lo]
-    return (seg * dxs).sum(dim=d)
+    return (seg * dxs).sum(axis=d)
 
 
 def trapezoid(y, x=None, dx=1.0, dim=-1):
