@@ -979,7 +979,9 @@ def _index_put_cuda(t, indices, values, accumulate):
                            requires_grad=need, _parents=(t, v))
     if getattr(t, "requires_grad", False):
         def bw(g, grads):
-            gg = np.asarray(g.to_numpy(), np.float32)
+            gg = np.asarray(g.to_numpy(), np.float32).copy()
+            if not accumulate:
+                gg[tuple(np.broadcast_to(ix, target_shape) for ix in idx_tuple)] = 0.0
             _acc(grads, t, rt.h2d(np.ascontiguousarray(gg)))
         out._backward = bw
     return out
@@ -1125,7 +1127,10 @@ def index_put(input, indices, values, accumulate=False):
     out = Tensor(np.ascontiguousarray(a), requires_grad=need, _parents=(t, v))
     if getattr(t, "requires_grad", False):
         def bw(g, grads):
-            gg = np.asarray(g, np.float32)
+            gg = np.asarray(g, np.float32).copy()
+            if not accumulate:
+                # R156c: torch 语义：accumulate=False 时被写位置对 input 的梯度为 0
+                gg[tuple(np.broadcast_to(ix, target_shape) for ix in idx_tuple)] = 0.0
             old = grads.get(id(t)); grads[id(t)] = gg if old is None else old + gg
         out._backward = bw
     return out
