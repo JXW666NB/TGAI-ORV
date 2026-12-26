@@ -152,6 +152,7 @@
 - **R162 进展（nanmedian(dim=None) CUDA）**：host-fallback 实现 + 测试；V100 实测确认 torch grad 约定；**ntfy 429 → V100 验证待补**。
 - **R163 进展（isclose CUDA）**：host-fallback 实现 + 测试；V100 验证 pending（ntfy daily quota，与 R162 一起排队）。
 - **R164 状态快照**：本地全量 1773/225/24（同基线）；V100 验证排队（R162/R163 pending，ntfy daily quota）。
+- **R165 进展（unique(dim=...) CPU）**：实现 dim 版 unique（PyT 对拍）；CUDA 走 R152 递归自动覆盖（待 V100）；本地 4 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 

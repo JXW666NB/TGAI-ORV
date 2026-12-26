@@ -850,7 +850,35 @@ def unique(input, sorted=True, return_inverse=False, return_counts=False, dim=No
         if return_counts:
             res.append(Tensor(np.ascontiguousarray(counts), dtype=_int64_dtype()))
         return tuple(res) if (return_inverse or return_counts) else res[0]
-    raise NotImplementedError("unique(dim=...) 暂未实现")
+    # R165: dim 指定 —— 沿 dim 取唯一 slice（把 dim 挪到最前，其余维 flatten 成行 → 唯一行）
+    d = _norm_dim(dim, a.ndim, "dim")
+    n = int(a.shape[d])
+    am = np.moveaxis(a, d, 0)
+    rows = np.ascontiguousarray(am.reshape(n, -1))
+    if sorted:
+        uniq_rows, inv, cnt = np.unique(rows, axis=0, return_inverse=True, return_counts=True)
+        inv = np.asarray(inv).reshape(-1)
+    else:
+        seen = {}
+        uniq_list = []
+        inv = np.empty(n, np.int64)
+        for i in range(n):
+            key = rows[i].tobytes()
+            if key not in seen:
+                seen[key] = len(uniq_list)
+                uniq_list.append(rows[i])
+            inv[i] = seen[key]
+        uniq_rows = np.stack(uniq_list) if uniq_list else rows[:0]
+        cnt = np.bincount(inv, minlength=len(uniq_rows)).astype(np.int64) if n else np.zeros(0, np.int64)
+    u = int(uniq_rows.shape[0])
+    vals = np.moveaxis(uniq_rows.reshape((u,) + am.shape[1:]), 0, d)
+    vals = np.ascontiguousarray(vals.astype(np.float32) if np.issubdtype(vals.dtype, np.floating) else vals)
+    res = [Tensor(vals)]
+    if return_inverse:
+        res.append(Tensor(np.ascontiguousarray(inv), dtype=_int64_dtype()))
+    if return_counts:
+        res.append(Tensor(np.ascontiguousarray(cnt), dtype=_int64_dtype()))
+    return tuple(res) if (return_inverse or return_counts) else res[0]
 
 
 def _scatter_add_cuda(t, dim, index, src):
