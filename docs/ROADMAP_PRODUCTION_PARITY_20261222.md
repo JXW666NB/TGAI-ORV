@@ -163,6 +163,7 @@
 - **R173 进展（BatchNorm momentum=None）**：累积平均 + num_batches_tracked；对拍 torch；本地 19 passed。
 - **R174 本地全量回归**：1809 passed / 228 skipped / 24 failed（同基线，+36 passed）；V100 待补队列 5 项。
 - **R176 进展（pooling ceil_mode）**：MaxPool/AvgPool ceil_mode=True（ceil 尺寸+裁窗+inpad 分母）；值+grad 对拍 torch；本地 40 passed。
+- **R177 进展（BatchNorm reset_running_stats）**：torch 同名方法；本地 20 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
