@@ -35,3 +35,25 @@ un.log）：23:59:18 发出 → 到 00:24 仍无结果 → 25min 的 subprocess 
 - UU 终端远控此时显示「与被控端的连接已断开」→ 暂时不能靠 UU 救。
 - 结论不变：**min_out=5e6 的 10 步不稳定（崩溃/挂死）→ 不可用**；下一步先要看到 
 un.log 的尾巴（read 可能被 429 挡住）。
+
+
+## 补 2（00:29 拿到 run.log / train_log）——第 3 次其实跑到 step6，崩在 routing 的 D2H
+
+- run.log 的 traceback（4027 字节）：
+  `_f_mlp` → `_mlp_half` → `CLI._route_quantile(hn, L["router"], top_k, _bias)` → `idx_buf.to_numpy()` → `cuda.py d2h` →
+  `cuMemcpyDtoHAsync 失败 rc=700 an illegal memory access`。即崩在**路由的 D2H 读回**（async copy 报错 → 实际非法访存多半在更早的 kernel）。
+- train_log 11 行 = run1(3 行 step0–2) + run2(1 行 step0) + **run3 的 7 行 step0–6**。→ run3 是**跑到 step6 之后**才崩的（不是挂死）。
+- run3 的 loss 轨迹（对 R192 fp32 10 步）：
+
+  | step | fp32 | **5e6 run3** | 默认 amp |
+  |---|---|---|---|
+  | 0 | 11.700353 | 11.700404 (+5.1e-5) | 11.700650 |
+  | 1 | 11.702019 | 11.701954 (−6.5e-5) | 11.702275 |
+  | 2 | 11.696866 | 11.697163 (+3.0e-4) | 11.697271 |
+  | 3 | 11.687444 | 11.688042 (+6.0e-4) | 11.689782 |
+  | 4 | 11.681282 | 11.681… | 11.685107 |
+
+  → **5e6 的 loss 轨迹比默认 amp 贴 fp32 得多**（单步质量结论成立）；但 step 时 79.9→81.4→91.9→92.4s **越来越慢**（可疑：泄漏/碎片）。
+- 之后 00:29:33 起再发的 readrunlog / status 都没回应（00:35 ping timeout）→ ntfy 又 429 或 agent 状态不明。
+- 待查：非法访存源自哪儿。可疑点：`_f16_scratch` grow-only 的「换大 buffer 就丢旧 buffer」、fp16 与 fp32 路径混跑时 buffer 生命周期/流同步；
+  以及 step 时间渐增（是否泄漏）。
