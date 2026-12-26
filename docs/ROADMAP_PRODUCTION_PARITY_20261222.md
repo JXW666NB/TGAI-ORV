@@ -160,6 +160,7 @@
 - **R170 进展（AvgPool count_include_pad=False）**：实现有效元素均值分母（值+grad 对拍 torch）；本地 20 passed。
 - **R171 进展（BatchNorm track_running_stats=False）**：train/eval 都用 batch 统计且不更新 running；值+grad 对拍 torch；本地 23 passed。
 - **R172 进展（AvgPool divisor_override）**：支持 divisor_override（int 分母）；值+grad 对拍 torch；本地 26 passed。
+- **R173 进展（BatchNorm momentum=None）**：累积平均 + num_batches_tracked；对拍 torch；本地 19 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
