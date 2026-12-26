@@ -28,6 +28,11 @@ __all__ = ["cummax", "cummin", "trace", "argwhere", "clip", "signbit", "triu_ind
 
 
 def _np(t):
+    # R144: CUDA 输入 → 明确报错（此前 to_numpy 后静默返回 CPU 张量 = device drop）
+    if getattr(t, "device", "cpu") == "cuda":
+        raise NotImplementedError(
+            "misc_ops: CUDA 输入尚未实现（host numpy 参考实现，以前会静默返回 CPU 张量）"
+            + "。修法：先 .cpu() 再算；clip 已支持 CUDA")
     return np.asarray(t.to_numpy() if hasattr(t, "to_numpy") else t, np.float32)
 
 
