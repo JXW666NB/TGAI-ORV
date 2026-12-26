@@ -32,3 +32,14 @@
 
 ## 证据
 - V100：`D:\orv_r133\_r183_prof.out`、`_r183_prof/`、`_r182_orv_amp_gemm_timing/`；本机：`_r52_5090/r183_gdump_analysis.py`、`r183_gdump_match_by_value.py`
+
+
+## R183 补：gdump 现在带参数名（已 V100 实测）
+
+- 代码：`v3_pretrain._dump_grad_norms(params, path, names=None)` → 输出 `{"n", "rows", "names"}`；调用点传 `names=param_names(P)`。
+  本地小配置验证：`param_names(P)`（param_slots 顺序）与 `CLI.params_of(P)` **numel 全对齐**（35/35）。
+- V100 实测（满配置 `--amp off` 1 步，`TG_DP_DUMP_GRADS=...\g ` → 文件 `g .rank0.step0`）：
+  1090 条，`names` 存在（`['emb','ln_f','head','layers.0.ln1',...,'layers.0.W2.8',...]`），
+  sqrt(sum(rows)) = **0.820326** = step0 gnorm 0.820 ✓ → 名称/行顺序可信。
+- 下一步：`FP.map_weights/set_orv` 造 ORV 的 PyT-init checkpoint → `--init-from` → V100 同初值 2 步 dump（带名字）
+  + PyT 侧同初值 dump（需在 V100 的 `train_v3.py` 加 `TG_PYT_DUMP_GRADS` 钩子）→ 精确逐参数 step1 归因。
