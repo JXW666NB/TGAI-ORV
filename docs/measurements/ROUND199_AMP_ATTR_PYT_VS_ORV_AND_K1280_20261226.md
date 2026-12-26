@@ -1,5 +1,8 @@
 # R199 — AMP 归因 2/2：PyT amp16 同初值 grad 几乎= fp32（med 0.06%）；ORV amp 5.06%；`TG_FP16_MAX_K=1280` 只修一部分
 
+> ⚠ **R201 更正**：表中「ORV fp32 / ORV amp step0 loss 11.66988868 / 11.69695298 (+0.0270)」是把 fp32 的 **ce_loss** 与 amp 的 **loss(ce+aux)** 比；
+> 正确同字段比：fp32 loss 11.69687853、amp loss 11.69695298 → +7.44e-5（ce_loss +7.45e-5）。『ORV amp +0.0270』作废。其余（grad 比、K1280）有效。
+
 （接 R196/R197。全在 UU 终端 session2 上跑，ntfy 仍 429。）
 
 ## 1. PyT amp16 同初值 1 步（seed42 默认初值 = `_r185_pytinit_params` 的来源；`TG_PYT_DUMP_GRADS` → `_r198_gdump_pyt_amp/g.step0`）
