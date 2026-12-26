@@ -9784,8 +9784,8 @@ class CudaRuntime:
         cache = getattr(self, "_f16_cache", None)
         pinned = getattr(self, "_f16_pinned", None)
         p = int(src_ptr)
-        if (not pinned or p not in pinned) and not getattr(self, "_f16_cache_any", False):
-            # 没有登记 ⇒ 内容随时可能变，只能现 cast（`TG_AMP_ACT_CACHE=1` 的实验例外）
+        if not pinned or p not in pinned:
+            # 没有登记 ⇒ 内容随时可能变，只能现 cast
             return self._cast_flat_ptr(p, count, True)
         if cache is None:
             cache = {}
@@ -9846,14 +9846,8 @@ class CudaRuntime:
                     cache.pop(k, None)
 
     def f16_cache_enable(self, on=True):
-        """打开/关闭 fp16 GEMM 的权重影子缓存。关闭时清空。
-
-        `TG_AMP_ACT_CACHE=1`（默认关）时，**激活**也进 fp16 影子缓存（按 ptr+count 键，
-        地址归还池子时 `_f16_cache_drop_ptr` 立即失效）。实验开关：先对拍 loss/gnorm 再谈提速。
-        """
+        """打开/关闭 fp16 GEMM 的权重影子缓存。关闭时清空。"""
         self._f16_cache_on = bool(on)
-        self._f16_cache_any = bool(on) and os.environ.get(
-            "TG_AMP_ACT_CACHE", "0").strip().lower() not in ("", "0", "false", "no", "off")
         if not on:
             self.f16_cache_clear()
         return self._f16_cache_on
@@ -9970,9 +9964,8 @@ class CudaRuntime:
         # 两种情况都不再"每次调用新分配"，这正是压掉 fp16 收益的地方。
         pinned = getattr(self, "_f16_pinned", None) or ()
         cache_on = bool(getattr(self, "_f16_cache_on", False))
-        _any = cache_on and bool(getattr(self, "_f16_cache_any", False))
-        a_cached = cache_on and (int(A) in pinned or _any)
-        b_cached = cache_on and (int(B) in pinned or _any)
+        a_cached = cache_on and int(A) in pinned
+        b_cached = cache_on and int(B) in pinned
         if a_cached:
             a16 = self._cast_f16_cached(A, na)
         if b_cached:
