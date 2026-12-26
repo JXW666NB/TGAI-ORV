@@ -133,7 +133,10 @@ def dropout(input, p=0.5, training=True, inplace=False):
     shape = tuple(int(s) for s in x.shape)
     keep = (np.random.random(shape) >= pf).astype(np.float32)
     mask = keep * (1.0 / (1.0 - pf))
-    return x * Tensor(mask, requires_grad=False)
+    mt = Tensor(mask, requires_grad=False)
+    if getattr(x, "device", "cpu") == "cuda":
+        mt = mt.cuda()                       # R143: CUDA 上 mask 须同设备
+    return x * mt
 
 
 def gumbel_softmax(logits, tau=1.0, hard=False, dim=-1, eps=1e-10):
@@ -151,6 +154,8 @@ def gumbel_softmax(logits, tau=1.0, hard=False, dim=-1, eps=1e-10):
     u = np.random.random(shape)
     g = -np.log(-np.log(np.clip(u, eps, 1.0 - eps))).astype(np.float32)
     G = Tensor(g, requires_grad=False)
+    if getattr(x, "device", "cpu") == "cuda":
+        G = G.cuda()                         # R143: CUDA 上 G 须同设备
     from .indexing import softmax as _sm
     y = _sm((x + G) * (1.0 / tf), dim=int(dim))
     if not hard:
@@ -160,4 +165,9 @@ def gumbel_softmax(logits, tau=1.0, hard=False, dim=-1, eps=1e-10):
     amax = np.argmax(yd, axis=d)
     oh = np.zeros_like(yd)
     np.put_along_axis(oh, np.expand_dims(amax, axis=d), 1.0, axis=d)
-    return Tensor(np.ascontiguousarray(oh), requires_grad=False) + y - Tensor(np.ascontiguousarray(yd), requires_grad=False)
+    oh_t = Tensor(np.ascontiguousarray(oh), requires_grad=False)
+    yd_t = Tensor(np.ascontiguousarray(yd), requires_grad=False)
+    if getattr(x, "device", "cpu") == "cuda":
+        oh_t = oh_t.cuda()
+        yd_t = yd_t.cuda()
+    return oh_t + y - yd_t
