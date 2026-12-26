@@ -59,10 +59,20 @@ class Dropout(Module):
 
 
 # ---------------- 池化：索引在主机按形状构造 ----------------
-def _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw):
-    """返回 (oh, ow, idx_full, valid_full)：idx_full 是整张量扁平索引，长度 N*C*OH*OW*kh*kw。"""
-    oh = (H + 2 * ph - kh) // sh + 1
-    ow = (W + 2 * pw - kw) // sw + 1
+def _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw, ceil_mode=False):
+    """返回 (oh, ow, idx_full, valid_full, inpad_full)：
+    idx_full 是整张量扁平索引，长度 N*C*OH*OW*kh*kw；valid=落在 input 内；inpad=落在 padded 区 [-p, H+p)。"""
+    if ceil_mode:
+        oh = -((-(H + 2 * ph - kh)) // sh) + 1
+        ow = -((-(W + 2 * pw - kw)) // sw) + 1
+        # torch: 起始落在右 padding 区的窗口被忽略
+        if oh > 1 and (oh - 1) * sh >= H + ph:
+            oh -= 1
+        if ow > 1 and (ow - 1) * sw >= W + pw:
+            ow -= 1
+    else:
+        oh = (H + 2 * ph - kh) // sh + 1
+        ow = (W + 2 * pw - kw) // sw + 1
     if oh <= 0 or ow <= 0:
         raise ValueError("池化输出尺寸非正（H=%d W=%d k=%dx%d s=%d,%d p=%d,%d → %dx%d）"
                          % (H, W, kh, kw, sh, sw, ph, pw, oh, ow) +
@@ -71,6 +81,7 @@ def _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw):
     total = N * C * oh * ow * k
     idx = np.zeros(total, dtype=np.int64)
     valid = np.zeros(total, dtype=bool)
+    inpad = np.zeros(total, dtype=bool)
     t = 0
     for n in range(N):
         for c in range(C):
@@ -82,16 +93,20 @@ def _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw):
                     for a in range(kh):
                         ih = ih0 + a
                         okh = 0 <= ih < H
+                        inph = -ph <= ih < H + ph
                         for b in range(kw):
                             iw = iw0 + b
                             if okh and 0 <= iw < W:
                                 idx[t] = base + ih * W + iw
                                 valid[t] = True
+                            if inph and -pw <= iw < W + pw:
+                                inpad[t] = True
                             t += 1
-    return oh, ow, idx, valid
+    return oh, ow, idx, valid, inpad
 
 
-def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_override=None):
+def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_override=None,
+            ceil_mode=False):
     x = _as_tensor(x)
     if len(x.shape) != 4:
         raise ValueError("池化期望 NCHW，收到 shape=%s" % (tuple(x.shape),) +
@@ -100,7 +115,7 @@ def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
     kh, kw = _pair(kernel)
     sh, sw = _pair(stride if stride is not None else kernel)
     ph, pw = _pair(padding)
-    oh, ow, idx, valid = _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw)
+    oh, ow, idx, valid, inpad = _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw, ceil_mode=ceil_mode)
     k = kh * kw
     P = N * C * oh * ow
     if mode == "avg":
@@ -111,7 +126,9 @@ def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
             # R172: torch divisor_override —— 用指定除数取代池化窗大小
             y = win.reshape(P, k).sum(axis=1) / _like(np.float32(divisor_override), x)
         elif count_include_pad:
-            y = win.reshape(P, k).mean(axis=1)      # 等价 count_include_pad=True（除以 kh*kw）
+            # R176: 分母 = 窗口落在 padded 区 [-p,H+p) 的位置数（floor 时 = kh*kw；ceil 边缘会被裁）
+            cnt = np.maximum(inpad.reshape(P, k).sum(axis=1).astype(np.float32), 1.0)
+            y = win.reshape(P, k).sum(axis=1) / _like(cnt, x)
         else:
             # R170: 只对窗口内有效（非 padding）元素取平均
             cnt = np.maximum(valid.reshape(P, k).sum(axis=1).astype(np.float32), 1.0)
@@ -127,7 +144,8 @@ def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
     return y.reshape(N, C, oh, ow)
 
 
-def _pool1d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_override=None):
+def _pool1d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_override=None,
+            ceil_mode=False):
     x = _as_tensor(x)
     if len(x.shape) != 3:
         raise ValueError("pool1d 期望 [N,C,L]，收到 shape=%s" % (tuple(x.shape),) +
@@ -136,54 +154,60 @@ def _pool1d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
     y = _pool2d(x.reshape(N, C, 1, L), (1, _pair(kernel)[0]),
                 (1, _pair(stride if stride is not None else kernel)[0]),
                 (0, _pair(padding)[0]), mode, count_include_pad=count_include_pad,
-                divisor_override=divisor_override)
+                divisor_override=divisor_override, ceil_mode=ceil_mode)
     return y.reshape(N, C, int(y.shape[3]))
 
 
 class MaxPool2d(Module):
-    def __init__(self, kernel_size, stride=None, padding=0):
+    def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False):
         super().__init__()
         self.kernel_size, self.stride, self.padding = kernel_size, stride, padding
+        self.ceil_mode = bool(ceil_mode)
 
     def forward(self, x):
-        return _pool2d(x, self.kernel_size, self.stride, self.padding, "max")
+        return _pool2d(x, self.kernel_size, self.stride, self.padding, "max",
+                       ceil_mode=self.ceil_mode)
 
 
 class AvgPool2d(Module):
     def __init__(self, kernel_size, stride=None, padding=0, count_include_pad=True,
-                 divisor_override=None):
+                 divisor_override=None, ceil_mode=False):
         super().__init__()
         self.kernel_size, self.stride, self.padding = kernel_size, stride, padding
         self.count_include_pad = bool(count_include_pad)
         self.divisor_override = divisor_override
+        self.ceil_mode = bool(ceil_mode)
 
     def forward(self, x):
         return _pool2d(x, self.kernel_size, self.stride, self.padding, "avg",
                        count_include_pad=self.count_include_pad,
-                       divisor_override=self.divisor_override)
+                       divisor_override=self.divisor_override, ceil_mode=self.ceil_mode)
 
 
 class MaxPool1d(Module):
-    def __init__(self, kernel_size, stride=None, padding=0):
+    def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False):
         super().__init__()
         self.kernel_size, self.stride, self.padding = kernel_size, stride, padding
+        self.ceil_mode = bool(ceil_mode)
 
     def forward(self, x):
-        return _pool1d(x, self.kernel_size, self.stride, self.padding, "max")
+        return _pool1d(x, self.kernel_size, self.stride, self.padding, "max",
+                       ceil_mode=self.ceil_mode)
 
 
 class AvgPool1d(Module):
     def __init__(self, kernel_size, stride=None, padding=0, count_include_pad=True,
-                 divisor_override=None):
+                 divisor_override=None, ceil_mode=False):
         super().__init__()
         self.kernel_size, self.stride, self.padding = kernel_size, stride, padding
         self.count_include_pad = bool(count_include_pad)
         self.divisor_override = divisor_override
+        self.ceil_mode = bool(ceil_mode)
 
     def forward(self, x):
         return _pool1d(x, self.kernel_size, self.stride, self.padding, "avg",
                        count_include_pad=self.count_include_pad,
-                       divisor_override=self.divisor_override)
+                       divisor_override=self.divisor_override, ceil_mode=self.ceil_mode)
 
 
 # ---------------- BatchNorm ----------------
