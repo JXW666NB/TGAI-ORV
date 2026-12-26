@@ -894,6 +894,29 @@ def param_names(P):
     return [n for n, _c, _k in param_slots(P)]
 
 
+def param_names_aligned(P, params):
+    """与 `CLI.params_of(P)` 同序的参数名（按 id 去重：tie_embeddings 时 head==emb 只留首次）。
+
+    `param_names(P)` 有 1091 项而 `params_of(P)` 是 1090（tie 时 head 被去重）——不能直接 zip。
+    """
+    names, ids = [], []
+    seen = set()
+    for n, cont, key in param_slots(P):
+        t = cont[key]
+        if t is None:
+            continue
+        k = id(t)
+        if k in seen:
+            continue
+        seen.add(k)
+        names.append(n)
+        ids.append(k)
+    if ids == [id(p) for p in params]:
+        return names
+    print("[dpdump] WARN param_names_aligned: id order != params order — omitting names", flush=True)
+    return None
+
+
 def _to_np(t):
     if isinstance(t, np.ndarray):
         return np.ascontiguousarray(t, np.float32)
@@ -2709,7 +2732,7 @@ def main(argv=None):
             if _dump_path:
                 _dump_grad_norms(params, "%s.rank%d.step%d"
                                  % (_dump_path, int(getattr(_dp, "rank", 0)), int(step)),
-                                 names=param_names(P))
+                                 names=param_names_aligned(P, params))
             gscale = 1.0
             if float(a.grad_clip) > 0:
                 if _defer_clip:
