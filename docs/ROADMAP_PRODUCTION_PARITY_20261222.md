@@ -145,6 +145,7 @@
 - **R155 进展（gather/masked_select CUDA + index_select outer>1 修复）**：host-fallback 两个；修 index_select outer>1 返回 CPU 的 device drop；V100 3 passed（合跑 22）。
 - **R156 进展（scatter_add/scatter/index_put CUDA + index_put grad 语义修复）**：host-fallback 三个；修 accumulate=False 梯度应为 0；V100 20 passed。
 - **R157 进展（numeric_ops CUDA）**：nan_to_num/isnan/isinf/isfinite/logcumsumexp/diff host-fallback；addmm/outer/tensordot 解 guard 走组合；V100 4 passed。
+- **R158 进展（prod/amax/amin/cumprod CUDA）**：host-fallback 四个；V100 3 passed；any/all 探针 ValueError 追查为CPU 同样现象（Tensor.__gt__ 返 ndarray），非 CUDA bug。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
