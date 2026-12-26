@@ -164,12 +164,15 @@ def _cuda_reduce_loss(v, reduction, name):
 
 
 def _bce_with_logits_cuda(a, b, weight, reduction, pos_weight):
-    """CUDA: max(x,0) − x·t + log(1+exp(−|x|))；autograd 自动给 x/t 梯度（=sigmoid(x)−t）。"""
-    v = a.clamp(min=0.0) - a * b + ((a.abs() * (-1.0)).exp() + 1.0).log()
+    """CUDA: (1−t)·x + lw·(log(1+exp(−|x|)) + max(−x,0))，lw=1+(pw−1)·t（同 torch，R137 修正）。"""
+    neg_abs = a.abs() * (-1.0)
+    log_term = (neg_abs.exp() + 1.0).log() + (a * (-1.0)).clamp(min=0.0)
     if pos_weight is not None:
         pw = _cuda_weight(pos_weight)
         lw = 1.0 + (pw - 1.0) * b
-        v = v * lw
+        v = (1.0 - b) * a + lw * log_term
+    else:
+        v = (1.0 - b) * a + log_term
     if weight is not None:
         v = v * _cuda_weight(weight)
     return _cuda_reduce_loss(v, reduction, "binary_cross_entropy_with_logits")
@@ -440,8 +443,13 @@ def binary_cross_entropy_with_logits(input, target, weight=None, reduction="mean
             lw = np.broadcast_to(lw, base.shape)
         except Exception:
             raise RuntimeError("bce_with_logits: pos_weight 形状不可广播到输入")
-        v = base * lw
-        d = db * lw
+        # R137 fix（torch 语义）：torch 的 pos_weight 乘在「正类那一项」上：
+        #   loss = (1−t)·x + lw·(log1p(exp(−|x|)) + max(−x,0)),  lw = 1 + (pw−1)·t
+        # 旧实现 base·lw 在 soft target (0<t<1) 上与 torch 不一致（R128 测试只用了 0/1 target 没抓到）；
+        # 梯度 dL/dx = (1−t) + lw·(sigmoid(x) − 1)。
+        sig = 1.0 / (1.0 + np.exp(-np.clip(xa, -60, 60)))
+        v = (1.0 - xb) * xa + lw * (np.log1p(np.exp(-np.abs(xa))) + np.maximum(-xa, 0.0))
+        d = (1.0 - xb) + lw * (sig - 1.0)
     else:
         v = base
         d = db

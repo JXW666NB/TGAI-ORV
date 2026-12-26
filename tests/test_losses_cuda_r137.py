@@ -150,3 +150,24 @@ def test_cuda_kl_div_zero_target_and_log_target():
     tl2.backward()
     np.testing.assert_allclose(_n(l2), tl2.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(_n(x2.grad), tx2.grad.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
+
+def test_cpu_bce_with_logits_pos_weight_soft_targets():
+    """R137b: CPU bce_with_logits 的 pos_weight 对 soft target (0<t<1) 也要与 torch 一致。
+
+    （旧公式 loss=base*lw 只对 0/1 target 成立；R128 测试只覆盖了 0/1。）
+    """
+    torch = pytest.importorskip("torch")
+    F = torch.nn.functional
+    w = np.array([1.0, 2.0, 0.5], np.float32)
+    pw = np.array([2.0, 1.0, 3.0], np.float32)
+    x = T.tensor(LOGITS.copy(), requires_grad=True)
+    loss = T.binary_cross_entropy_with_logits(x, T.tensor(TARGET.copy()),
+                                              weight=T.tensor(w.copy()), pos_weight=T.tensor(pw.copy()),
+                                              reduction="mean")
+    loss.backward()
+    tx = torch.tensor(LOGITS, requires_grad=True)
+    tl = F.binary_cross_entropy_with_logits(tx, torch.tensor(TARGET), weight=torch.tensor(w),
+                                            pos_weight=torch.tensor(pw), reduction="mean")
+    tl.backward()
+    np.testing.assert_allclose(_n(loss), tl.detach().numpy(), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(_n(x.grad), tx.grad.numpy(), rtol=1e-5, atol=1e-5)
