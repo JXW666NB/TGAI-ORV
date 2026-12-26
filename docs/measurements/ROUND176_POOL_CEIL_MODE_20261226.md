@@ -22,6 +22,7 @@
 - MaxPool2d：3 组 → 值+grad 对拍 torch
 - AvgPool1d：3 组 × cip → 值+grad；MaxPool1d：2 组 → 值+grad
 - 本地：40 passed / 1 skipped（含 R170/R172/layers_extra 不回归）
+- 全量回归（R176 后）：**1823 passed, 228 skipped, 24 failed**（130s；1809 → +14 = 本文件 14 个测试项；24 failed 同基线）
 
 ## 边界
 
