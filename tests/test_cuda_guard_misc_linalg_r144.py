@@ -27,10 +27,8 @@ CUDA = pytest.mark.skipif(not _has_cuda(), reason="没有可用 CUDA 设备")
 def test_cuda_misc_ops_guards():
     x = T.tensor(np.array([[1.0, 2.0], [3.0, 4.0]], np.float32)).cuda()
     cases = [
-        ("trace", lambda: T.trace(x)),
+        # R145: trace / block_diag / trapezoid 已 CUDA 化（见 test_misc_ops_cuda_r145.py）
         ("signbit", lambda: T.signbit(x)),
-        ("block_diag", lambda: T.block_diag(x)),
-        ("trapezoid", lambda: T.trapezoid(x)),
         ("lgamma", lambda: T.lgamma(x)),
         ("digamma", lambda: T.digamma(x)),
         ("erfinv", lambda: T.erfinv(x * 0.2)),

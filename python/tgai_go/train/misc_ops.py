@@ -122,6 +122,10 @@ def trace(input):
     if len(shp) != 2:
         raise RuntimeError("trace: 需要 2-D 矩阵，收到 %s" % (shp,) + "。修法：传 2-D 方阵")
     n = min(shp)
+    if getattr(x, "device", "cpu") == "cuda":
+        # R145: CUDA 组合（可微，torch.trace 亦可微）：(x * eye).sum()
+        mask = Tensor(np.eye(shp[0], shp[1], dtype=np.float32)).cuda()
+        return (x * mask).sum()
     a = _np(x).astype(np.float64)
     return Tensor(np.asarray(np.trace(a[:n, :n]) if shp[0] == shp[1] else np.trace(a), np.float32))
 
@@ -186,11 +190,47 @@ def tril_indices(row, col, offset=0, *, device=None, dtype=None):
     return _t(idx, dtype=dt)
 
 
+def _block_diag_cuda(tensors):
+    """CUDA block_diag: 每个块按 [left zeros, block, right zeros] 拼行，再行间 cat。"""
+    from . import cat as _cat, zeros as _zeros
+    ts = []
+    for t in tensors:
+        tt = _as_tensor(t)
+        if getattr(tt, "device", "cpu") != "cuda":
+            tt = tt.cuda()
+        nsh = len(tuple(tt.shape))
+        if nsh == 0:
+            tt = tt.reshape(1, 1)
+        elif nsh == 1:
+            tt = tt.reshape(1, int(tt.shape[0]))
+        ts.append(tt)
+    shapes = [tuple(int(v) for v in t.shape) for t in ts]
+    rows_total = sum(h for h, _ in shapes)
+    cols_total = sum(w for _, w in shapes)
+    rows = []
+    c = 0
+    for i, (h, w) in enumerate(shapes):
+        parts = []
+        if c > 0:
+            parts.append(_zeros(h, c, device="cuda"))
+        parts.append(ts[i])
+        right = cols_total - c - w
+        if right > 0:
+            parts.append(_zeros(h, right, device="cuda"))
+        rows.append(parts[0] if len(parts) == 1 else _cat(parts, dim=1))
+        c += w
+    if len(rows) == 1:
+        return rows[0]
+    return _cat(rows, dim=0)
+
+
 def block_diag(*tensors):
     """torch.block_diag(*tensors)：块对角矩阵（各输入可为 0-D/1-D/2-D，torch 语义：0-D/1-D 视为单块行/列）。"""
     if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)) and len(tensors[0]) > 0 \
             and isinstance(tensors[0][0], Tensor):
         tensors = tuple(tensors[0])
+    if any(getattr(t, "device", "cpu") == "cuda" for t in tensors if isinstance(t, Tensor)):
+        return _block_diag_cuda(tensors)
     arrs = [_np(t) for t in tensors]
     if not arrs:
         return Tensor(np.zeros((0, 0), np.float32))
@@ -213,8 +253,49 @@ def block_diag(*tensors):
     return _t(out)
 
 
+def _trapezoid_cuda(y, x, dx, dim):
+    """CUDA trapezoid: 区间和 (y[lo]+y[hi])/2 * dxs（x 为 None 时用端点 0.5 权重）。"""
+    from . import zeros as _zeros
+    shp = tuple(int(s) for s in y.shape)
+    nd = len(shp)
+    d = _norm_dim(dim, nd, "dim")
+    n = shp[d]
+    if n < 2:
+        osh = shp[:d] + shp[d + 1:]
+        if not osh:
+            return Tensor(np.asarray(0.0, np.float32)).cuda()
+        return _zeros(*osh, device="cuda")
+    if x is None:
+        w = np.ones(n, np.float32)
+        w[0] = 0.5
+        w[-1] = 0.5
+        wsh = [1] * nd
+        wsh[d] = n
+        w_t = Tensor(w.reshape(wsh)).cuda()
+        return (y * w_t).sum(dim=d) * float(dx)
+    xt = _as_tensor(x)
+    if getattr(xt, "device", "cpu") != "cuda":
+        xt = xt.cuda()
+    idx_lo = tuple(slice(None) for _ in range(d)) + (slice(None, -1),) + \
+        tuple(slice(None) for _ in range(nd - d - 1))
+    idx_hi = tuple(slice(None) for _ in range(d)) + (slice(1, None),) + \
+        tuple(slice(None) for _ in range(nd - d - 1))
+    seg = (y[idx_lo] + y[idx_hi]) * 0.5
+    if len(tuple(xt.shape)) == 1:
+        dxs = xt[1:] - xt[:-1]
+        wsh = [1] * nd
+        wsh[d] = n - 1
+        dxs = dxs.reshape(*wsh)
+    else:
+        dxs = xt[idx_hi] - xt[idx_lo]
+    return (seg * dxs).sum(dim=d)
+
+
 def trapezoid(y, x=None, dx=1.0, dim=-1):
     """torch.trapezoid(y, x=None, dx=1.0, dim=-1)：梯形积分（沿 dim）。"""
+    yt = _as_tensor(y)
+    if getattr(yt, "device", "cpu") == "cuda":
+        return _trapezoid_cuda(yt, x, dx, dim)
     yy = _np(y).astype(np.float64)
     nd = yy.ndim
     d = _norm_dim(dim, nd, "dim")
