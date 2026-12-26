@@ -207,6 +207,71 @@ def _kl_div_cuda(a, b, reduction, log_target):
     raise ValueError("kl_div: reduction 必须是 batchmean/sum/mean/none，收到 %r" % (reduction,))
 
 
+def _nll_loss_cuda(a, tgt, weight, ignore_index, reduction):
+    """CUDA nll_loss via one-hot mask: elem_i = −Σ_c a[i,c]·onehot(ignored→0)；autograd 流回 a。"""
+    tg = np.asarray(_raw(tgt)).astype(np.int64).reshape(-1)
+    shp = tuple(int(s) for s in a.shape)
+    if len(shp) == 1:
+        x = a.reshape(1, shp[0])
+        N, C = 1, shp[0]
+    else:
+        x = a
+        N, C = shp[0], shp[1]
+    if tg.size != N:
+        raise RuntimeError("nll_loss: target 长度 %d 与 input 的 batch %d 不一致" % (tg.size, N)
+                           + "。修法：target 形状 [N]")
+    wt = None if weight is None else np.asarray(_np(weight), np.float64).reshape(-1)
+    ign = int(ignore_index)
+    valid = tg != ign
+    idx = np.where(valid, tg, 0)
+    if np.any(idx < 0) or np.any(idx >= C):
+        raise IndexError("nll_loss: target 越界（需 0<=t<%d 或等于 ignore_index）" % C)
+    oh = np.zeros((N, C), np.float32)
+    oh[np.arange(N), idx] = 1.0
+    oh_t = Tensor(oh).cuda()
+    elem = -(x * oh_t).sum(axis=1)                   # (N,)
+    if wt is not None:
+        wv = np.where(valid, wt[idx], 0.0).astype(np.float32)
+        elem = elem * Tensor(wv).cuda()
+    else:
+        elem = elem * Tensor(valid.astype(np.float32)).cuda()
+    if reduction == "none":
+        return elem
+    if reduction == "sum":
+        return elem.sum()
+    if reduction == "mean":
+        denom = float((wt[idx][valid].sum() if wt is not None else valid.sum()))
+        ssum = elem.sum()
+        return ssum / denom if denom > 0 else ssum * 0.0
+    raise ValueError("reduction 必须是 'mean'/'sum'/'none'，收到 %r" % (reduction,))
+
+
+def _normalize_cuda(t, p, dim, eps):
+    """CUDA F.normalize: 范数用 CUDA sum/abs/max；denom=max(norm,eps)；零行 via where → 梯度 0（同 torch）。"""
+    from . import where as _where
+    pf = float(p)
+    nd = len(tuple(t.shape))
+    dd = int(dim)
+    if dd < 0:
+        dd += nd
+    if dd < 0 or dd >= nd:
+        raise IndexError("normalize: dim=%r 越界（ndim=%d）" % (dim, nd) + "。修法：dim 取 [-ndim, ndim)")
+    if pf == 2.0:
+        nrm = (t * t).sum(axis=dd, keepdims=True).sqrt()
+    elif pf == 1.0:
+        nrm = t.abs().sum(axis=dd, keepdims=True)
+    elif pf == float("inf"):
+        nrm = t.abs().max(axis=dd, keepdims=True)
+    else:
+        nrm = (t.abs() ** pf).sum(axis=dd, keepdims=True) ** (1.0 / pf)
+    denom = nrm.maximum(float(eps))
+    y = t / denom
+    zero = np.asarray(nrm.to_numpy() < float(eps), dtype=bool)
+    if zero.any():
+        y = _where(zero, 0.0, y)
+    return y
+
+
 def mse_loss(input, target, reduction="mean"):
     """torch.nn.functional.mse_loss: (input - target)^2，按 reduction 归约。"""
     a = _as_tensor(input); b = _as_tensor(target)
@@ -263,6 +328,8 @@ def nll_loss(input, target, weight=None, ignore_index=-100, reduction="mean"):
     """torch.nn.functional.nll_loss: input 为 log-probs [N,C]（或 [C]），target 为类别；支持 ignore_index / weight."""
     a = _as_tensor(input)
     tgt = _as_tensor(target)
+    if _is_cuda(a) or _is_cuda(tgt):
+        return _nll_loss_cuda(a, tgt, weight, ignore_index, reduction)
     _cuda_guard("nll_loss", a, tgt)
     xa = _np(a).astype(np.float64)
     tg = np.asarray(_raw(tgt)).astype(np.int64).reshape(-1)
@@ -494,6 +561,8 @@ def normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
     注意：零行（norm < eps）时按 torch 语义梯度为 0（不是 1/eps•g；torch 的 norm 在 0 处梯度 0）。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _normalize_cuda(t, p, dim, eps)
     _cuda_guard("normalize", t)
     pf = float(p)
     d = int(dim)
