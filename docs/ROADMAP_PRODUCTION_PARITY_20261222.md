@@ -137,6 +137,7 @@
 - **R147 进展（signbit/argwhere CUDA）**：numpy 值 + CUDA bool/int64 壳；V100 14 passed；GitHub 不可达 → ntfy 上传。
 - **R148 进展（misc_ops 余下 8 个 CUDA host fallback）**：lgamma/digamma/erfinv/sinc/i0/histc/cummax/cummin → CUDA 壳；misc guard 全清；V100 16 passed。
 - **R149 进展（linalg CUDA）**：det/inv/solve/cholesky（GpuBuf 梯度→numpy→h2d）+ 非可微全量 host-fallback；guard 体系解除；V100 11 passed。
+- **R150 进展（CUDA 回归审计）**：V100 `-k cuda` 105 passed/1 skipped；本地全量 1773/169/24（同基线）；R133–R149 总结与已知边界入档。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
