@@ -91,7 +91,7 @@ def _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw):
     return oh, ow, idx, valid
 
 
-def _pool2d(x, kernel, stride, padding, mode):
+def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True):
     x = _as_tensor(x)
     if len(x.shape) != 4:
         raise ValueError("池化期望 NCHW，收到 shape=%s" % (tuple(x.shape),) +
@@ -107,7 +107,12 @@ def _pool2d(x, kernel, stride, padding, mode):
         win = gather_flat(x, idx, n_src=N * C * H * W)
         v = _like(valid.astype(np.float32), x)
         win = win * v
-        y = win.reshape(P, k).mean(axis=1)          # 等价 count_include_pad=True
+        if count_include_pad:
+            y = win.reshape(P, k).mean(axis=1)      # 等价 count_include_pad=True（除以 kh*kw）
+        else:
+            # R170: 只对窗口内有效（非 padding）元素取平均
+            cnt = np.maximum(valid.reshape(P, k).sum(axis=1).astype(np.float32), 1.0)
+            y = win.reshape(P, k).sum(axis=1) / _like(cnt, x)
     elif mode == "max":
         xn = np.asarray(x.to_numpy(), np.float32).reshape(-1)
         vals = np.where(valid, xn[idx], -np.inf).reshape(P, k)
@@ -119,7 +124,7 @@ def _pool2d(x, kernel, stride, padding, mode):
     return y.reshape(N, C, oh, ow)
 
 
-def _pool1d(x, kernel, stride, padding, mode):
+def _pool1d(x, kernel, stride, padding, mode, count_include_pad=True):
     x = _as_tensor(x)
     if len(x.shape) != 3:
         raise ValueError("pool1d 期望 [N,C,L]，收到 shape=%s" % (tuple(x.shape),) +
@@ -127,7 +132,7 @@ def _pool1d(x, kernel, stride, padding, mode):
     N, C, L = (int(s) for s in x.shape)
     y = _pool2d(x.reshape(N, C, 1, L), (1, _pair(kernel)[0]),
                 (1, _pair(stride if stride is not None else kernel)[0]),
-                (0, _pair(padding)[0]), mode)
+                (0, _pair(padding)[0]), mode, count_include_pad=count_include_pad)
     return y.reshape(N, C, int(y.shape[3]))
 
 
@@ -141,12 +146,14 @@ class MaxPool2d(Module):
 
 
 class AvgPool2d(Module):
-    def __init__(self, kernel_size, stride=None, padding=0):
+    def __init__(self, kernel_size, stride=None, padding=0, count_include_pad=True):
         super().__init__()
         self.kernel_size, self.stride, self.padding = kernel_size, stride, padding
+        self.count_include_pad = bool(count_include_pad)
 
     def forward(self, x):
-        return _pool2d(x, self.kernel_size, self.stride, self.padding, "avg")
+        return _pool2d(x, self.kernel_size, self.stride, self.padding, "avg",
+                       count_include_pad=self.count_include_pad)
 
 
 class MaxPool1d(Module):
@@ -159,12 +166,14 @@ class MaxPool1d(Module):
 
 
 class AvgPool1d(Module):
-    def __init__(self, kernel_size, stride=None, padding=0):
+    def __init__(self, kernel_size, stride=None, padding=0, count_include_pad=True):
         super().__init__()
         self.kernel_size, self.stride, self.padding = kernel_size, stride, padding
+        self.count_include_pad = bool(count_include_pad)
 
     def forward(self, x):
-        return _pool1d(x, self.kernel_size, self.stride, self.padding, "avg")
+        return _pool1d(x, self.kernel_size, self.stride, self.padding, "avg",
+                       count_include_pad=self.count_include_pad)
 
 
 # ---------------- BatchNorm ----------------
