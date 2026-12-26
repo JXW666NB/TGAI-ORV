@@ -122,6 +122,7 @@
 - **R132 进展（优化器 state_dict + .TG 往返）**：`_Optim.state_dict()/load_state_dict()`（AdamW/LAMB torch 键名；Muon/Adafactor/Lion/SGD ORV 属性名）；tg_save(safe)→tg_load→续训 == 未中断；tourch AdamW 交叉验证 6e-8。5 passed；全量 1773 passed / 114 skipped / 23 failed（同批 pre-existing）。证据 `docs/measurements/ROUND132_OPTIM_STATE_DICT_TG_20261225.md`。
 - **R133 进展（V100 CUDA 实测 + 标量加减修复）**：UU 远程终端恢复 V100；torch 2.6 交叉 83 passed、CUDA 42 passed；修 `x+1`/`x-1`/`1-x`/`maximum|minimum(scalar)`/`cosine_similarity` 的 CUDA 混用报错；2 个 CUDA 测试 V100 passed；host-numpy 新算子 CUDA device-drop 待统一。
 - **R134 进展（V100 ntfy ops 通道）**：`tools/v100_ops_agent.py` + `v100_ops_client.py`；V100 ping/exec 实测通过；`V100_OPS_ENSURE` 每 5 分钟保活；不再依赖 UU 窗口。
+- **R135 进展（losses CUDA）**：mse/l1/smooth_l1/huber 的 CUDA tensor-op 组合路径（clamp 恒等式代 where）+ grad 对拍 torch.cuda；nll/kl_div/bce/bce_logits/normalize/one_hot 加 _cuda_guard。V100 11 passed；全量 1773 passed/120 skipped/23 failed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
