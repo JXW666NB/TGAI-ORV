@@ -194,9 +194,10 @@ class _BatchNorm(Module):
         super().__init__()
         self.num_features = int(num_features)
         self.eps = float(eps)
-        self.momentum = float(momentum)
+        self.momentum = None if momentum is None else float(momentum)   # R173: None → cumulative average
         self.affine = bool(affine)
         self.track_running_stats = bool(track_running_stats)   # R171
+        self.num_batches_tracked = 0                            # R173
         if affine:
             self.weight = Parameter(np.ones(self.num_features, np.float32))
             self.bias = Parameter(np.zeros(self.num_features, np.float32))
@@ -236,7 +237,10 @@ class _BatchNorm(Module):
                 n = 1
                 for ax in reduce_axes:
                     n *= shape[ax]
+                self.num_batches_tracked = getattr(self, "num_batches_tracked", 0) + 1
                 mom = self.momentum
+                if mom is None:
+                    mom = 1.0 / float(self.num_batches_tracked)   # R173: cumulative moving average
                 self.running_mean = (1 - mom) * self.running_mean + mom * mn
                 unb = vn * (n / max(n - 1, 1))
                 self.running_var = (1 - mom) * self.running_var + mom * unb
