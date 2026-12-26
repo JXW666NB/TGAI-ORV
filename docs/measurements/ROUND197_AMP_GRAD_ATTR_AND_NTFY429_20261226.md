@@ -46,3 +46,10 @@
 - 本机 `_r52_5090/r196_cmp_amp_grads3.py`（类别+top10）、`r196_cmp_amp_grads4.py`（top20 非零 + abs 贡献）
 - V100：`D:\orv_r133\_r196_cmp3.py` / `_r196_cmp4.py` / `_r196_cmp3.txt`；gdump 见上
 - 终端：WindowsTerminal 窗口 656834，session2（UU 终端远控，window 329376）
+
+
+## 补（R200）：429 的真正根因——我们自己的轮询把 ntfy token bucket 打空
+- ntfy.sh 的 visitor(IP) request token bucket：burst 60，**每 5s 补 1**（可持续 ~12 req/min）。
+- 修复前 **client 每 1.5s poll 一次（~40/min）** → 本地 IP 桶打空 → 429/RemoteDisconnected → 即使 agent 回了结果 client 也看不到；
+  agent 之前 2s 轮询（30/min）同样超。
+- 修复：	ools/v100_ops_client.py poll 间隔 1.5s→**8s**（V100_OPS_POLL_SLEEP，7.5/min）；agent 21:19 起 --interval 8。22:36–22:37 实测 ping/py 正常 → **不依赖 UU 恢复通道**。

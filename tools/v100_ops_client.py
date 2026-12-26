@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """V100 ops client — 本地通过 ntfy 队列给 V100 的 `v100_ops_agent.py` 发命令。
 
 用法（config 默认读 ~/.v100_ops.json，或 --config，或环境变量 V100_OPS_CONFIG）：
@@ -18,6 +18,12 @@ import urllib.request
 import uuid
 
 CHUNK = 2200
+
+# ntfy.sh 对每个 visitor(IP) 的 request token bucket：burst 60，之后 **每 5s 补 1 个**
+# → 可持续 ~12 req/min。原 client 每 1.5s 就 poll 一次（~40/min）→ 把本地 IP 的桶打空 →
+# 429 / RemoteDisconnected，即使 agent 回了结果 client 也看不到。
+# 2026-12-26 22:xx：改为默认 8s 一次（7.5/min），与 agent 的 --interval 8 匹配。
+_POLL_SLEEP = float(os.environ.get("V100_OPS_POLL_SLEEP", "8"))
 
 
 def load_cfg(path=None):
@@ -72,7 +78,7 @@ def send_and_collect(cfg, payload, wait=120.0, quiet=False):
         except Exception as e:  # noqa: BLE001
             if not quiet:
                 print("[client] poll err:", type(e).__name__, str(e)[:120], file=sys.stderr)
-            time.sleep(2.0)
+            time.sleep(max(5.0, _POLL_SLEEP))
             continue
         for j in msgs:
             mid = j.get("id")
@@ -89,7 +95,7 @@ def send_and_collect(cfg, payload, wait=120.0, quiet=False):
             total = int(m["n"])
         if total is not None and len(chunks) == total:
             break
-        time.sleep(1.5)
+        time.sleep(_POLL_SLEEP)
     if total is None or len(chunks) != total:
         return None
     js = "".join(chunks[i] for i in range(total))
