@@ -151,6 +151,7 @@
 - **R161 进展（functional_extra CUDA）**：elu/selu/mish/softplus/logaddexp host-fallback；修 copysign 混用；修 heaviside device drop（+标量 values）；V100 2 passed。
 - **R162 进展（nanmedian(dim=None) CUDA）**：host-fallback 实现 + 测试；V100 实测确认 torch grad 约定；**ntfy 429 → V100 验证待补**。
 - **R163 进展（isclose CUDA）**：host-fallback 实现 + 测试；V100 验证 pending（ntfy daily quota，与 R162 一起排队）。
+- **R164 状态快照**：本地全量 1773/225/24（同基线）；V100 验证排队（R162/R163 pending，ntfy daily quota）。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
