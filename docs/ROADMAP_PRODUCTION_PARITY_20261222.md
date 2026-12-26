@@ -141,6 +141,7 @@
 - **R151 进展（einsum CUDA）**：host-fallback（numpy 值 + CUDA Tensor；GpuBuf grad→VJP→h2d）；28 case 对拍 torch.einsum；V100 62 passed。
 - **R152 进展（nonzero/unique/searchsorted CUDA）**：host-fallback 三个 + bucketize 随之可用；V100 8 passed。余：sort/argsort/topk/median/kthvalue/quantile/masked_select/gather。
 - **R153 进展（sort/argsort/topk CUDA）**：host-fallback（values 可微 scatter，indices int64）；V100 11 passed。
+- **R154 进展（kthvalue/median/quantile CUDA + 0-d quantile 修复）**：host-fallback 三个 + nanquantile；修 quantile 标量形状 (1,)→0-d；V100 11 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
