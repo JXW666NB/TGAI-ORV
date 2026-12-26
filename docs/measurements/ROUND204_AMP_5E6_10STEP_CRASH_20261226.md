@@ -25,3 +25,13 @@
 ## 证据
 - V100：`_r206_orv_amp_5e6_10/train_log.jsonl`（3 行）、`_r206_gdump_5e6_10/`（未用）
 - 本机：`_r52_5090/r206_run_5e6_10.py`
+
+## 补（00:26）：第 3 次（带完整 run.log）挂死 → 25min 超时；agent 之后 ping 恢复
+- r207（r206 的 launcher + 把 stdout 全写 
+un.log）：23:59:18 发出 → 到 00:24 仍无结果 → 25min 的 subprocess timeout 生效后
+  00:26:36 测 ping 恢复（pong）→ 但 res 里**没有 r207 的结果消息**（也没有随后 status 检查的结果）→ 状态不明。
+- 该次 run 从 23:59 到 00:24 一直没结束（>25min），既没崩溃消息也没完成消息 → 像是 **挂死**（不是 700/716 崩溃）。
+  可能：前两次 CUDA 崩溃后 GPU/进程残留状态，或 timeout 的 kill 路径也卡住（subprocess.run timeouts on Windows 会 kill 再 communicate）。
+- UU 终端远控此时显示「与被控端的连接已断开」→ 暂时不能靠 UU 救。
+- 结论不变：**min_out=5e6 的 10 步不稳定（崩溃/挂死）→ 不可用**；下一步先要看到 
+un.log 的尾巴（read 可能被 429 挡住）。
