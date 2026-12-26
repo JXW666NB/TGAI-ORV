@@ -155,6 +155,7 @@
 - **R165 进展（unique(dim=...) CPU）**：实现 dim 版 unique（PyT 对拍）；CUDA 走 R152 递归自动覆盖（待 V100）；本地 4 passed。
 - **R166 进展（searchsorted out_int32）**：实现 int32 输出（CPU + CUDA 路径）；本地对拍 torch 通过；CUDA 用例待 V100。
 - **R167 进展（nanmedian(dim) CPU）**：实现 dim/keepdim 版（values/indices/grad 对拍 torch）；本地 17 passed；CUDA dim 版仍未实现。
+- **R168 进展（embedding scale_grad_by_freq CPU）**：实现频率缩放梯度（对拍 torch）；CUDA/scale 与 sparse 仍明确拒绝；本地 9 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
