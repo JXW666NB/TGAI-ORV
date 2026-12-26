@@ -45,6 +45,118 @@ def _tensor_or_out(a):
     return Tensor(np.ascontiguousarray(np.asarray(a, np.float32)))
 
 
+
+# ---------------------------------------------------------------------------
+# R149: CUDA 路径（host numpy 值 + CUDA Tensor；可微 4 个用 g.to_numpy() 转 GpuBuf 梯度）
+# ---------------------------------------------------------------------------
+
+def _cuda_of(A):
+    """CUDA Tensor → CPU float32 Tensor（给 host numpy 路径当输入）。"""
+    return Tensor(np.ascontiguousarray(np.asarray(A.to_numpy(), np.float32)))
+
+
+def _det_cuda(a):
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
+    an = np.asarray(a.to_numpy(), np.float64)
+    if an.ndim != 2 or an.shape[0] != an.shape[1]:
+        raise RuntimeError("linalg.det: 需要方阵，收到 %s" % (tuple(a.shape),))
+    d = float(np.linalg.det(an))
+    need = bool(a.requires_grad)
+    out = Tensor._from_gpu(rt.h2d(np.asarray(d, np.float32)), requires_grad=need,
+                           _parents=(a,) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = float(np.asarray(g.to_numpy()).reshape(-1)[0])
+            inv = np.linalg.inv(an)
+            _acc(grads, a, rt.h2d(np.ascontiguousarray((gg * d * inv.T).astype(np.float32))))
+        out._backward = bw
+    return out
+
+
+def _inv_cuda(a):
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
+    an = np.asarray(a.to_numpy(), np.float64)
+    if an.ndim != 2 or an.shape[0] != an.shape[1]:
+        raise RuntimeError("linalg.inv: 需要方阵，收到 %s" % (tuple(a.shape),))
+    try:
+        ai = np.linalg.inv(an)
+    except Exception as e:
+        raise RuntimeError("linalg.inv: 矩阵奇异不可逆（%s）" % (e,) + "。修法：检查秩或用 pinv")
+    need = bool(a.requires_grad)
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(ai.astype(np.float32))), requires_grad=need,
+                           _parents=(a,) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float64)
+            dx = -(ai.T @ gg @ ai.T)
+            _acc(grads, a, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+        out._backward = bw
+    return out
+
+
+def _solve_cuda(a, b, left):
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
+    an = np.asarray(a.to_numpy(), np.float64)
+    bn = np.asarray(b.to_numpy(), np.float64)
+    if an.ndim != 2 or an.shape[0] != an.shape[1]:
+        raise RuntimeError("linalg.solve: A 需要方阵，收到 %s" % (tuple(a.shape),))
+    if not left:
+        raise NotImplementedError("linalg.solve(left=False) 未实现（可用 solve(A.T, B.T).T）")
+    try:
+        x = np.linalg.solve(an, bn)
+    except Exception as e:
+        raise RuntimeError("linalg.solve: 矩阵奇异或形状不符（%s）" % (e,)
+                           + "。修法：检查 A 是否可逆、B 形状是否匹配")
+    need = bool(a.requires_grad or b.requires_grad)
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(x.astype(np.float32))), requires_grad=need,
+                           _parents=(a, b) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float64)
+            an_inv_T = np.linalg.inv(an).T
+            if a.requires_grad:
+                if gg.ndim == 1:
+                    gx = gg.reshape(-1, 1) @ x.reshape(1, -1)
+                else:
+                    gx = gg @ x.T
+                _acc(grads, a, rt.h2d(np.ascontiguousarray(-(an_inv_T @ gx).astype(np.float32))))
+            if b.requires_grad:
+                _acc(grads, b, rt.h2d(np.ascontiguousarray((an_inv_T @ gg).astype(np.float32))))
+        out._backward = bw
+    return out
+
+
+def _cholesky_cuda(a, upper):
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
+    an = np.asarray(a.to_numpy(), np.float64)
+    if an.ndim != 2 or an.shape[0] != an.shape[1]:
+        raise RuntimeError("linalg.cholesky: 需要方阵，收到 %s" % (tuple(a.shape),) + "。修法：传 2-D 方阵")
+    try:
+        L = np.linalg.cholesky(an)
+    except Exception as e:
+        raise RuntimeError("linalg.cholesky: 矩阵不是正定（%s）" % (e,)
+                           + "。修法：确认 A 对称正定，或先加小对角 jitter")
+    need = bool(a.requires_grad)
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(L.astype(np.float32))), requires_grad=need,
+                           _parents=(a,) if need else ())
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float64)
+            Li = np.linalg.inv(L)
+            M = np.tril(L.T @ gg) - 0.5 * np.diag(np.diag(L.T @ gg))
+            c = Li.T @ M @ Li
+            dx = 0.5 * (c + c.T)
+            _acc(grads, a, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+        out._backward = bw
+    if upper:
+        return Tensor._from_gpu(rt.h2d(np.ascontiguousarray(L.T.astype(np.float32))))  # 同 CPU: _t(L.T) 不可微
+    return out
+
+
 class _LinalgNamespace(object):
     """torch.linalg 风格命名空间（挂到 T.linalg）。"""
 
@@ -78,6 +190,10 @@ class _LinalgNamespace(object):
                 p = 2
             from .vector_ops import vector_norm
             return vector_norm(t, p)
+        if getattr(t, "device", "cpu") == "cuda":
+            return _LinalgNamespace.norm(
+                Tensor(np.ascontiguousarray(np.asarray(t.to_numpy(), np.float32))),
+                ord, dim=None, keepdim=keepdim).cuda()
         a = _np(t)
         if ord is None or (isinstance(ord, str) and ord.lower() == "fro"):
             return Tensor(np.asarray(np.sqrt((a * a).sum()), np.float32))
@@ -108,6 +224,8 @@ class _LinalgNamespace(object):
         实现在 `_chol_backward`。
         """
         a = _as_tensor(A)
+        if getattr(a, "device", "cpu") == "cuda":
+            return _cholesky_cuda(a, upper)
         an = _np(a)
         if an.ndim != 2 or an.shape[0] != an.shape[1]:
             raise RuntimeError("linalg.cholesky: 需要方阵，收到 %s" % (tuple(a.shape),) + "。修法：传 2-D 方阵")
@@ -135,6 +253,11 @@ class _LinalgNamespace(object):
     @staticmethod
     def qr(A, mode="reduced"):
         """torch.linalg.qr(A, mode='reduced'|'complete'|'r')：返回 (Q, R) 或 R。不可微（值对齐 numpy）。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            res = _LinalgNamespace.qr(_cuda_of(A), mode)
+            if isinstance(res, tuple):
+                return tuple(x.cuda() for x in res)
+            return res.cuda()
         a = _np(A)
         if a.ndim != 2:
             raise RuntimeError("linalg.qr: 需要 2-D 矩阵，收到 %s" % (a.shape,) + "。修法：传 [M,N]")
@@ -148,6 +271,8 @@ class _LinalgNamespace(object):
     @staticmethod
     def svd(A, full_matrices=True):
         """torch.linalg.svd(A, full_matrices=True)：返回 (U, S, Vh)。不可微（值对齐 numpy）。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            return tuple(x.cuda() for x in _LinalgNamespace.svd(_cuda_of(A), full_matrices))
         a = _np(A)
         if a.ndim != 2:
             raise RuntimeError("linalg.svd: 需要 2-D 矩阵，收到 %s" % (a.shape,))
@@ -157,6 +282,8 @@ class _LinalgNamespace(object):
     @staticmethod
     def eigvalsh(A, UPLO="L"):
         """torch.linalg.eigvalsh(A)：对称矩阵特征值（升序）。不可微。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            return _LinalgNamespace.eigvalsh(_cuda_of(A), UPLO).cuda()
         a = _np(A)
         if a.ndim != 2 or a.shape[0] != a.shape[1]:
             raise RuntimeError("linalg.eigvalsh: 需要方阵，收到 %s" % (a.shape,))
@@ -166,6 +293,8 @@ class _LinalgNamespace(object):
     @staticmethod
     def eigh(A, UPLO="L"):
         """torch.linalg.eigh(A)：返回 (eigenvalues, eigenvectors)（升序）。不可微。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            return tuple(x.cuda() for x in _LinalgNamespace.eigh(_cuda_of(A), UPLO))
         a = _np(A)
         if a.ndim != 2 or a.shape[0] != a.shape[1]:
             raise RuntimeError("linalg.eigh: 需要方阵，收到 %s" % (a.shape,))
@@ -175,6 +304,8 @@ class _LinalgNamespace(object):
     @staticmethod
     def eigvals(A):
         """torch.linalg.eigvals(A)：一般矩阵特征值（可能复数）→ 返回 (real, imag) 两个 Tensor。不可微。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            return tuple(x.cuda() for x in _LinalgNamespace.eigvals(_cuda_of(A)))
         a = _np(A)
         if a.ndim != 2 or a.shape[0] != a.shape[1]:
             raise RuntimeError("linalg.eigvals: 需要方阵，收到 %s" % (a.shape,))
@@ -186,6 +317,8 @@ class _LinalgNamespace(object):
     def det(A):
         """torch.linalg.det(A)：方阵行列式（标量）。可微（d det = det · A^{-T}）。"""
         a = _as_tensor(A)
+        if getattr(a, "device", "cpu") == "cuda":
+            return _det_cuda(a)
         an = _np(a)
         if an.ndim != 2 or an.shape[0] != an.shape[1]:
             raise RuntimeError("linalg.det: 需要方阵，收到 %s" % (tuple(a.shape),))
@@ -204,6 +337,8 @@ class _LinalgNamespace(object):
     def inv(A):
         """torch.linalg.inv(A)：方阵逆。可微（dA = −A^{-T} g A^{-T}）。"""
         a = _as_tensor(A)
+        if getattr(a, "device", "cpu") == "cuda":
+            return _inv_cuda(a)
         an = _np(a)
         if an.ndim != 2 or an.shape[0] != an.shape[1]:
             raise RuntimeError("linalg.inv: 需要方阵，收到 %s" % (tuple(a.shape),))
@@ -226,6 +361,8 @@ class _LinalgNamespace(object):
     def solve(A, B, left=True):
         """torch.linalg.solve(A, B)：解 AX = B（left=True）或 XA = B（left=False）；B 可为 1-D (rhs) 或 2-D。可微。"""
         a = _as_tensor(A); b = _as_tensor(B)
+        if getattr(a, "device", "cpu") == "cuda" or getattr(b, "device", "cpu") == "cuda":
+            return _solve_cuda(a, b, left)
         an = _np(a); bn = _np(b)
         if an.ndim != 2 or an.shape[0] != an.shape[1]:
             raise RuntimeError("linalg.solve: A 需要方阵，收到 %s" % (tuple(a.shape),))
@@ -260,6 +397,12 @@ class _LinalgNamespace(object):
         实际返回 torch 的 namedtuple 风格结果对象：.solution/.residuals/.rank/.singular_values。
         不可微（值对齐 numpy）。
         """
+        if getattr(A, "device", "cpu") == "cuda" or getattr(B, "device", "cpu") == "cuda":
+            r = _LinalgNamespace.lstsq(_cuda_of(A), _cuda_of(B), rcond)
+            r.solution = r.solution.cuda()
+            r.residuals = r.residuals.cuda()
+            r.singular_values = r.singular_values.cuda()
+            return r
         an = _np(A); bn = _np(B)
         x, resid, rank, s = np.linalg.lstsq(an, bn, rcond=rcond)
         class _LstsqResult(object):
@@ -274,11 +417,20 @@ class _LinalgNamespace(object):
     @staticmethod
     def pinv(A, rcond=None):
         """torch.linalg.pinv(A)：伪逆。不可微（值对齐 numpy）。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            return _LinalgNamespace.pinv(_cuda_of(A), rcond).cuda()
         return _t(np.linalg.pinv(_np(A), rcond=rcond if rcond is not None else 1e-15))
 
     @staticmethod
     def matrix_rank(A, rtol=None):
         """torch.linalg.matrix_rank(A)：矩阵秩（int 标量 Tensor）。不可微。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            r = _LinalgNamespace.matrix_rank(_cuda_of(A), rtol=rtol)
+            from . import _cuda as _cuda_fn, _wrap_dtype
+            rt = _cuda_fn()
+            rv = np.asarray(r.to_numpy()).reshape(-1)[0]
+            return Tensor._from_gpu(rt.h2d(np.asarray(rv, np.float32)),
+                                    dtype=_wrap_dtype(np.dtype("int64")))
         a = np.asarray(_np(A))
         if a.ndim == 1:
             r = int(np.linalg.matrix_rank(a.reshape(1, -1)))
@@ -290,6 +442,8 @@ class _LinalgNamespace(object):
     @staticmethod
     def slogdet(A):
         """torch.linalg.slogdet(A)：返回 (sign, logabsdet)。不可微。"""
+        if getattr(A, "device", "cpu") == "cuda":
+            return tuple(x.cuda() for x in _LinalgNamespace.slogdet(_cuda_of(A)))
         s, l = np.linalg.slogdet(_np(A))
         return _t(np.asarray(s)), _t(np.asarray(l))
 
