@@ -61,8 +61,9 @@ def test_cuda_bincount_weighted_and_grad():
     np.testing.assert_allclose(out.to_numpy(), tout.detach().cpu().numpy(), rtol=1e-5, atol=1e-6)
     g = np.array([1.0, -0.5, 2.0, 0.25], np.float32)
     (out * T.tensor(g).cuda()).sum().backward()
-    (tout * torch.from_numpy(g).cuda()).sum().backward()
-    np.testing.assert_allclose(w.grad.to_numpy(), tw.grad.cpu().numpy(), rtol=1e-5, atol=1e-6)
+    # torch.bincount 没有权重的 autograd（derivative for aten::bincount is not implemented）
+    # → 用解析式 dL/dw_i = g[input_i] 校验
+    np.testing.assert_allclose(w.grad.to_numpy(), g[iv].astype(np.float32), rtol=1e-5, atol=1e-6)
     # minlength with weights
     out2 = T.bincount(t, weights=w, minlength=6)
     ref2 = torch.bincount(torch.from_numpy(iv).cuda(), weights=tw, minlength=6)
