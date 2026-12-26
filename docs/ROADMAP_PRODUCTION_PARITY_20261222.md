@@ -149,6 +149,7 @@
 - **R159 进展（bincount CUDA）**：numeric_ops 最后一个 host-only op 接 CUDA；V100 2 passed；numeric_ops CUDA 全覆盖。
 - **R160 进展（CUDA 回归审计 #2）**：V100 `-k cuda` 157 passed/1 skipped（+52）；本地 1773/221/24（同基线）；R151–R159 总结与剩余 gap 入档。
 - **R161 进展（functional_extra CUDA）**：elu/selu/mish/softplus/logaddexp host-fallback；修 copysign 混用；修 heaviside device drop（+标量 values）；V100 2 passed。
+- **R162 进展（nanmedian(dim=None) CUDA）**：host-fallback 实现 + 测试；V100 实测确认 torch grad 约定；**ntfy 429 → V100 验证待补**。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
