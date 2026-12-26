@@ -536,9 +536,44 @@ def median(input, dim=None, keepdim=False):
     return kthvalue(t, k, dim=d, keepdim=keepdim)
 
 
+def _nanmedian_cuda(t):
+    """R162: CUDA nanmedian(dim=None) host-fallback —— numpy nanmedian 值 + 同 CPU 的 grad 约定（首个中位数位置）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    with np.errstate(all="ignore"):
+        v = np.nanmedian(a)
+    need = bool(getattr(t, "requires_grad", False))
+    v32 = np.asarray(np.float32(v), np.float32)
+    y = Tensor._from_gpu(rt.h2d(v32), requires_grad=False)
+    if need:
+        mask_valid = ~np.isnan(a)
+        flat = np.where(mask_valid, a, np.inf)
+        sv = np.sort(flat.reshape(-1))
+        cnt = mask_valid.sum()
+        kk = (cnt - 1) // 2 if cnt > 0 else 0
+        target = sv[kk] if cnt > 0 else np.nan
+        pos = np.nonzero((a.reshape(-1) == target) & mask_valid.reshape(-1))[0]
+        if pos.size > 0:
+            pos = pos[:1]
+        y = Tensor._from_gpu(rt.h2d(v32), requires_grad=True, _parents=(t,))
+        def bw(g, grads):
+            dx = np.zeros(a.size, dtype=np.float32)
+            if pos.size:
+                dx[pos] = np.asarray(g.to_numpy(), np.float32).reshape(-1)[0]
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.reshape(a.shape))))
+        y._backward = bw
+    return y
+
+
 def nanmedian(input, dim=None, keepdim=False):
     """torch.nanmedian：忽略 NaN 的中位数（dim=None → Tensor；dim 指定 → namedtuple）。"""
     t = _t(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        if dim is not None:
+            raise NotImplementedError("nanmedian(dim=...) 尚未实现"
+                                      + "。修法：用 dim=None 或在调用方自行处理 NaN")
+        return _nanmedian_cuda(t)
     _require_cpu(t)
     a = np.asarray(_np(t), dtype=np.float32)
     if dim is None:
