@@ -125,6 +125,7 @@
 - **R135 进展（losses CUDA）**：mse/l1/smooth_l1/huber 的 CUDA tensor-op 组合路径（clamp 恒等式代 where）+ grad 对拍 torch.cuda；nll/kl_div/bce/bce_logits/normalize/one_hot 加 _cuda_guard。V100 11 passed；全量 1773 passed/120 skipped/23 failed。
 - **R136 进展（CUDA where）**：`T.where` CUDA mask 组合 `x*m+y*(1-m)` + autograd；V100 3 个 CUDA where 测试与 torch.where 值/梯度对拍通过。
 - **R137 进展（bce/kl_div CUDA + pos_weight 修正）**：bce_with_logits/binary_cross_entropy/kl_div CUDA 组合路径；修 bce_with_logits pos_weight 对 soft target 的 CPU 旧语义 bug。V100 17 passed；全量 1774 passed/128 skipped/23 failed。
+- **R138 进展（nll_loss/normalize CUDA）**：one-hot mask nll_loss + CUDA 范数 normalize（零行 where 修 nan）；V100 14 passed；全量 1774 passed/132 skipped/23 failed；_cuda_guard 只剩 one_hot。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
