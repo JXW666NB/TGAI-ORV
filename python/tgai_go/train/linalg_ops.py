@@ -104,7 +104,27 @@ def _solve_cuda(a, b, left):
     if an.ndim != 2 or an.shape[0] != an.shape[1]:
         raise RuntimeError("linalg.solve: A 需要方阵，收到 %s" % (tuple(a.shape),))
     if not left:
-        raise NotImplementedError("linalg.solve(left=False) 未实现（可用 solve(A.T, B.T).T）")
+        if bn.ndim != 2 or bn.shape[1] != an.shape[0]:
+            raise RuntimeError("linalg.solve(left=False): B 需要 2-D (k, n)，n=A.shape[0]=%d；收到 %s"
+                               % (an.shape[0], tuple(bn.shape),))
+        try:
+            x = np.linalg.solve(an.T, bn.T).T
+        except Exception as e:
+            raise RuntimeError("linalg.solve: 矩阵奇异或形状不符（%s）" % (e,)
+                               + "。修法：检查 A 是否可逆、B 形状是否匹配")
+        need = bool(a.requires_grad or b.requires_grad)
+        out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(x.astype(np.float32))), requires_grad=need,
+                               _parents=(a, b) if need else ())
+        if need:
+            def bw(g, grads):
+                gg = np.asarray(g.to_numpy(), np.float64)
+                an_inv = np.linalg.inv(an)
+                if a.requires_grad:
+                    _acc(grads, a, rt.h2d(np.ascontiguousarray(-(x.T @ gg @ an_inv.T).astype(np.float32))))
+                if b.requires_grad:
+                    _acc(grads, b, rt.h2d(np.ascontiguousarray((gg @ an_inv.T).astype(np.float32))))
+            out._backward = bw
+        return out
     try:
         x = np.linalg.solve(an, bn)
     except Exception as e:
@@ -367,7 +387,28 @@ class _LinalgNamespace(object):
         if an.ndim != 2 or an.shape[0] != an.shape[1]:
             raise RuntimeError("linalg.solve: A 需要方阵，收到 %s" % (tuple(a.shape),))
         if not left:
-            raise NotImplementedError("linalg.solve(left=False) 未实现（可用 solve(A.T, B.T).T）")
+            # R169: X A = B —— X = solve(A^T, B^T)^T；B 需 2-D (k, n)
+            if bn.ndim != 2 or bn.shape[1] != an.shape[0]:
+                raise RuntimeError("linalg.solve(left=False): B 需要 2-D (k, n)，n=A.shape[0]=%d；收到 %s"
+                                   % (an.shape[0], tuple(bn.shape),))
+            try:
+                x = np.linalg.solve(an.T, bn.T).T
+            except Exception as e:
+                raise RuntimeError("linalg.solve: 矩阵奇异或形状不符（%s）" % (e,)
+                                   + "。修法：检查 A 是否可逆、B 形状是否匹配")
+            need = bool(a.requires_grad or b.requires_grad)
+            out = Tensor(np.ascontiguousarray(x.astype(np.float32)), requires_grad=need,
+                         _parents=(a, b) if need else ())
+            if need:
+                def bw(g, grads):
+                    gg = np.asarray(g, np.float64)
+                    an_inv = np.linalg.inv(an)
+                    if a.requires_grad:
+                        _acc(grads, a, -(x.T @ gg @ an_inv.T).astype(np.float32))
+                    if b.requires_grad:
+                        _acc(grads, b, (gg @ an_inv.T).astype(np.float32))
+                out._backward = bw
+            return out
         try:
             x = np.linalg.solve(an, bn)
         except Exception as e:
