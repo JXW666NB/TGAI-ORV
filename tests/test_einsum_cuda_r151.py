@@ -65,7 +65,7 @@ def test_cuda_einsum_matches_torch(sub, shapes):
     gt = T.tensor(g, requires_grad=False).cuda()
     (out * gt).sum().backward()
 
-    ref = [torch.from_numpy(a.copy()).requires_grad_(True).cuda() for a in arrs]
+    ref = [torch.from_numpy(a.copy()).cuda().requires_grad_(True) for a in arrs]
     tout = torch.einsum(sub, *ref)
     (tout * torch.from_numpy(g).cuda()).sum().backward()
 
