@@ -1136,9 +1136,125 @@ def index_put(input, indices, values, accumulate=False):
     return out
 
 
+def _prod_cuda(t, dim, keepdim):
+    """R158: CUDA prod host-fallback（numpy 前向；grad 同 CPU 的排除自身前缀/后缀积；h2d 回 _acc）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float64)
+    need = bool(getattr(t, "requires_grad", False))
+    if dim is None:
+        res = float(np.prod(a))
+        out = Tensor._from_gpu(rt.h2d(np.asarray(res, np.float32)), requires_grad=need,
+                               _parents=(t,))
+        if need:
+            def bw(g, grads):
+                gg = float(np.asarray(g.to_numpy(), np.float64).reshape(-1)[0])
+                flat = a.reshape(-1); n = flat.size
+                pre = np.ones(n); suf = np.ones(n)
+                for i in range(1, n): pre[i] = pre[i - 1] * flat[i - 1]
+                for i in range(n - 2, -1, -1): suf[i] = suf[i + 1] * flat[i + 1]
+                dx = (pre * suf).reshape(a.shape) * gg
+                _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+            out._backward = bw
+        return out
+    d = _norm_dim(dim, a.ndim, "dim")
+    res = np.prod(a, axis=d, keepdims=keepdim)
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(res.astype(np.float32))),
+                           requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float64)
+            ax = d
+            n = a.shape[ax]
+            pre = np.ones_like(a); suf = np.ones_like(a)
+            for i in range(1, n):
+                pre[tuple(slice(None) if x != ax else i for x in range(a.ndim))] = \
+                    pre[tuple(slice(None) if x != ax else i - 1 for x in range(a.ndim))] * \
+                    a[tuple(slice(None) if x != ax else i - 1 for x in range(a.ndim))]
+            for i in range(n - 2, -1, -1):
+                suf[tuple(slice(None) if x != ax else i for x in range(a.ndim))] = \
+                    suf[tuple(slice(None) if x != ax else i + 1 for x in range(a.ndim))] * \
+                    a[tuple(slice(None) if x != ax else i + 1 for x in range(a.ndim))]
+            gge = np.expand_dims(gg, d) if not keepdim else gg
+            dx = (pre * suf) * gge
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+        out._backward = bw
+    return out
+
+
+def _extreme_cuda(t, dim, keepdim, is_max):
+    """R158: CUDA amax/amin host-fallback（numpy 前向；grad 到第一个极值位置，同 CPU）。"""
+    from . import _cuda as _cuda_fn, _acc
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float32)
+    need = bool(getattr(t, "requires_grad", False))
+    if dim is None:
+        res = np.max(a) if is_max else np.min(a)
+        out = Tensor._from_gpu(rt.h2d(np.asarray(res, np.float32)), requires_grad=need,
+                               _parents=(t,))
+        if need:
+            def bw(g, grads):
+                gg = np.asarray(g.to_numpy(), np.float32)
+                idx = np.unravel_index(int(np.argmax(a) if is_max else np.argmin(a)), a.shape)
+                dx = np.zeros_like(a, np.float32); dx[idx] = gg.reshape(-1)[0]
+                _acc(grads, t, rt.h2d(np.ascontiguousarray(dx)))
+            out._backward = bw
+        return out
+    d = _norm_dim(dim, a.ndim, "dim")
+    res = np.max(a, axis=d, keepdims=keepdim) if is_max else np.min(a, axis=d, keepdims=keepdim)
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(res.astype(np.float32))),
+                           requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float32)
+            dx = np.zeros_like(a, np.float32)
+            idx = np.expand_dims(np.argmax(a, axis=d) if is_max else np.argmin(a, axis=d), d)
+            gge = gg if keepdim else np.expand_dims(gg, d)
+            np.put_along_axis(dx, idx, np.asarray(gge, np.float32), axis=d)
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx)))
+        out._backward = bw
+    return out
+
+
+def _cumprod_cuda(t, dim, dtype):
+    """R158: CUDA cumprod host-fallback（numpy cumprod；grad 同 CPU 零前缀计数 O(n) 公式）。"""
+    from . import _cuda as _cuda_fn, _acc
+    _floating_dtype_ok(dtype)
+    rt = _cuda_fn()
+    a = np.asarray(t.to_numpy(), np.float64)
+    if a.ndim == 0:
+        raise IndexError("cumprod 需要至少 1 维输入（0D 没有可用的 dim）")
+    d = _norm_dim(dim, a.ndim, "dim")
+    y = np.cumprod(a, axis=d)
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(y.astype(np.float32))),
+                           requires_grad=need, _parents=(t,))
+    if need:
+        def bw(g, grads):
+            gg = np.asarray(g.to_numpy(), np.float64)
+            xm = np.moveaxis(a, d, -1)
+            gm = np.moveaxis(gg, d, -1)
+            ym = np.moveaxis(y, d, -1)
+            z = np.cumsum(xm == 0.0, axis=-1)
+            p = np.cumprod(np.where(xm == 0.0, 1.0, xm), axis=-1)
+            c = np.where(z == 0, gm * ym, 0.0)
+            rev_c = np.cumsum(c[..., ::-1], axis=-1)[..., ::-1]
+            x_safe = np.where(xm != 0.0, xm, 1.0)
+            dx = np.where(xm != 0.0, rev_c / x_safe, 0.0)
+            b = np.where(z == 1, gm * p, 0.0)
+            rev_b = np.cumsum(b[..., ::-1], axis=-1)[..., ::-1]
+            dx = np.where((xm == 0.0) & (z == 1), rev_b, dx)
+            dx = np.moveaxis(dx, -1, d)
+            _acc(grads, t, rt.h2d(np.ascontiguousarray(dx.astype(np.float32))))
+        out._backward = bw
+    return out
+
+
 def prod(input, dim=None, keepdim=False):
     """torch.prod 语义（沿 dim 或全部；float 可微）。x=0 处用排除自身乘积比直接公式更稳，按 torch 梯度 = prod/x（0 处按定义 0 或 1 个零的 torch 反传）。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _prod_cuda(t, dim, keepdim)
     _require_not_cuda(t)
     a = _np_of(t).astype(np.float64)
     if dim is None:
@@ -1187,6 +1303,8 @@ def prod(input, dim=None, keepdim=False):
 def amax(input, dim=None, keepdim=False):
     """torch.amax 语义（沿 dim/全部；与 max 不同：不返回索引）。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _extreme_cuda(t, dim, keepdim, True)
     _require_not_cuda(t)
     a = _np_of(t)
     if dim is None:
@@ -1218,6 +1336,8 @@ def amax(input, dim=None, keepdim=False):
 def amin(input, dim=None, keepdim=False):
     """torch.amin 语义（不返回索引）。"""
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _extreme_cuda(t, dim, keepdim, False)
     _require_not_cuda(t)
     a = _np_of(t)
     if dim is None:
@@ -1276,6 +1396,8 @@ def cumprod(input, dim, *, dtype=None):
     实现用「零前缀计数 + 非零前缀积 + 反向累加」，O(n)，不含除零。
     """
     t = _as_tensor(input)
+    if _is_cuda(t):
+        return _cumprod_cuda(t, dim, dtype)
     _require_not_cuda(t)
     _floating_dtype_ok(dtype)
     a = _np_of(t).astype(np.float64)
