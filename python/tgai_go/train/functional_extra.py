@@ -303,5 +303,10 @@ def heaviside(input, values):
         rt = _cuda_fn()
         ot = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(ones)))
         et = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(eq0)))
+        if not _is_cuda_tensor(v):
+            if int(np.prod(tuple(v.shape))) == 1:      # 标量 values（Python float / 0-d Tensor）→ CUDA 标量
+                v = v.cuda()
+            else:
+                raise RuntimeError("heaviside: CUDA input 时 values 须为 CUDA 张量或标量")
         return ot + et * v
     return _as_tensor(ones) + _as_tensor(eq0) * v
