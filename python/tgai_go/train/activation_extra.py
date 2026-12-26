@@ -59,6 +59,8 @@ def _unary_masked(t, fwd, bwd, name=""):
 def relu6(input):
     """torch.nn.functional.relu6: min(max(x,0),6)；梯度 1 仅当 0<x<6（边界 0，同 torch）。"""
     t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _relu6_cuda(t)
     x = _cpu_data(t).astype(np.float64)
     y = np.clip(x, 0.0, 6.0).astype(np.float32)
     need = bool(getattr(t, "requires_grad", False))
@@ -74,6 +76,8 @@ def relu6(input):
 def hardtanh(input, min_val=-1.0, max_val=1.0):
     """torch.nn.functional.hardtanh(x, min_val=-1, max_val=1)；边界梯度 0（torch）。"""
     t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _hardtanh_cuda(t, float(min_val), float(max_val))
     lo, hi = float(min_val), float(max_val)
     x = _cpu_data(t).astype(np.float64)
     y = np.clip(x, lo, hi).astype(np.float32)
@@ -94,6 +98,8 @@ def hardtanh(input, min_val=-1.0, max_val=1.0):
 def celu(input, alpha=1.0):
     """torch.nn.functional.celu: max(0,x) + min(0, alpha*(exp(x/alpha)-1))；x=0 导数 1（torch）。"""
     t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _celu_cuda(t, float(alpha))
     a = float(alpha)
     x = _cpu_data(t).astype(np.float64)
     neg = x < 0.0
@@ -121,6 +127,8 @@ def tanhshrink(input):
 def hardshrink(input, lambd=0.5):
     """torch.nn.functional.hardshrink: x if |x|>lambd else 0；梯度 1 if |x|>lambd else 0."""
     t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _hardshrink_cuda(t, float(lambd))
     lam = float(lambd)
     x = _cpu_data(t).astype(np.float64)
     m = (np.abs(x) > lam).astype(np.float32)
@@ -137,6 +145,8 @@ def hardshrink(input, lambd=0.5):
 def softshrink(input, lambd=0.5):
     """torch.nn.functional.softshrink: x-lambd if x>lambd; x+lambd if x<-lambd; else 0（梯度 1/1/0）."""
     t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _softshrink_cuda(t, float(lambd))
     lam = float(lambd)
     x = _cpu_data(t).astype(np.float64)
     y = np.where(x > lam, x - lam, np.where(x < -lam, x + lam, 0.0))
@@ -158,6 +168,8 @@ def softshrink(input, lambd=0.5):
 def logsigmoid(input):
     """torch.nn.functional.logsigmoid: log(sigmoid(x)) = -softplus(-x)；稳定实现，可微。"""
     t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _logsigmoid_cuda(t)
     from .functional_extra import softplus as _sp
     return _sp(t * -1.0, beta=1.0, threshold=20.0) * -1.0
 
@@ -182,6 +194,8 @@ def xlogy(input, other):
     """torch.xlogy: x==0 → 0（对 y 的梯度也 0）；否则 x*log(y)。"""
     a = _as_tensor(input)
     b = _as_tensor(other)
+    if getattr(a, "device", "cpu") == "cuda" or getattr(b, "device", "cpu") == "cuda":
+        return _xlogy_cuda(a, b)
     xa = _cpu_data(a).astype(np.float64)
     xb = _cpu_data(b).astype(np.float64)
     zero = xa == 0.0
@@ -207,6 +221,8 @@ def xlog1py(input, other):
     """torch.special.xlog1py: x==0 → 0；否则 x*log1p(y)。"""
     a = _as_tensor(input)
     b = _as_tensor(other)
+    if getattr(a, "device", "cpu") == "cuda" or getattr(b, "device", "cpu") == "cuda":
+        return _xlog1py_cuda(a, b)
     xa = _cpu_data(a).astype(np.float64)
     xb = _cpu_data(b).astype(np.float64)
     zero = xa == 0.0
@@ -228,8 +244,10 @@ def xlog1py(input, other):
 
 def logaddexp2(input, other):
     """torch.logaddexp2: log2(2^a + 2^b)，数值稳定 = logaddexp(a·ln2, b·ln2)/ln2。"""
-    from .functional_extra import logaddexp as _lae
     a = _as_tensor(input); b = _as_tensor(other)
+    if getattr(a, "device", "cpu") == "cuda" or getattr(b, "device", "cpu") == "cuda":
+        return _logaddexp2_cuda(a, b)
+    from .functional_extra import logaddexp as _lae
     ln2 = math.log(2.0)
     return _lae(a * ln2, b * ln2) * (1.0 / ln2)
 
@@ -237,6 +255,8 @@ def logaddexp2(input, other):
 def entr(input):
     """torch.special.entr: x>0 → -x*log(x)；x==0 → 0；x<0 → -inf（torch 语义）。"""
     t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return _entr_cuda(t)
     x = _cpu_data(t).astype(np.float64)
     pos = x > 0.0
     zero = x == 0.0
@@ -251,5 +271,96 @@ def entr(input):
                          np.where(zero, np.inf, np.nan)).astype(np.float32)
         def bw(g, grads):
             _acc(grads, t, np.asarray(g, np.float32) * d)
+        out._backward = bw
+    return out
+
+
+# ---------------------------------------------------------------------------
+# R142: CUDA 路径（tensor-op 组合；依赖 R136 的 CUDA where + R133 标量算术）
+# ---------------------------------------------------------------------------
+
+def _act_where(cond, x, y):
+    from . import where as _w
+    return _w(cond, x, y)
+
+
+def _relu6_cuda(t):
+    xn = np.asarray(t.to_numpy(), np.float32)
+    return _act_where((xn > 0.0) & (xn < 6.0), t, _act_where(xn >= 6.0, 6.0, 0.0))
+
+
+def _hardtanh_cuda(t, lo, hi):
+    xn = np.asarray(t.to_numpy(), np.float32)
+    return _act_where((xn > lo) & (xn < hi), t, _act_where(xn <= lo, lo, hi))
+
+
+def _celu_cuda(t, a):
+    xn = np.asarray(t.to_numpy(), np.float32)
+    neg = xn < 0.0
+    z = (t * (1.0 / a)).clamp(max=0.0)      # x>=0 侧钳到 0，避免 exp 溢出
+    e = z.exp()
+    return _act_where(neg, a * (e - 1.0), t)
+
+
+def _hardshrink_cuda(t, lam):
+    xn = np.asarray(t.to_numpy(), np.float32)
+    return _act_where(np.abs(xn) > lam, t, 0.0)
+
+
+def _softshrink_cuda(t, lam):
+    xn = np.asarray(t.to_numpy(), np.float32)
+    pos = xn > lam
+    neg = xn < -lam
+    return _act_where(pos, t - lam, _act_where(neg, t + lam, 0.0))
+
+
+def _logsigmoid_cuda(t):
+    # log sigmoid(x) = min(x,0) − log(1+exp(−|x|))
+    return t.clamp(max=0.0) - ((t.abs() * (-1.0)).exp() + 1.0).log()
+
+
+def _xlogy_cuda(a, b):
+    xa = np.asarray(a.to_numpy(), np.float32)
+    zero = xa == 0.0
+    sb = _act_where(zero, 1.0, b)          # x==0 处避开 log(0)
+    return _act_where(zero, 0.0, a * sb.log())
+
+
+def _xlog1py_cuda(a, b):
+    xa = np.asarray(a.to_numpy(), np.float32)
+    zero = xa == 0.0
+    sb = _act_where(zero, 0.0, b)
+    return _act_where(zero, 0.0, a * (sb + 1.0).log())
+
+
+def _logaddexp2_cuda(a, b):
+    ln2 = 0.6931471805599453
+    d = (a - b).abs()
+    m = (a + b - d) * 0.5                  # max(a,b)（同 maximum 的 (a+b−|a−b|)/2 恒等式）
+    return m + ((d * (-ln2)).exp() + 1.0).log() * (1.0 / ln2)
+
+
+def _entr_cuda(t):
+    """CUDA entr：值 = CPU 公式（x<0 → −inf）；梯度用显式 d（x==0 → +inf，x<0 → nan，同 torch/CPU）。"""
+    from . import _cuda as _cuda_fn
+    rt = _cuda_fn()
+    x = _cpu_data(t).astype(np.float64)
+    pos = x > 0.0
+    zero = x == 0.0
+    with np.errstate(all="ignore"):
+        y = np.where(pos, -x * np.log(np.where(pos, x, 1.0)),
+                     np.where(zero, 0.0, -np.inf)).astype(np.float32)
+    buf = rt.h2d(np.ascontiguousarray(y))
+    need = bool(getattr(t, "requires_grad", False))
+    out = Tensor._from_gpu(buf, requires_grad=need, _parents=(t,) if need else ())
+    if need:
+        with np.errstate(all="ignore"):
+            d = np.where(pos, -(np.log(np.where(pos, x, 1.0)) + 1.0),
+                         np.where(zero, np.inf, np.nan)).astype(np.float32)
+        d_t = Tensor(d).cuda()
+
+        def bw(g, grads):
+            _acc(grads, t, rt.mul(g, d_t._gpu))
+
         out._backward = bw
     return out
