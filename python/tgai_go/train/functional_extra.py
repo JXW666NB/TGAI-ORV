@@ -49,20 +49,38 @@ def _host(t):
 
 
 def _unary(name, fwd64, bwd64, doc=""):
-    """构造 CPU host 一元 op：fwd64(x)->y(float64)；bwd64(x, y, g)->dx(float64)。"""
+    """构造 host 一元 op：fwd64(x)->y(float64)；bwd64(x, y, g)->dx(float64)。
+
+    R161: CUDA 输入走 host-fallback（numpy 前向/解析反向 → CUDA 壳；grad h2d 回 `_acc`）。
+    """
     def op(input):
         t = input if isinstance(input, Tensor) else _as_tensor(np.asarray(input, dtype=_F32))
-        x = _host(t)
+        is_cuda = _is_cuda_tensor(t)
+        if is_cuda:
+            from . import _cuda as _cuda_fn
+            rt = _cuda_fn()
+            x = np.asarray(t.to_numpy(), dtype=np.float64)
+        else:
+            x = _host(t)
         with np.errstate(all="ignore"):
             y = np.asarray(fwd64(x), dtype=_F32)
         need = bool(isinstance(t, Tensor) and getattr(t, "requires_grad", False))
-        out = Tensor(np.ascontiguousarray(y), requires_grad=need, _parents=(t,) if need else ())
+        if is_cuda:
+            y_h = np.ascontiguousarray(y) if y.ndim > 0 else y
+            out = Tensor._from_gpu(rt.h2d(y_h), requires_grad=need,
+                                   _parents=(t,) if need else ())
+        else:
+            out = Tensor(np.ascontiguousarray(y), requires_grad=need, _parents=(t,) if need else ())
         if need:
             def bw(g, grads):
-                gg = np.asarray(g, dtype=np.float64)
+                gg = np.asarray(g.to_numpy() if is_cuda else g, dtype=np.float64)
                 with np.errstate(all="ignore"):
                     dx = np.asarray(bwd64(x, y.astype(np.float64), gg), dtype=_F32)
-                _acc(grads, t, dx)
+                if is_cuda:
+                    dx_h = np.ascontiguousarray(dx) if dx.ndim > 0 else dx
+                    _acc(grads, t, rt.h2d(dx_h))
+                else:
+                    _acc(grads, t, dx)
             out._backward = bw
         return out
     op.__name__ = name
@@ -264,9 +282,12 @@ def copysign(input, other):
     y = _as_tensor(other)
     ax = x.abs()
     m = (np.asarray(y.to_numpy() if hasattr(y, "to_numpy") else y.data) >= 0.0).astype(np.float32)
+    sign = _as_tensor(m * 2.0 - 1.0)
+    if _is_cuda_tensor(ax):
+        sign = sign.cuda()          # R161: 常量 mask 要在 CUDA 上（此前 CPU mask 与 CUDA ax 混用 → RuntimeError）
     # 用常量 mask 组合：|x| * (2m-1)，mask 无梯度 → 梯度 = sign_mask * sign(x)（0 处 torch = 0）
-    return ax * _as_tensor(m * 2.0 - 1.0).reshape(tuple(ax.shape)) if tuple(m.shape) == tuple(ax.shape) \
-        else ax * _as_tensor(m * 2.0 - 1.0)
+    return ax * sign.reshape(tuple(ax.shape)) if tuple(m.shape) == tuple(ax.shape) \
+        else ax * sign
 
 
 def heaviside(input, values):
@@ -276,4 +297,11 @@ def heaviside(input, values):
     xn = np.asarray(x.to_numpy() if hasattr(x, "to_numpy") else x.data)
     ones = (xn > 0.0).astype(np.float32)
     eq0 = (xn == 0.0).astype(np.float32)
+    if _is_cuda_tensor(x) or _is_cuda_tensor(v):
+        # R161: CUDA 输出（此前返回 CPU 张量 = device drop）
+        from . import _cuda as _cuda_fn
+        rt = _cuda_fn()
+        ot = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(ones)))
+        et = Tensor._from_gpu(rt.h2d(np.ascontiguousarray(eq0)))
+        return ot + et * v
     return _as_tensor(ones) + _as_tensor(eq0) * v
