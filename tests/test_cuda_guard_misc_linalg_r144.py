@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""R144: CUDA guards for misc_ops / linalg_ops host-numpy ops (no more silent CPU tensors on CUDA input).
+"""R144: CUDA guards for linalg_ops host-numpy ops (+ misc_ops guards; misc all lifted by R148).
+linalg guards remain: CUDA input raises NotImplementedError with an actionable message.
 
 Verified on V100: these raised nothing before and returned CPU tensors (device drop).
 After the guard they raise NotImplementedError with an actionable message.
@@ -23,27 +24,9 @@ def _has_cuda():
 CUDA = pytest.mark.skipif(not _has_cuda(), reason="没有可用 CUDA 设备")
 
 
-@CUDA
-def test_cuda_misc_ops_guards():
-    x = T.tensor(np.array([[1.0, 2.0], [3.0, 4.0]], np.float32)).cuda()
-    cases = [
-        # R145: trace / block_diag / trapezoid 已 CUDA 化（见 test_misc_ops_cuda_r145.py）
-        # R147: signbit / argwhere 已 CUDA 化（见 test_misc_ops_cuda_r147.py）
-        ("lgamma", lambda: T.lgamma(x)),
-        ("digamma", lambda: T.digamma(x)),
-        ("erfinv", lambda: T.erfinv(x * 0.2)),
-        ("sinc", lambda: T.sinc(x)),
-        ("i0", lambda: T.i0(x)),
-        ("histc", lambda: T.histc(x)),
-        ("cummax", lambda: T.cummax(x, dim=1)),
-        ("cummin", lambda: T.cummin(x, dim=1)),
-    ]
-    for nm, fn in cases:
-        try:
-            fn()
-            raise AssertionError("%s: CUDA 输入应抛 NotImplementedError" % nm)
-        except NotImplementedError as e:
-            assert "CUDA" in str(e) and ("misc_ops" in str(e))
+# R148: misc_ops 的 CUDA guard 已全部解除（R145 trace/trapezoid/block_diag、R147 signbit/argwhere、
+# R148 lgamma/digamma/erfinv/sinc/i0/histc/cummax/cummin → host numpy + CUDA 壳）。
+# 见 tests/test_misc_ops_cuda_r145.py / _r147.py / _r148.py。本文件只留 linalg 的 guard。
 
 
 @CUDA

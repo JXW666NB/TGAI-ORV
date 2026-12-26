@@ -69,6 +69,15 @@ class _CumResult(object):
 
 def _cum_impl(input, dim, fn, name):
     x = _as_tensor(input)
+    if getattr(x, "device", "cpu") == "cuda":
+        # R148: host numpy 算（同 CPU 语义；values 不可微）→ 结果装 CUDA 壳
+        r = _cum_impl(Tensor(np.ascontiguousarray(x.to_numpy())), dim, fn, name)
+        from . import _cuda as _cuda_fn, _wrap_dtype
+        rt = _cuda_fn()
+        vb = rt.h2d(np.ascontiguousarray(r.values.to_numpy().astype(np.float32)))
+        ib = rt.h2d(np.ascontiguousarray(r.indices.to_numpy().astype(np.float32)))
+        return _CumResult(Tensor._from_gpu(vb),
+                          Tensor._from_gpu(ib, dtype=_wrap_dtype(np.dtype("int64"))))
     a = _np(x).astype(np.float64)
     nd = a.ndim
     d = _norm_dim(dim, nd, "dim")
@@ -352,7 +361,10 @@ def _lgamma_np(a):
 
 def lgamma(input):
     """torch.lgamma(input)：Γ(x) 的自然对数（连续可微；本实现常数/不可微，requires_grad=False）。"""
-    a = _np(_as_tensor(input)).astype(np.float64)
+    t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return lgamma(Tensor(np.ascontiguousarray(t.to_numpy()))).cuda()   # R148 host fallback
+    a = _np(t).astype(np.float64)
     return _t(_lgamma_np(a))
 
 
@@ -377,7 +389,10 @@ def _digamma_scalar(x):
 
 def digamma(input):
     """torch.digamma(input)：ψ(x)=d/dx lnΓ(x)。（numpy 标量循环；requires_grad=False）"""
-    a = _np(_as_tensor(input)).astype(np.float64)
+    t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return digamma(Tensor(np.ascontiguousarray(t.to_numpy()))).cuda()   # R148 host fallback
+    a = _np(t).astype(np.float64)
     flat = a.reshape(-1)
     out = np.array([_digamma_scalar(v) for v in flat.tolist()], np.float64)
     return _t(out.reshape(a.shape))
@@ -416,19 +431,28 @@ def _erfinv_np(y):
 
 def erfinv(input):
     """torch.erfinv(input)：误差函数逆（Newton 迭代，精度 ~1e-12）。"""
-    a = _np(_as_tensor(input)).astype(np.float64)
+    t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return erfinv(Tensor(np.ascontiguousarray(t.to_numpy()))).cuda()   # R148 host fallback
+    a = _np(t).astype(np.float64)
     return _t(_erfinv_np(a))
 
 
 def sinc(input):
     """torch.sinc(input)：sin(πx)/(πx)（x=0 → 1）；= numpy.sinc。"""
-    a = _np(_as_tensor(input)).astype(np.float64)
+    t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return sinc(Tensor(np.ascontiguousarray(t.to_numpy()))).cuda()   # R148 host fallback
+    a = _np(t).astype(np.float64)
     return _t(np.sinc(a).astype(np.float32))
 
 
 def i0(input):
     """torch.i0(input)：第一类修正贝塞尔函数 I₀（= numpy.i0）。"""
-    a = _np(_as_tensor(input)).astype(np.float64)
+    t = _as_tensor(input)
+    if getattr(t, "device", "cpu") == "cuda":
+        return i0(Tensor(np.ascontiguousarray(t.to_numpy()))).cuda()   # R148 host fallback
+    a = _np(t).astype(np.float64)
     return _t(np.i0(a).astype(np.float32))
 
 
@@ -440,6 +464,8 @@ def histc(input, bins=100, min=0, max=0):
     """torch.histc(input, bins=100, min=0, max=0)：按 [min,max] 等宽 bins 计数（min==max → 用数据 min/max；
     值等于 max 归入最后一桶；越界丢弃 —— 同 torch）。"""
     x = _as_tensor(input)
+    if getattr(x, "device", "cpu") == "cuda":
+        return histc(Tensor(np.ascontiguousarray(x.to_numpy())), bins=bins, min=min, max=max).cuda()  # R148
     a = _np(x).astype(np.float64).reshape(-1)
     nb = int(bins)
     if nb <= 0:
