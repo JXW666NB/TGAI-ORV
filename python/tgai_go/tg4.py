@@ -227,8 +227,11 @@ def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_has
     out[0:HEADER_BYTES] = _pack_header(h)
     for i, e in enumerate(entries):
         _SEC.pack_into(out, HEADER_BYTES + i * _SEC.size, *e)
-    with open(path, "wb") as f:
-        f.write(out)
+    if hasattr(path, "write"):                 # file-like object（torch.save 风格）
+        path.write(out)
+    else:
+        with open(path, "wb") as f:
+            f.write(out)
     return path
 
 
@@ -341,7 +344,12 @@ def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=Fal
     """
     WGT_START = HEADER_BYTES
     meta, hashes = [], {}
-    with open(path, "wb") as f:
+    if hasattr(path, "write") and hasattr(path, "seek"):   # file-like object
+        from contextlib import nullcontext
+        _ctx = nullcontext(path)
+    else:
+        _ctx = open(path, "wb")
+    with _ctx as f:
         f.write(b"\x00" * HEADER_BYTES)
         pos = HEADER_BYTES
         for name, arr in items:

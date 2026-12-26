@@ -210,7 +210,7 @@ def _encode_safe(obj):
     return manifest, bytes(blob)
 
 
-def _dec_value(node, blob, memo, depth=0, counter=None):
+def _dec_value(node, blob, memo, depth=0, counter=None, view=False):
     if depth > _MAX_DEPTH:
         raise TGArchiveError("OBJ 嵌套深度超过上限 %d" % _MAX_DEPTH)
     if counter is not None:
@@ -247,8 +247,11 @@ def _dec_value(node, blob, memo, depth=0, counter=None):
                 raise TGArchiveError("OBJ array shape too large")
         if nb != prod * np.dtype(node["dtype"]).itemsize:
             raise TGArchiveError("OBJ array byte length mismatch")
-        arr = np.frombuffer(blob, dtype=np.dtype(node["dtype"]), count=nb // np.dtype(node["dtype"]).itemsize,
-                            offset=off).reshape(shape).copy()
+        arr = np.frombuffer(blob, dtype=np.dtype(node["dtype"]),
+                            count=nb // np.dtype(node["dtype"]).itemsize,
+                            offset=off).reshape(shape)
+        if not view:
+            arr = arr.copy()
         if "id" in node:
             memo[int(node["id"])] = arr
         return arr
@@ -257,10 +260,11 @@ def _dec_value(node, blob, memo, depth=0, counter=None):
         if "id" in node:
             memo[int(node["id"])] = out
         for ch in node["items"]:
-            out.append(_dec_value(ch, blob, memo, depth + 1, counter))
+            out.append(_dec_value(ch, blob, memo, depth + 1, counter, view=view))
         return out
     if typ == "tuple":
-        vals = [_dec_value(ch, blob, memo, depth + 1, counter) for ch in node["items"]]
+        vals = [_dec_value(ch, blob, memo, depth + 1, counter, view=view)
+                for ch in node["items"]]
         out = tuple(vals)
         if "id" in node:
             memo[int(node["id"])] = out
@@ -271,8 +275,8 @@ def _dec_value(node, blob, memo, depth=0, counter=None):
         if "id" in node:
             memo[int(node["id"])] = d
         for k, v in node["items"]:
-            d[_dec_value(k, blob, memo, depth + 1, counter)] = _dec_value(
-                v, blob, memo, depth + 1, counter)
+            d[_dec_value(k, blob, memo, depth + 1, counter, view=view)] = _dec_value(
+                v, blob, memo, depth + 1, counter, view=view)
         return d
     raise TGArchiveError("unknown OBJ node type %r" % (typ,))
 
@@ -297,6 +301,33 @@ def _decode_safe(payload):
         raise TGArchiveError("OBJ blob length mismatch")
     try:
         return _dec_value(manifest["root"], blob, {}, 0, [0]), manifest
+    except TGArchiveError:
+        raise
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise TGArchiveError("malformed OBJ manifest: %s: %s"
+                             % (type(exc).__name__, str(exc)[:160]))
+
+
+def _decode_safe_view(r):
+    """mmap=True 解码：数组是 mmap 上的**只读视图**（不 copy；由调用方持有返回值保活）。"""
+    off, ln = r.sections[tg4.SEC_OBJ]
+    sec = memoryview(r._m)[off:off + ln]
+    if bytes(sec[:len(_OBJ_MAGIC)]) != _OBJ_MAGIC:
+        raise TGArchiveError("bad OBJ payload magic")
+    js = len(_OBJ_MAGIC) + _HDR.size
+    if len(sec) < js:
+        raise TGArchiveError("truncated OBJ payload")
+    (jlen,) = _HDR.unpack_from(sec, len(_OBJ_MAGIC))
+    if jlen > _MAX_MANIFEST_BYTES or js + jlen > len(sec):
+        raise TGArchiveError("OBJ manifest length out of bounds")
+    manifest = json.loads(bytes(sec[js:js + jlen]).decode("utf-8"))
+    blob = sec[js + jlen:]
+    if manifest.get("format") != "tg_archive/1" or manifest.get("mode") != "safe":
+        raise TGArchiveError("unsupported OBJ manifest")
+    if int(manifest.get("blob_len", -1)) != len(blob):
+        raise TGArchiveError("OBJ blob length mismatch")
+    try:
+        return _dec_value(manifest["root"], blob, {}, 0, [0], view=True)
     except TGArchiveError:
         raise
     except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
@@ -381,6 +412,11 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None):
                              % (len(_js2), _MAX_MANIFEST_BYTES))
         opt_payload = _OBJ_MAGIC + _HDR.pack(len(_js2)) + _js2 + _b2
         arc["has_optimizer"] = True
+    if hasattr(path, "write") and hasattr(path, "seek"):
+        # torch.save(obj, f) 风格：file-like 直接写（不能 .tmp 原子替换）
+        tg4.write_tg4_stream(path, iter(()), _PLACEHOLDER_CFG, arc=arc,
+                             extra_sections=extras, opt=opt_payload)
+        return path
     # 原子写（同 torch/V2.7 `_atomic_save` 习惯）：先写 .tmp 再 os.replace
     out_path = str(path) + ".tmp"
     try:
@@ -460,7 +496,7 @@ def _apply_map_location(obj, map_location):
 
 
 def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None,
-            with_optimizer=False):
+            with_optimizer=False, mmap=False):
     """Load an object saved by :func:`tg_save`.
 
     Security: a container with ``SEC_PICKLE`` is **never unpickled** unless the
@@ -469,8 +505,26 @@ def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None,
     """
     if allow_objects:
         weights_only = False
+    if not isinstance(path, (str, os.PathLike)):
+        # file-like 读：TG4 的 mmap 需要真 fileno → 先落临时文件
+        import tempfile
+        data = path.read()
+        tf = tempfile.NamedTemporaryFile(delete=False, suffix=".tg")
+        try:
+            tf.write(data)
+            tf.close()
+            return tg_load(tf.name, weights_only=weights_only,
+                           allow_objects=allow_objects,
+                           map_location=map_location,
+                           with_optimizer=with_optimizer, mmap=mmap)
+        finally:
+            try:
+                os.remove(tf.name)
+            except OSError:
+                pass
     r = tg4.TG4(path)
     opt_payload = None
+    keep_r = False
     try:
         arc = r.json_section(tg4.SEC_ARC) or {}
         if r.has_section(tg4.SEC_PICKLE):
@@ -481,8 +535,12 @@ def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None,
             payload = r.raw_section(tg4.SEC_PICKLE)
             obj = pickle.loads(payload)
         elif r.has_section(tg4.SEC_OBJ):
-            payload = r.raw_section(tg4.SEC_OBJ)
-            obj, _manifest = _decode_safe(payload)
+            if mmap:
+                obj = _decode_safe_view(r)        # arrays are mmap views (no copy)
+                keep_r = True
+            else:
+                payload = r.raw_section(tg4.SEC_OBJ)
+                obj, _manifest = _decode_safe(payload)
         else:
             if arc.get("kind") == "tg_archive":
                 raise TGArchiveError("TG archive 缺 OBJ/PKL section")
@@ -491,7 +549,8 @@ def tg_load(path, *, weights_only=True, allow_objects=False, map_location=None,
         if with_optimizer and r.has_section(tg4.SEC_OPT):
             opt_payload = r.raw_section(tg4.SEC_OPT)
     finally:
-        r.close()
+        if not keep_r:
+            r.close()
     obj = _apply_map_location(obj, map_location)
     if not with_optimizer:
         return obj

@@ -65,8 +65,8 @@ zip entries: 272
 | U7 语料缓存 | `orv_corpus/1`（窗口缓存，mmap `TGCorpus`）+ `orv_shard/1`（V3 分片容器，PackedCorpus 认 fmt=tg） | ✅ R216 |
 | U8 weights_only 默认安全 | `tg_load(weights_only=True, allow_objects=False)` 默认；遇 PKL 先拒 | ✅ |
 | U9a map_location | `'cpu'` / `'cuda'`（→ORV CUDA Tensor） / **dict 形式（R217）**；callable 不支持 | ✅（callable ✗） |
-| U9b mmap | TG4 本身 mmap；`TGCorpus`/TG4 权重按名 mmap；`tg_load` 整体是 copy；无 `mmap=True` 开关 | ⚠ 部分 |
-| U9c file-like | `tg_save/tg_load` 只接受 path | ✗ |
+| U9b mmap | TG4 本身 mmap；TGCorpus/TG4 权重按名 mmap；**`tg_load(..., mmap=True)` → 数组为 mmap 只读视图（R218，零拷贝）** | ✅ |
+| U9c file-like | `tg_save/tg_load` 接受 file-like（BytesIO / open() 文件对象）——R218 | ✅ |
 | U10 ↔.pt / HF / GGUF | `tg_pt.py`（.TG↔.pt）；HF dense 导出（Llama/Qwen2/3）；GGUF f32/f16/q8_0 | ✅ dense；MoE ✗ |
 | U11 原子写 | `tg_save` 直接 open(path,'wb')（非原子）；checkpoint 层 single-tg 也非原子 | ✗ 待补 |
 | 共享 storage / view 的 stride | safe 存 C-order 值（逐值相同，stride/共享 storage 丢失）；**同对象重复引用** R217 起保留 identity | ⚠ |
@@ -80,6 +80,12 @@ zip entries: 272
   兼容：无 id 的旧 manifest 照常解；旧 reader 遇 ref 会报 unknown node（新特性文件用新 reader 读）。
 - `_apply_map_location`：支持 torch 风格 **dict** map_location（取目标 device；全 cpu→不动；未知→NotImplementedError）。
 - 测试 `tests/test_tg_shared_refs_r217.py` 5 passed（共享 ndarray / 共享容器 / 自引用 dict+list / tied weights / dict map_location）。
+
+## 4b. R218 追加
+
+- file-like：`tg_save(f, obj)` 直接写（tg4.write_tg4_stream 用 nullcontext 不关外来 f）；`tg_load(f)` 读 bytes→临时文件→正常路径→删。
+- `tg_load(..., mmap=True)`：新增 `_decode_safe_view` / `_dec_value(view=True)` → 数组是 mmap 上的只读视图（不 copy；writeable is False），共享 ref 仍保持 identity；默认仍 copy（可写 ndarray）。
+- 测试 `tests/test_tg_filelike_mmap_r218.py` 3 passed。
 
 ## 5. 还差的（按重要性）
 
