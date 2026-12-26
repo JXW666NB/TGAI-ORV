@@ -136,6 +136,7 @@
 - **R146 进展（bf16_act_store 验证）**：V100 A/B：mul 输出压缩 peak −8.3%、三元链 −15%；loss 差 0.5%/0.02%；3 CUDA tests passed。默认关闭、只 add/mul 输出。
 - **R147 进展（signbit/argwhere CUDA）**：numpy 值 + CUDA bool/int64 壳；V100 14 passed；GitHub 不可达 → ntfy 上传。
 - **R148 进展（misc_ops 余下 8 个 CUDA host fallback）**：lgamma/digamma/erfinv/sinc/i0/histc/cummax/cummin → CUDA 壳；misc guard 全清；V100 16 passed。
+- **R149 进展（linalg CUDA）**：det/inv/solve/cholesky（GpuBuf 梯度→numpy→h2d）+ 非可微全量 host-fallback；guard 体系解除；V100 11 passed。
 
 ## 4. 并行（DP/FSDP/TP/PP/CP/EP/Ring）
 
