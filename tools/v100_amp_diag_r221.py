@@ -32,14 +32,16 @@ MODES = {
     "block1e8":    dict(blocking=True,  minout="100000000", opt="muon",  stop=1),
     "adamw":       dict(blocking=True,  minout="5000000",   opt="adamw", stop=1),
     "noblock5e6":  dict(blocking=False, minout="5000000",   opt="muon",  stop=2),
+    # R222: accum=1 变体 —— 每步只做 1 个 micro-batch（同形状，省 48× 计算）→ 给 compute-sanitizer 用
+    "noblock5e6_acc1": dict(blocking=False, minout="5000000", opt="muon", stop=2, accum=1),
 }
 
 
-def build_cmd(out, opt, stop):
+def build_cmd(out, opt, stop, accum=48):
     return [PY, "-m", "tgai_go.train.v3_pretrain", "--preset", "save_v3_1_5b",
             "--seq", "1024", "--max-seq", "1024",
             "--data", r"D:\TGAI-V3-1.5B\01_corpus\packed_1024\train",
-            "--batch", "4", "--accum", "48", "--steps", "27669",
+            "--batch", "4", "--accum", str(accum), "--steps", "27669",
             "--stop-at", str(stop),
             "--opt", opt, "--lr", "5.2e-4", "--muon-lr", "0.042",
             "--muon-adjust", "match_rms_adamw", "--ns-steps", "5",
@@ -70,7 +72,7 @@ def main():
     env.pop("CUDA_LAUNCH_BLOCKING", None)
     if cfg["blocking"]:
         env["CUDA_LAUNCH_BLOCKING"] = "1"
-    cmd = build_cmd(out, cfg["opt"], cfg["stop"])
+    cmd = build_cmd(out, cfg["opt"], cfg["stop"], accum=cfg.get("accum", 48))
     t0 = time.time()
     timed_out = False
     with open(logp, "w", encoding="utf-8", errors="replace") as lf:
