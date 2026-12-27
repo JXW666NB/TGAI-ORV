@@ -3494,7 +3494,12 @@ class _Functional:
           * `[B*H, S, Dh]` —— 内部展平形式（原有用法，保持不变）
           * `[B, H, S, Dh]` —— **torch 的写法**，自动展平并在返回时还原
 
-        其它参数与 `_sdpa_impl` 完全一致。`attn_mask` 为加性掩码（0 / -inf）。
+        其它参数与 `_sdpa_impl` 完全一致。`attn_mask` 支持：
+          * 加性浮点掩码（0 可见 / -inf 不可见）；
+          * 布尔掩码（True=可见 / False=不可见，与 PyTorch 语义一致；numpy bool
+            或 bool Tensor 均可）；
+          * 4D 输入时，`[B,H,S,S]` / `[B,1,S,S]` 形状的掩码会先广播并展平成
+            `[B*H,S,S]`（3D 展平输入仍按 `[BH,S,S]` 或可广播形状传入）。
         `enable_gqa=True`（torch 2.5+）：k/v 的 head 数 Hkv 整除 Hq，每个 kv head
         连续重复 Hq/Hkv 次（torch 的 repeat_interleave 语义）；只支持 4D 输入。
         """
@@ -3510,12 +3515,14 @@ class _Functional:
                 k = repeat_interleave(k, rep, dim=1)
                 v = repeat_interleave(v, rep, dim=1)
         if rank != 4:
+            attn_mask = _prepare_attn_mask(attn_mask, q.device)
             return _Functional._sdpa_impl(q, k, v, causal=causal,
                                           is_causal=is_causal,
                                           scale=scale, lowmem=lowmem,
                                           attn_mask=attn_mask)
         B, H, S, Dh = (int(q.shape[0]), int(q.shape[1]),
                         int(q.shape[2]), int(q.shape[3]))
+        attn_mask = _prepare_attn_mask(attn_mask, q.device, B, H, S)
         qf = q.reshape(B * H, S, Dh)
         kf = k.reshape(int(k.shape[0]) * int(k.shape[1]), int(k.shape[2]),
                           int(k.shape[3]))
@@ -3578,10 +3585,12 @@ class _Functional:
         lowmem=True 且设备是 CUDA、dh==64、causal 时，走不物化 P 的内核。
         其它情况（含 dh!=64、非 causal、CPU）回退到下面的物化实现。默认 None = 自动（能融合就融合，不行自动回退）。
 
-        `attn_mask`：加性掩码；**给出时强制走物化路径**（lowmem 内核不接受掩码）。
+        `attn_mask`：加性浮点掩码或布尔掩码（True=可见）；**给出时强制走物化路径**
+        （lowmem 内核不接受掩码）。
         """
         if is_causal is not None:
             causal = bool(is_causal)
+        attn_mask = _prepare_attn_mask(attn_mask, q.device)
         dh = int(q.shape[-1])
         if scale is None:
             scale = 1.0 / np.sqrt(dh)
@@ -3981,6 +3990,63 @@ def _softmax_causal_cuda(x):
             _acc(grads, x, rt.attn_mask_softmax_bwd(g, y))
     out._backward = bw
     return out
+
+
+def _mask_is_bool(mask):
+    """判断 attn_mask 是否是布尔掩码（numpy bool / ORV bool Tensor）。"""
+    if isinstance(mask, Tensor):
+        dt = getattr(mask, "dtype", None)
+        return (getattr(dt, "name", None) == "bool"
+                or getattr(dt, "numpy_dtype", None) == np.bool_
+                or str(dt) in ("torch.bool", "bool"))
+    if isinstance(mask, np.ndarray):
+        return mask.dtype == np.bool_
+    try:
+        return np.asarray(mask).dtype == np.bool_
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def _bool_mask_to_additive(mask, device):
+    """布尔掩码 → 加性 float32（True=0 可见，False=-inf 不可见），对齐 PyTorch SDPA。
+
+    PyTorch `F.scaled_dot_product_attention` 的布尔 `attn_mask` 语义是 True=参与
+    注意力、False=屏蔽；ORV 的物化 SDPA 只认加性掩码（0/-inf），因此必须在入口
+    显式转成加性。CPU bool Tensor / numpy bool / CUDA bool Tensor（如 T.gt 的结果）
+    都可识别；CUDA bool Tensor 会走一次 D2H+H2D 构造加性常量（逐次调用会重复；
+    热路径建议预先转成加性掩码并复用）。
+    """
+    arr = mask.to_numpy() if isinstance(mask, Tensor) else np.asarray(mask)
+    arr = np.asarray(arr, dtype=bool)
+    add = np.where(arr, np.float32(0.0), np.float32(-np.inf)).astype(np.float32)
+    return Tensor(add, requires_grad=False, device=device)
+
+
+def _prepare_attn_mask(attn_mask, device, B=None, H=None, S=None):
+    """规范化 SDPA 的 attn_mask：布尔→加性；4D 输入的 4D 掩码→[B*H,S,S]。
+
+    非布尔的浮点加性掩码保持原样（含 3D/2D 广播）；4D 掩码在 4D q/k/v 路径下按
+    PyTorch 广播规则展开成 [B,H,S,S] 再展平，避免与 [B*H,S,S] 的 scores 维度冲突。
+    """
+    if attn_mask is None:
+        return None
+    if _mask_is_bool(attn_mask):
+        attn_mask = _bool_mask_to_additive(attn_mask, device)
+    if B is None or H is None or S is None:
+        return attn_mask
+    if isinstance(attn_mask, Tensor):
+        if len(tuple(attn_mask.shape)) != 4:
+            return attn_mask
+        if getattr(attn_mask, "device", "cpu") != str(device):
+            attn_mask = attn_mask.to(device)
+        return attn_mask.expand(int(B), int(H), int(S), int(S)).reshape(
+            int(B) * int(H), int(S), int(S))
+    if isinstance(attn_mask, np.ndarray) and attn_mask.ndim == 4:
+        m = np.broadcast_to(attn_mask.astype(np.float32, copy=False),
+                            (int(B), int(H), int(S), int(S)))
+        m = np.ascontiguousarray(m.reshape(int(B) * int(H), int(S), int(S)))
+        return Tensor(m, requires_grad=False, device=device)
+    return attn_mask
 
 
 def _sdpa_materialized(q, k, v, causal, scale, attn_mask=None):
