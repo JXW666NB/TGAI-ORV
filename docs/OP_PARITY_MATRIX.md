@@ -102,6 +102,8 @@
 
 | R220：SDPA `enable_gqa=True`（4D）；`T.varlen_attention(q,k,v,cu_seqlens, causal, scale, enable_gqa)`（packed 块对角，**不物化 S×S mask**） | torch 2.13 CPU `F.scaled_dot_product_attention(enable_gqa=True)` + 逐段 torch SDPA 参考 | **verified-cpu**（CUDA 待 V100） | `tests/test_sdpa_gqa_varlen_r220.py` **5 passed** | GQA：Hq=4/Hkv=2 × causal×scale，前向/梯度 rel<2e-5；varlen：cu=[0,3,3,7,11]（含空段）× causal，前向+q/k/v 梯度 rel<2e-5；GQA+causal 段间隔离（改段 2 不影响段 1）；cu 非法 → ValueError。**varlen 按段 Python 循环（省 O(S²) mask 内存；每段仍可走 CUDA lowmem/tc 核）；CUDA 用例待 V100。** |
 
+| R225：`interpolate(mode='bicubic')`（4D；4-tap cubic conv, A=-0.75；align_corners；size / scale_factor；含 input-grad） | torch 2.13 CPU `F.interpolate(mode='bicubic')` | **verified-cpu** | `tests/test_interp_bicubic_r225.py` **5 passed** | 7 组（上采样/下采样、size/tuple scale_factor、align_corners False/True）：前向与 x-grad rel < 2e-6；align_corners=None≡False；3D→ValueError；antialias→NotImplementedError；`nn.Upsample(mode='bicubic')` 对拍。**antialias / `area` 仍未支持；CUDA 未验证。** |
+
 ## 下一批候选（按前沿架构与扩散/视觉需要排序；尚未实现）
 
 - 注意力/位置：**YaRN / LongRoPE / MLA 基础块 + 可选 sigmoid 输出门 + optional attention sink / ALiBi helper / gated delta-rule linear attention / selective SSM 参考已完成**；更完整的 Gated MLA 结构、KDA 精确变体、完整 Mamba-2 block、变长 SDPA、任意 head_dim 待做。

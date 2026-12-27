@@ -93,7 +93,7 @@ def test_upsample_bilinear_module():
 def test_interpolate_rejects_unsupported_and_bad_args():
     x = T.tensor(np.zeros((1, 1, 2, 2), np.float32))
     with pytest.raises(NotImplementedError, match="只支持 nearest|bicubic"):
-        T.interpolate(x, size=(3, 3), mode="bicubic")
+        T.interpolate(x, size=(3, 3), mode="area")   # bicubic 已在 R225 支持
     with pytest.raises(ValueError, match="需要 4D"):
         T.interpolate(T.tensor(np.zeros((1, 2, 3), np.float32)), size=(4,), mode="bilinear")
     with pytest.raises(ValueError, match="只能传 size 或 scale_factor"):

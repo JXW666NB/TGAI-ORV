@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""`F.interpolate` for 3D/4D/5D inputs: nearest, nearest-exact, linear, bilinear, trilinear.
+"""`F.interpolate` for 3D/4D/5D inputs: nearest, nearest-exact, linear, bilinear, trilinear, bicubic (4D).
 
 R52 / M2. Semantics follow PyTorch:
 * mode ``linear`` is for 3D (N,C,L), ``bilinear`` for 4D (N,C,H,W), ``trilinear``
@@ -16,7 +16,7 @@ R52 / M2. Semantics follow PyTorch:
 
 Implementation: flat gather indices + `indexing.gather_flat` (differentiable;
 CPU and CUDA paths).  Non-optimal (2^nd gathers + weight multiplies); first
-correctness, then optimize.  Unsupported modes (bicubic/area/...) error.
+correctness, then optimize.  Unsupported modes (area/...) error.
 """
 import itertools
 import math
@@ -59,9 +59,13 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
             raise ValueError("interpolate mode=%r 需要 %dD input（N,C,*spatial），收到 ndim=%d。"
                              "修法：3D→linear、4D→bilinear、5D→trilinear"
                              % (mode, _LINEAR_ND[mode] + 2, x.ndim))
+    elif mode == "bicubic":
+        if nd != 2:
+            raise ValueError("interpolate mode='bicubic' 只支持 4D (N,C,H,W) 输入，收到 ndim=%d"
+                             % x.ndim)
     elif mode not in _NEAREST:
         raise NotImplementedError("interpolate 只支持 nearest / nearest-exact / linear / "
-                                  "bilinear / trilinear；收到 mode=%r。修法：bicubic/area 等需另行实现"
+                                  "bilinear / trilinear / bicubic(4D)；收到 mode=%r。修法：area 等需另行实现"
                                   % (mode,))
     if antialias:
         raise NotImplementedError("interpolate antialias=True 尚未支持。修法：传 antialias=False")
@@ -132,6 +136,46 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
             out = term if out is None else out + term
         return out
 
+    if mode == "bicubic":
+        # PyTorch bicubic (4D only): 4-tap cubic convolution, A=-0.75.
+        # src = (i+0.5)*sc - 0.5 (align_corners=False) — NOT clamped to >=0 for
+        # cubic; negative floor() is fine because the 4 taps are clipped.
+        ac = bool(align_corners) if align_corners is not None else False
+        A = -0.75
+        cs = []
+        for d, (in_s, out_s) in enumerate(zip(spatial_in, out_spatial)):
+            if ac:
+                sc = (float(in_s - 1) / float(out_s - 1)) if out_s > 1 else 0.0
+            else:
+                sc = (1.0 / sf[d]) if (sf is not None and recompute_scale_factor is not True) \
+                    else (float(in_s) / float(out_s))
+            i = np.arange(out_s, dtype=np.float64)
+            src = (i * sc) if ac else ((i + 0.5) * sc - 0.5)
+            i0 = np.floor(src).astype(np.int64)
+            frac = src - i0
+            idx = [np.clip(i0 - 1, 0, in_s - 1), np.clip(i0, 0, in_s - 1),
+                   np.clip(i0 + 1, 0, in_s - 1), np.clip(i0 + 2, 0, in_s - 1)]
+            # PyTorch: cubic_convolution1(x)=((A+2)x-(A+3))x^2+1
+            #          cubic_convolution2(x)=((Ax-5A)x+8A)x-4A
+            c1 = lambda z: ((A + 2.0) * z - (A + 3.0)) * z * z + 1.0
+            c2 = lambda z: ((A * z - 5.0 * A) * z + 8.0 * A) * z - 4.0 * A
+            w = [c2(frac + 1.0), c1(frac), c1(1.0 - frac), c2(2.0 - frac)]
+            cs.append((idx, [np.asarray(ww, np.float32) for ww in w]))
+        out = None
+        for dh in range(4):
+            for dw in range(4):
+                idx_h, w_h = cs[0][0][dh], cs[0][1][dh]
+                idx_w, w_w = cs[1][0][dw], cs[1][1][dw]
+                spatial_flat = (idx_h[:, None] * int(strides[0])
+                                + idx_w[None, :] * int(strides[1]))
+                weight = (w_h[:, None] * w_w[None, :]).astype(np.float32)
+                flat_idx = (plane + spatial_flat[None, ...]).reshape(-1)
+                yy = gather_flat(x.reshape(-1), flat_idx).reshape((N, C) + tuple(out_spatial))
+                wt = _as_tensor(weight.reshape((1, 1) + tuple(out_spatial))).to(x.device)
+                term = yy * wt
+                out = term if out is None else out + term
+        return out
+
     # nearest / nearest-exact
     idxs = []
     for d, (in_s, out_s, r) in enumerate(zip(spatial_in, out_spatial, ratios)):
@@ -159,7 +203,7 @@ class Upsample(object):
                  recompute_scale_factor=None):
         if (size is None) == (scale_factor is None):
             raise ValueError("Upsample 必须且只能传 size 或 scale_factor 之一")
-        if mode not in _NEAREST and mode not in _LINEAR_ND:
+        if mode not in _NEAREST and mode not in _LINEAR_ND and mode != "bicubic":
             raise NotImplementedError("Upsample 不支持 mode=%r" % (mode,))
         if mode in _NEAREST and align_corners is not None:
             raise ValueError("nearest 模式不能设置 align_corners")
