@@ -837,6 +837,13 @@ def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_paddi
                          "（收到 %d, stride=%d, dilation=%d）" % (op, st, di))
     Cout = Cout_g * g
     Cin_g = Cin // g
+    if getattr(x, "device", "cpu") == "cuda":
+        # R237: 完整原生 conv_transpose1d 内核（fwd/dx/dw/db，一次 autograd）；不适用回退旧编排
+        from .native_kernels import conv_transpose1d as _native_ct1d
+        _res = _native_ct1d(x, w, bias, stride=st, padding=pd, output_padding=op,
+                            groups=g, dilation=di)
+        if _res is not None:
+            return _res
     Lout, Jr_max, residues = _ct1d_plan(N, Cin_g, L, K, st, pd, op, di)
     outs = []
     for gi in range(g):

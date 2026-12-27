@@ -60,9 +60,9 @@ from . import Tensor, _as_tensor, _cuda, _acc
 
 __all__ = [
     "UnaryKernelSpec", "UNARY_SPECS", "NativeKernels", "native_ready",
-    "native_status", "unary", "pool2d", "pool3d", "adaptive_pool2d",
+    "native_status", "unary", "pool1d", "pool2d", "pool3d", "adaptive_pool2d",
     "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
-    "pad", "unfold", "glu", "bicubic2d",
+    "pad", "unfold", "glu", "bicubic2d", "conv_transpose1d",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -744,6 +744,99 @@ extern "C" __global__ void r233_adaptmax3d_bwd(
     }
     dx[idx] = acc;
 }
+
+/* ── R237: dedicated 1D pooling（avg/max；x/y 视为 [NC, L] / [NC, OL]） ── */
+__device__ __forceinline__ float r233_avg1d_div(int ol, int L, int k, int s, int p,
+                                                int cip, float div_override) {
+    if (div_override > 0.0f) return div_override;
+    int i0 = ol * s - p;
+    int lim_lo = cip ? -p : 0;
+    int lim_hi = cip ? (L + p) : L;
+    int lo = i0 > lim_lo ? i0 : lim_lo;
+    int hi = i0 + k;
+    if (hi > lim_hi) hi = lim_hi;
+    int c = hi - lo;
+    float cnt = (float)(c < 0 ? 0 : c);
+    return cnt < 1.0f ? 1.0f : cnt;
+}
+
+extern "C" __global__ void r233_avgpool1d_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int NC, int L, int OL, int k, int s, int p, int cip, float div_override) {
+    long long total = (long long)NC * OL;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ol = (int)(idx % OL);
+    int nc = (int)(idx / OL);
+    int i0 = ol * s - p;
+    int lo = i0 < 0 ? 0 : i0;
+    int hi = i0 + k;
+    if (hi > L) hi = L;
+    const float* row = x + (long long)nc * L;
+    float acc = 0.0f;
+    for (int i = lo; i < hi; ++i) acc += row[i];
+    y[idx] = acc / r233_avg1d_div(ol, L, k, s, p, cip, div_override);
+}
+
+extern "C" __global__ void r233_avgpool1d_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int NC, int L, int OL, int k, int s, int p, int cip, float div_override) {
+    long long total = (long long)NC * L;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int i = (int)(idx % L);
+    int nc = (int)(idx / L);
+    int lo, hi;
+    r233_win_range(i, L, k, s, p, OL, &lo, &hi);
+    const float* gr = g + (long long)nc * OL;
+    float acc = 0.0f;
+    for (int ol = lo; ol <= hi; ++ol) {
+        acc += gr[ol] / r233_avg1d_div(ol, L, k, s, p, cip, div_override);
+    }
+    dx[idx] = acc;
+}
+
+extern "C" __global__ void r233_maxpool1d_fwd(
+    const float* __restrict__ x, float* __restrict__ y, int* __restrict__ arg,
+    int NC, int L, int OL, int k, int s, int p) {
+    long long total = (long long)NC * OL;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ol = (int)(idx % OL);
+    int nc = (int)(idx / OL);
+    int i0 = ol * s - p;
+    int lo = i0 < 0 ? 0 : i0;
+    int hi = i0 + k;
+    if (hi > L) hi = L;
+    const float* row = x + (long long)nc * L;
+    float best = __int_as_float(0xff800000u);
+    int bi = 0;
+    for (int i = lo; i < hi; ++i) {
+        float v = row[i];
+        if (v > best) { best = v; bi = i; }
+    }
+    y[idx] = best;
+    arg[idx] = bi;
+}
+
+extern "C" __global__ void r233_maxpool1d_bwd(
+    const float* __restrict__ g, const int* __restrict__ arg, float* __restrict__ dx,
+    int NC, int L, int OL, int k, int s, int p) {
+    long long total = (long long)NC * L;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int i = (int)(idx % L);
+    int nc = (int)(idx / L);
+    int lo, hi;
+    r233_win_range(i, L, k, s, p, OL, &lo, &hi);
+    const float* gr = g + (long long)nc * OL;
+    const int* ar = arg + (long long)nc * OL;
+    float acc = 0.0f;
+    for (int ol = lo; ol <= hi; ++ol) {
+        if (ar[ol] == i) acc += gr[ol];
+    }
+    dx[idx] = acc;
+}
 """
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -829,6 +922,101 @@ extern "C" __global__ void r233_axis_extreme_bwd(
     long long oi = (long long)o * inner + i;
     dx[ii] = (idx[oi] == r) ? g[oi] : 0.0f;
 }
+
+/* ── R237: dim=None 两段式极致归约（block 局部 → 最终归约；并列取最小全局下标） ── */
+extern "C" __global__ void r233_global_extreme_part(
+    const float* __restrict__ x, float* __restrict__ pval,
+    int* __restrict__ pidx, int n, int nblocks, int is_max) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    int b = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int nt = (int)blockDim.x;
+    int chunk = (n + nblocks - 1) / nblocks;
+    int lo = b * chunk;
+    int hi = lo + chunk;
+    if (hi > n) hi = n;
+    float bv = is_max ? __int_as_float(0xff800000u) : __int_as_float(0x7f800000u);
+    int bi = 0x7fffffff;
+    for (int i = lo + tid; i < hi; i += nt) {
+        float v = x[i];
+        bool better = is_max ? (v > bv || (v == bv && i < bi))
+                             : (v < bv || (v == bv && i < bi));
+        if (better) { bv = v; bi = i; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        bool better = is_max ? (ov > bv || (ov == bv && oi < bi))
+                             : (ov < bv || (ov == bv && oi < bi));
+        if (better) { bv = ov; bi = oi; }
+    }
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int nw = (nt + 31) >> 5;
+    if (lane == 0) { sv[wid] = bv; si[wid] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sv[0]; int fi = si[0];
+        for (int w = 1; w < nw; ++w) {
+            float ov = sv[w]; int oi = si[w];
+            bool better = is_max ? (ov > fv || (ov == fv && oi < fi))
+                                 : (ov < fv || (ov == fv && oi < fi));
+            if (better) { fv = ov; fi = oi; }
+        }
+        pval[b] = fv;
+        pidx[b] = fi;
+    }
+}
+
+extern "C" __global__ void r233_global_extreme_final(
+    const float* __restrict__ pval, const int* __restrict__ pidx,
+    float* __restrict__ out, int* __restrict__ oidx, int nblocks, int is_max) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    int tid = (int)threadIdx.x;
+    int nt = (int)blockDim.x;
+    float bv = is_max ? __int_as_float(0xff800000u) : __int_as_float(0x7f800000u);
+    int bi = 0x7fffffff;
+    for (int i = tid; i < nblocks; i += nt) {
+        float v = pval[i];
+        int j = pidx[i];
+        bool better = is_max ? (v > bv || (v == bv && j < bi))
+                             : (v < bv || (v == bv && j < bi));
+        if (better) { bv = v; bi = j; }
+    }
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        bool better = is_max ? (ov > bv || (ov == bv && oi < bi))
+                             : (ov < bv || (ov == bv && oi < bi));
+        if (better) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[wid] = bv; si[wid] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sv[0]; int fi = si[0];
+        int nw = nt >> 5;
+        for (int w = 1; w < nw; ++w) {
+            float ov = sv[w]; int oi = si[w];
+            bool better = is_max ? (ov > fv || (ov == fv && oi < fi))
+                                 : (ov < fv || (ov == fv && oi < fi));
+            if (better) { fv = ov; fi = oi; }
+        }
+        out[0] = fv;
+        oidx[0] = fi;
+    }
+}
+
+extern "C" __global__ void r233_global_extreme_bwd(
+    const float* __restrict__ g, const int* __restrict__ idx,
+    float* __restrict__ dx, int n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dx[i] = (idx[0] == (int)i) ? g[0] : 0.0f;
+}
 """
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -899,6 +1087,114 @@ extern "C" __global__ void r233_col2im2d_bwd(
         }
     }
     dx[idx] = acc;
+}
+
+/* ── R237: native conv_transpose1d（fwd / dx / dw / db）──
+ * x [N,Cin,L]；w [Cin,Cout_g,K]；y [N,Cout,Lout]；Lout=(L-1)*s-2p+d*(K-1)+op+1；
+ * 映射：y[n,co,t] = bias[co] + Σ_{ci∈group(co)} Σ_{k: t=i*s-p+k*d, 0<=i<L} x[n,ci,i]*w[ci,co_g,k]。
+ * 反向全部确定性累加、无 atomic：
+ *   dx：输入中心（每 (n,ci,i) 枚举 k 与组内 co_g）；dw：每 (ci,co_g,k) 线程遍历 (n,i)；
+ *   db：每 co 线程遍历 (n,t)。
+ */
+extern "C" __global__ void r233_ct1d_fwd(
+    const float* __restrict__ x, const float* __restrict__ w,
+    const float* __restrict__ bias, float* __restrict__ y,
+    int N, int Cin_g, int groups, int L, int Cout_g, int K, int Lout,
+    int s, int p, int d, int has_bias) {
+    int Cin = Cin_g * groups;
+    int Cout = Cout_g * groups;
+    long long total = (long long)N * Cout * Lout;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int t = (int)(idx % Lout);
+    long long q = idx / Lout;
+    int co = (int)(q % Cout);
+    int n = (int)(q / Cout);
+    int gi = co / Cout_g;
+    int co_g = co - gi * Cout_g;
+    int ci_base = gi * Cin_g;
+    const float* xn = x + (long long)n * Cin * L;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        int numer = t + p - k * d;
+        if (numer < 0 || (numer % s) != 0) continue;
+        int i = numer / s;
+        if (i >= L) continue;
+        for (int cj = 0; cj < Cin_g; ++cj) {
+            int ci = ci_base + cj;
+            acc += xn[(long long)ci * L + i] * w[((long long)ci * Cout_g + co_g) * K + k];
+        }
+    }
+    if (has_bias) acc += bias[co];
+    y[idx] = acc;
+}
+
+extern "C" __global__ void r233_ct1d_dx(
+    const float* __restrict__ g, const float* __restrict__ w, float* __restrict__ dx,
+    int N, int Cin_g, int groups, int L, int Cout_g, int K, int Lout,
+    int s, int p, int d) {
+    int Cin = Cin_g * groups;
+    int Cout = Cout_g * groups;
+    long long total = (long long)N * Cin * L;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int i = (int)(idx % L);
+    long long q = idx / L;
+    int ci = (int)(q % Cin);
+    int n = (int)(q / Cin);
+    int gi = ci / Cin_g;
+    int co_base = gi * Cout_g;
+    const float* gn = g + (long long)n * Cout * Lout;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        int t = i * s - p + k * d;
+        if (t < 0 || t >= Lout) continue;
+        for (int cg = 0; cg < Cout_g; ++cg) {
+            int co = co_base + cg;
+            acc += gn[(long long)co * Lout + t] * w[((long long)ci * Cout_g + cg) * K + k];
+        }
+    }
+    dx[idx] = acc;
+}
+
+extern "C" __global__ void r233_ct1d_dw(
+    const float* __restrict__ x, const float* __restrict__ g, float* __restrict__ dw,
+    int N, int Cin_g, int groups, int L, int Cout_g, int K, int Lout,
+    int s, int p, int d) {
+    int Cin = Cin_g * groups;
+    int Cout = Cout_g * groups;
+    long long total = (long long)Cin * Cout_g * K;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int k = (int)(idx % K);
+    long long q = idx / K;
+    int cg = (int)(q % Cout_g);
+    int ci = (int)(q / Cout_g);
+    int gi = ci / Cin_g;
+    int co = gi * Cout_g + cg;
+    float acc = 0.0f;
+    for (int n = 0; n < N; ++n) {
+        const float* xn = x + ((long long)n * Cin + ci) * L;
+        const float* gn = g + ((long long)n * Cout + co) * Lout;
+        for (int i = 0; i < L; ++i) {
+            int t = i * s - p + k * d;
+            if (t >= 0 && t < Lout) acc += xn[i] * gn[t];
+        }
+    }
+    dw[idx] = acc;
+}
+
+extern "C" __global__ void r233_ct1d_db(
+    const float* __restrict__ g, float* __restrict__ db,
+    int N, int Cout, int Lout) {
+    int co = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (co >= Cout) return;
+    float acc = 0.0f;
+    for (int n = 0; n < N; ++n) {
+        const float* gn = g + ((long long)n * Cout + co) * Lout;
+        for (int t = 0; t < Lout; ++t) acc += gn[t];
+    }
+    db[co] = acc;
 }
 """
 
@@ -1610,6 +1906,80 @@ def pool2d(x, mode, kernel, stride, padding, count_include_pad=True, divisor_ove
     return out_t
 
 
+def pool1d(x, mode, kernel, stride, padding, count_include_pad=True, divisor_override=None,
+           ceil_mode=False):
+    """固定 1D 池化原生内核（avg/max）。x: CUDA [N,C,L]。返回 Tensor 或 None。"""
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready() or len(tuple(x.shape)) != 3:
+        return None
+    if mode not in ("avg", "max"):
+        return None
+    if getattr(x._gpu, "dtype", None) != np.float32:
+        return None
+    N, C, L = (int(s) for s in x.shape)
+    k = int(kernel[0]) if isinstance(kernel, (tuple, list)) else int(kernel)
+    st = kernel if stride is None else stride
+    s = int(st[0]) if isinstance(st, (tuple, list)) else int(st)
+    p = int(padding[0]) if isinstance(padding, (tuple, list)) else int(padding)
+    if k <= 0 or s <= 0 or p < 0 or L <= 0 or N <= 0 or C <= 0:
+        return None
+    if ceil_mode:
+        ol = -((-(L + 2 * p - k)) // s) + 1
+        if ol > 1 and (ol - 1) * s >= L + p:
+            ol -= 1
+    else:
+        ol = (L + 2 * p - k) // s + 1
+    if ol <= 0:
+        return None
+    NC = N * C
+    _init_groups()
+    rt, nk = _get_nk()
+    xi = x._gpu
+    out_shape = (N, C, ol)
+    yb = rt.empty(out_shape, dtype=np.float32)
+    need = bool(x.requires_grad)
+    if mode == "avg":
+        div_ov = -1.0 if divisor_override is None else float(divisor_override)
+        cip = 1 if count_include_pad else 0
+        geom = [_c_int(NC), _c_int(L), _c_int(ol), _c_int(k), _c_int(s), _c_int(p),
+                _c_int(cip), _c_float(div_ov)]
+        total = NC * ol
+        if not nk.launch("pool", _PREFIX + "avgpool1d_fwd",
+                         (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                         [rt._ptr(xi), rt._ptr(yb)] + geom):
+            return None
+        out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+        if need:
+            def bw(g, grads):
+                dx = rt.empty((N, C, L), dtype=np.float32)
+                tin = NC * L
+                nk.launch("pool", _PREFIX + "avgpool1d_bwd",
+                          (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(g), rt._ptr(dx)] + geom)
+                _acc(grads, x, dx)
+            out_t._backward = bw
+        return out_t
+    # max
+    argb = rt.empty((NC, ol), dtype=np.int32)
+    geom = [_c_int(NC), _c_int(L), _c_int(ol), _c_int(k), _c_int(s), _c_int(p)]
+    total = NC * ol
+    if not nk.launch("pool", _PREFIX + "maxpool1d_fwd",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(xi), rt._ptr(yb), rt._ptr(argb)] + geom):
+        return None
+    out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty((N, C, L), dtype=np.float32)
+            tin = NC * L
+            nk.launch("pool", _PREFIX + "maxpool1d_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(argb), rt._ptr(dx)] + geom)
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
 def pool3d(x, mode, kernel, stride, padding, count_include_pad=True, divisor_override=None,
            ceil_mode=False):
     """固定 3D 池化原生内核（avg/max）。x: CUDA [N,C,D,H,W]。返回 Tensor 或 None。"""
@@ -1820,6 +2190,38 @@ def extreme(x, dim=None, keepdim=False, is_max=True):
             n = int(xb.n)
             if n <= 0:
                 return None
+            if n >= 32768:
+                # R237: 两段式（多 block 局部极致 → 最终归约）；并列取最小全局下标
+                nblocks = min(256, max(1, (n + 4095) // 4096))
+                pval = rt.empty((nblocks,), dtype=np.float32)
+                pidx = rt.empty((nblocks,), dtype=np.int32)
+                imax = 1 if is_max else 0
+                if not nk.launch("reduce", _PREFIX + "global_extreme_part",
+                                 (nblocks, 1, 1), (256, 1, 1),
+                                 [rt._ptr(xb), rt._ptr(pval), rt._ptr(pidx),
+                                  _c_int(n), _c_int(nblocks), _c_int(imax)]):
+                    return None
+                outb = rt.empty((1,), dtype=np.float32)
+                oidx = rt.empty((1,), dtype=np.int32)
+                if not nk.launch("reduce", _PREFIX + "global_extreme_final",
+                                 (1, 1, 1), (256, 1, 1),
+                                 [rt._ptr(pval), rt._ptr(pidx), rt._ptr(outb),
+                                  rt._ptr(oidx), _c_int(nblocks), _c_int(imax)]):
+                    return None
+                out_shape = tuple(1 for _ in shape) if keepdim else ()
+                valb = rt.reshape(outb, out_shape)
+                out_t = Tensor._from_gpu(valb, requires_grad=need,
+                                         _parents=(x,) if need else ())
+                if need:
+                    def bw(g, grads):
+                        gflat = rt.reshape(g, (1,))
+                        dx = rt.empty(shape, dtype=np.float32)
+                        nk.launch("reduce", _PREFIX + "global_extreme_bwd",
+                                  (max(1, (n + 255) // 256), 1, 1), (256, 1, 1),
+                                  [rt._ptr(gflat), rt._ptr(oidx), rt._ptr(dx), _c_int(n)])
+                        _acc(grads, x, dx)
+                    out_t._backward = bw
+                return out_t
             rows, k = 1, n
             xbuf = rt.reshape(xb, (n,))
         else:
@@ -2307,5 +2709,92 @@ def bicubic2d(x, out_h, out_w, scale_h, scale_w, align_corners):
                        _c_int(NC), _c_int(H), _c_int(W), _c_int(OW),
                        _c_float(float(scale_w)), _c_int(ac)])
             _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def conv_transpose1d(x, weight, bias=None, stride=1, padding=0, output_padding=0,
+                     groups=1, dilation=1):
+    """原生 conv_transpose1d（fwd / dx / dw / db 四个内核，支持 stride/padding/
+    output_padding/dilation/groups）。
+
+    x [N,Cin,L]；weight [Cin,Cout/g,K]；bias [Cout] 或 None。返回 Tensor 或 None
+    （不适用/原生不可用时回退旧编排）。反向全部确定性累加、无 atomic。
+    """
+    x = _as_tensor(x)
+    w = _as_tensor(weight)
+    if not (_is_cuda(x) and _is_cuda(w)) or not native_ready():
+        return None
+    if getattr(x._gpu, "dtype", None) != np.float32 or \
+            getattr(w._gpu, "dtype", None) != np.float32:
+        return None
+    if len(tuple(x.shape)) != 3 or len(tuple(w.shape)) != 3:
+        return None
+    N, Cin, L = (int(v) for v in x.shape)
+    Cin_w, Cout_g, K = (int(v) for v in w.shape)
+    g = int(groups)
+    if g <= 0 or Cin % g or Cin_w != Cin or Cout_g <= 0 or K <= 0:
+        return None
+    if N <= 0 or L <= 0:
+        return None
+    Cin_g = Cin // g
+    Cout = Cout_g * g
+    s, p, op, d = int(stride), int(padding), int(output_padding), int(dilation)
+    if s <= 0 or d <= 0 or op < 0 or op >= max(s, d):
+        return None
+    Lout = (L - 1) * s - 2 * p + d * (K - 1) + op + 1
+    if Lout <= 0:
+        return None
+    bt = None
+    if bias is not None:
+        bt = _as_tensor(bias)
+        if (not _is_cuda(bt)) or getattr(bt._gpu, "dtype", None) != np.float32 or \
+                tuple(int(v) for v in bt.shape) != (Cout,):
+            return None
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty((N, Cout, Lout), dtype=np.float32)
+    has_bias = 1 if bt is not None else 0
+    bias_ptr = rt._ptr(bt._gpu) if bt is not None else rt._ptr(rt.empty((1,), dtype=np.float32))
+    total = N * Cout * Lout
+    geom = [_c_int(N), _c_int(Cin_g), _c_int(g), _c_int(L), _c_int(Cout_g),
+            _c_int(K), _c_int(Lout), _c_int(s), _c_int(p), _c_int(d)]
+    if not nk.launch("conv", _PREFIX + "ct1d_fwd",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(x._gpu), rt._ptr(w._gpu), bias_ptr, rt._ptr(out)]
+                     + geom + [_c_int(has_bias)]):
+        return None
+    need = bool(x.requires_grad or w.requires_grad or
+                (bt is not None and bt.requires_grad))
+    parents = []
+    if x.requires_grad:
+        parents.append(x)
+    if w.requires_grad:
+        parents.append(w)
+    if bt is not None and bt.requires_grad:
+        parents.append(bt)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=tuple(parents) if need else ())
+    if need:
+        def bw(gg, grads):
+            if x.requires_grad:
+                dx = rt.empty((N, Cin, L), dtype=np.float32)
+                tin = N * Cin * L
+                nk.launch("conv", _PREFIX + "ct1d_dx",
+                          (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(gg), rt._ptr(w._gpu), rt._ptr(dx)] + geom)
+                _acc(grads, x, dx)
+            if w.requires_grad:
+                dw = rt.empty((Cin, Cout_g, K), dtype=np.float32)
+                tw = Cin * Cout_g * K
+                nk.launch("conv", _PREFIX + "ct1d_dw",
+                          (max(1, (tw + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(x._gpu), rt._ptr(gg), rt._ptr(dw)] + geom)
+                _acc(grads, w, dw)
+            if bt is not None and bt.requires_grad:
+                db = rt.empty((Cout,), dtype=np.float32)
+                nk.launch("conv", _PREFIX + "ct1d_db",
+                          (max(1, (Cout + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(gg), rt._ptr(db), _c_int(N), _c_int(Cout), _c_int(Lout)])
+                _acc(grads, bt, db)
         out_t._backward = bw
     return out_t

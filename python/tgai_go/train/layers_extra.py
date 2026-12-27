@@ -224,6 +224,14 @@ def _pool1d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
         raise ValueError("pool1d 期望 [N,C,L]，收到 shape=%s" % (tuple(x.shape),) +
                          "。修法：把通道维放在第 1 维")
     N, C, L = (int(s) for s in x.shape)
+    if getattr(x, "device", "cpu") == "cuda":
+        # R237: 专用 1D 池化原生内核（不再经 H=1 的 2D 视图）
+        from .native_kernels import pool1d as _native_pool1d
+        _res = _native_pool1d(x, mode, kernel, stride, padding,
+                              count_include_pad=count_include_pad,
+                              divisor_override=divisor_override, ceil_mode=ceil_mode)
+        if _res is not None:
+            return _res
     y = _pool2d(x.reshape(N, C, 1, L), (1, _pair(kernel)[0]),
                 (1, _pair(stride if stride is not None else kernel)[0]),
                 (0, _pair(padding)[0]), mode, count_include_pad=count_include_pad,
