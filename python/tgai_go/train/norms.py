@@ -106,10 +106,11 @@ def group_norm(x, num_groups, weight=None, bias=None, eps=1e-5):
     return y
 
 
-class GroupNorm(object):
+class GroupNorm(nn.Module):
     """`torch.nn.GroupNorm` equivalent (composed from existing ops; see group_norm)."""
 
     def __init__(self, num_groups, num_channels, eps=1e-5, affine=True):
+        super().__init__()
         self.num_groups = int(num_groups)
         self.num_channels = int(num_channels)
         if self.num_groups <= 0:
@@ -131,11 +132,11 @@ class GroupNorm(object):
     def parameters(self):
         return [p for p in (self.weight, self.bias) if p is not None]
 
-    def __call__(self, x):
+    def forward(self, x):
         return group_norm(x, self.num_groups, self.weight, self.bias, self.eps)
 
 
-class AdaLNZero(object):
+class AdaLNZero(nn.Module):
     """Adaptive LayerNorm modulation (DiT adaLN-Zero style), composed from ORV ops.
 
     ``m = cond @ W^T + b`` → [shift, scale, gate] (each [..., d_model]);
@@ -148,6 +149,7 @@ class AdaLNZero(object):
     """
 
     def __init__(self, d_model, eps=1e-6, zero_init=True):
+        super().__init__()
         self.d_model = int(d_model)
         if self.d_model < 1:
             raise ValueError("AdaLNZero d_model 必须 > 0")
@@ -161,7 +163,7 @@ class AdaLNZero(object):
     def parameters(self):
         return list(self.mod.parameters())
 
-    def __call__(self, x, cond):
+    def forward(self, x, cond):
         x = _as_tensor(x); cond = _as_tensor(cond)
         if int(x.shape[-1]) != self.d_model:
             raise ValueError("AdaLNZero x 最后一维 %d != d_model %d"

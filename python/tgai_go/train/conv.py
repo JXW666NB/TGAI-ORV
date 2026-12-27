@@ -19,6 +19,7 @@
 import numpy as np
 
 from . import Tensor, _as_tensor
+from . import nn as _nn
 
 __all__ = ["conv2d", "conv1d", "conv3d", "conv_transpose2d", "Conv2d", "Conv1d", "Conv3d",
            "ConvTranspose2d"]
@@ -86,35 +87,44 @@ def _col2im(dcols, x_shape, kh, kw, sh, sw, ph, pw, dh, dw, oh, ow):
     return xp[:, :, ph:ph + H, pw:pw + W].copy()
 
 
+_IM2COL_PLAN_CACHE = {}
+
+
 def _im2col_index_np(N, C, H, W, kh, kw, sh, sw, ph, pw, dh, dw, oh, ow):
     """构造 im2col 的平坦源索引与有效性掩码（int64 / bool）。
 
     列序与主机侧 `_im2col` 完全一致：行 = (n, oh, ow)，列 = (c, kh, kw)
     （由 `_col2im` 里 `dcols.reshape(N, oh, ow, C, kh, kw)` 反推并实测比对）。
 
-    代价（C3）：Python 三重循环构造索引，**只适合中小形状**；大形状主机开销明显。
+    R232：改为 numpy 广播向量化 + 按 shape 缓存（16 条）。旧版 Python 六重循环在
+    音频 CNN（N=32, 40×101, C=8, k=3）上每次 forward 要 ~3.5M 次 Python 迭代，
+    实测训练 810 ms/step（torch 6.4 ms/step）；向量化后构造降到 ~几 ms。
     """
-    total = N * oh * ow * C * kh * kw
-    idx = np.zeros(total, dtype=np.int64)
-    msk = np.zeros(total, dtype=bool)
-    t = 0
-    for n in range(N):
-        for i in range(oh):
-            ih0 = i * sh - ph
-            for j in range(ow):
-                iw0 = j * sw - pw
-                for c in range(C):
-                    base = (n * C + c) * (H * W)
-                    for a in range(kh):
-                        ih = ih0 + a * dh
-                        okh = 0 <= ih < H
-                        for b in range(kw):
-                            iw = iw0 + b * dw
-                            if okh and 0 <= iw < W:
-                                idx[t] = base + ih * W + iw
-                                msk[t] = True
-                            t += 1
-    return idx, msk
+    key = (int(N), int(C), int(H), int(W), int(kh), int(kw), int(sh), int(sw),
+           int(ph), int(pw), int(dh), int(dw), int(oh), int(ow))
+    hit = _IM2COL_PLAN_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ih = np.arange(oh, dtype=np.int64)[:, None] * sh - ph + np.arange(kh, dtype=np.int64)[None, :] * dh
+    iw = np.arange(ow, dtype=np.int64)[:, None] * sw - pw + np.arange(kw, dtype=np.int64)[None, :] * dw
+    # [oh, ow, kh, kw]
+    valid = ((ih[:, None, :, None] >= 0) & (ih[:, None, :, None] < H)
+             & (iw[None, :, None, :] >= 0) & (iw[None, :, None, :] < W))
+    ihc = np.clip(ih, 0, H - 1)
+    iwc = np.clip(iw, 0, W - 1)
+    # 目标顺序 [N, oh, ow, C, kh, kw]
+    base = ((np.arange(N, dtype=np.int64) * (C * H * W))[:, None, None, None, None, None]
+            + (np.arange(C, dtype=np.int64) * (H * W))[None, None, None, :, None, None])
+    idx = (base
+           + ihc[None, :, None, None, :, None] * W
+           + iwc[None, None, :, None, None, :])
+    msk = np.broadcast_to(valid[None, :, :, None, :, :], (N, oh, ow, C, kh, kw)).reshape(-1)
+    idx = np.where(msk, idx.reshape(-1), 0).astype(np.int64)
+    hit = (idx, msk)
+    if len(_IM2COL_PLAN_CACHE) >= 16:
+        _IM2COL_PLAN_CACHE.clear()
+    _IM2COL_PLAN_CACHE[key] = hit
+    return hit
 
 
 def _conv2d_cuda_single(x, w, bias, stride, padding, dilation):
@@ -331,11 +341,12 @@ def conv1d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     return y.reshape((N, Cout, int(y.shape[3])))
 
 
-class Conv2d(object):
+class Conv2d(_nn.Module):
     """最小 Conv2d 模块（NCHW）。参数命名与 torch 一致：weight/bias。"""
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
                  dilation=1, groups=1, bias=True):
+        super().__init__()
         from . import nn as _nn
         kh, kw = _pair(kernel_size)
         self.in_channels, self.out_channels = int(in_channels), int(out_channels)
@@ -351,16 +362,17 @@ class Conv2d(object):
     def parameters(self):
         return [p for p in (self.weight, self.bias) if p is not None]
 
-    def __call__(self, x):
+    def forward(self, x):
         return conv2d(x, self.weight, self.bias, self.stride, self.padding,
                       self.dilation, self.groups)
 
 
-class Conv1d(object):
+class Conv1d(_nn.Module):
     """最小 Conv1d 模块（NCL）。"""
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
                  dilation=1, groups=1, bias=True):
+        super().__init__()
         from . import nn as _nn
         kw = int(kernel_size) if not isinstance(kernel_size, (tuple, list)) else int(kernel_size[0])
         self.kernel_size = (kw,)
@@ -375,7 +387,7 @@ class Conv1d(object):
     def parameters(self):
         return [p for p in (self.weight, self.bias) if p is not None]
 
-    def __call__(self, x):
+    def forward(self, x):
         return conv1d(x, self.weight, self.bias, self.stride, self.padding,
                       self.dilation, self.groups)
 
@@ -438,11 +450,12 @@ def T_cat(xs, dim=0):
     return _cat(xs, dim=dim)
 
 
-class Conv3d(object):
+class Conv3d(_nn.Module):
     """最小 Conv3d 模块（NCDHW）；参数命名与 PyT 一致：weight/bias。"""
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
                  dilation=1, groups=1, bias=True):
+        super().__init__()
         from . import nn as _nn
         kd, kh, kw = _triple(kernel_size)
         self.in_channels, self.out_channels = int(in_channels), int(out_channels)
@@ -459,7 +472,7 @@ class Conv3d(object):
     def parameters(self):
         return [p for p in (self.weight, self.bias) if p is not None]
 
-    def __call__(self, x):
+    def forward(self, x):
         return conv3d(x, self.weight, self.bias, self.stride, self.padding,
                       self.dilation, self.groups)
 
@@ -548,11 +561,12 @@ def conv_transpose2d(x, weight, bias=None, stride=1, padding=0, output_padding=0
     return out
 
 
-class ConvTranspose2d(object):
+class ConvTranspose2d(_nn.Module):
     """Minimal ConvTranspose2d module (NCHW); weight shape [Cin, Cout/g, kH, kW]."""
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
                  output_padding=0, groups=1, bias=True, dilation=1):
+        super().__init__()
         from . import nn as _nn
         kh, kw = _pair(kernel_size)
         self.in_channels, self.out_channels = int(in_channels), int(out_channels)
@@ -570,6 +584,6 @@ class ConvTranspose2d(object):
     def parameters(self):
         return [p for p in (self.weight, self.bias) if p is not None]
 
-    def __call__(self, x):
+    def forward(self, x):
         return conv_transpose2d(x, self.weight, self.bias, self.stride, self.padding,
                                 self.output_padding, self.groups, self.dilation)

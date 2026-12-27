@@ -25,6 +25,7 @@ import math
 import numpy as np
 
 from . import Tensor, _as_tensor
+from . import nn as _nn
 
 __all__ = ["interpolate", "Upsample"]
 
@@ -208,11 +209,12 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
     return y.reshape((N, C) + tuple(out_spatial))
 
 
-class Upsample(object):
+class Upsample(_nn.Module):
     """Minimal `torch.nn.Upsample` equivalent (nearest/nearest-exact/linear/bilinear/trilinear)."""
 
     def __init__(self, size=None, scale_factor=None, mode="nearest", align_corners=None,
                  recompute_scale_factor=None):
+        super().__init__()
         if (size is None) == (scale_factor is None):
             raise ValueError("Upsample 必须且只能传 size 或 scale_factor 之一")
         if mode not in _NEAREST and mode not in _LINEAR_ND and mode != "bicubic":
@@ -223,7 +225,7 @@ class Upsample(object):
         self.mode, self.align_corners = mode, align_corners
         self.recompute_scale_factor = recompute_scale_factor
 
-    def __call__(self, x):
+    def forward(self, x):
         return interpolate(x, size=self.size, scale_factor=self.scale_factor, mode=self.mode,
                            align_corners=self.align_corners,
                            recompute_scale_factor=self.recompute_scale_factor)
