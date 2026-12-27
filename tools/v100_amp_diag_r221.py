@@ -58,6 +58,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=sorted(MODES))
     ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--stop", type=int, default=0, help="override stop-at (0=use mode default)")
     a = ap.parse_args()
     cfg = MODES[a.mode]
     out = os.path.join(BASE_OUT, a.mode)
@@ -72,7 +73,7 @@ def main():
     env.pop("CUDA_LAUNCH_BLOCKING", None)
     if cfg["blocking"]:
         env["CUDA_LAUNCH_BLOCKING"] = "1"
-    cmd = build_cmd(out, cfg["opt"], cfg["stop"], accum=cfg.get("accum", 48))
+    cmd = build_cmd(out, cfg["opt"], a.stop or cfg["stop"], accum=cfg.get("accum", 48))
     t0 = time.time()
     timed_out = False
     with open(logp, "w", encoding="utf-8", errors="replace") as lf:
