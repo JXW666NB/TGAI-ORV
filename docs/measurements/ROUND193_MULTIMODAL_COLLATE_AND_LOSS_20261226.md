@@ -20,3 +20,8 @@
 - `vlm_text_loss` + backward：loss 有限 >0，参数有非零 grad ✓
 - 修的两个小坑：`vlm_text_loss` 里 `B,T,V = …` **把模块别名 T 遮住了**（`T.tensor` → int has no attr）→ 改名 S；
   最初 `vlm_text_loss` 把 images 摊平 4D 与新 5D 分支打架 → 改直接传 5D。
+
+
+## R227 addendum（2026-12-27）
+- 已知限制「padding 图也会产生 image token」**已修**：`TinyVLM.forward/text_logits` 接受 `image_mask` / `attention_mask`，用加性 0/-inf key mask 屏蔽 padded 图与 padded 文本 token；padded batch 与逐样本无 padding 的 logits / loss / 梯度一致（`tests/test_multimodal_r227.py`）。
+- 新增 `multimodal_train.py`（npz 分片/数据集/训练循环/.TG checkpoint），并修 `LayerNorm`（Module 注册 + CUDA）与 AdamW fused 指针表陈旧指针 bug；V100 CUDA 10 passed。详见 `ROUND227_MULTIMODAL_TRAIN_LOOP_20261227.md`。

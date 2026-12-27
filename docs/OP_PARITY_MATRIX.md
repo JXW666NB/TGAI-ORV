@@ -109,7 +109,7 @@
 ## 下一批候选（按前沿架构与扩散/视觉需要排序；尚未实现）
 
 - 注意力/位置：**YaRN / LongRoPE / MLA 基础块 + 可选 sigmoid 输出门 + optional attention sink / ALiBi helper / gated delta-rule linear attention / selective SSM 参考已完成**；更完整的 Gated MLA 结构、KDA 精确变体、完整 Mamba-2 block、变长 SDPA、任意 head_dim 待做。
-- 归一化/卷积/上采样：GroupNorm / Conv3d / interpolate（nearest/nearest-exact）/ ConvTranspose / bilinear+trilinear / **AdaLN-Zero 调制层**已完成；bicubic/area 已在 R225/R226 补齐；完整 DiT block、时间/位置嵌入待做。
+- 归一化/卷积/上采样：GroupNorm / Conv3d / interpolate（nearest/nearest-exact）/ ConvTranspose / bilinear+trilinear / **AdaLN-Zero 调制层**已完成；bicubic/area 已在 R225/R226 补齐；最小 ViT/TinyVLM/DiT 与 masked 训练闭环已在 R189/R190/R193/R227（CPU+V100 CUDA 实测）；仍缺真实图文数据管线、text-conditioned DiT/CFG、大规模训练栈接入。
 - MoE：**任意 E/top-k + 多门控 + shared experts 的 CPU/V100 parity 已补；group-limited 路由索引 helper 已补（CPU，未接 MoE）**；sorted/mask 数学等价（R52 显示二者 gnorm 差 2.5e-4）、group-limited 端到端与 V100 仍待做。
 - 序列化/线性代数/FFT：高级索引与布尔 mask、view 零拷贝语义、SVD/eigh、FFT（扩散/音频）；扩散 noise schedule/masked loss/sampler 作为组合层。
 - 并行/AMP：autocast 逐算子策略 + GradScaler（M3）；DP/FSDP/ZeRO/TP/PP/CP/Ring/EP（M4）。
