@@ -7670,6 +7670,21 @@ for _n in ("hann_window", "hamming_window", "blackman_window", "bartlett_window"
 del _n
 
 
+# ---- R229: 视觉/视频补批 —— 全维池化(1d/2d/3d) + adaptive_avg_pool1d/3d + instance_norm +
+#      conv_transpose1d（vision_video_ops.py）----
+from . import vision_video_ops as _vv_ops_impl                                     # noqa: E402
+for _n in ("max_pool1d", "max_pool2d", "max_pool3d", "avg_pool1d", "avg_pool2d",
+           "avg_pool3d", "adaptive_avg_pool1d", "adaptive_avg_pool3d", "instance_norm",
+           "conv_transpose1d"):
+    _fn = getattr(_vv_ops_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+for _n in ("MaxPool3d", "AvgPool3d", "InstanceNorm1d", "InstanceNorm2d", "InstanceNorm3d",
+           "ConvTranspose1d"):
+    setattr(_NNModule, _n, getattr(_vv_ops_impl, _n))
+del _n
+
+
 # ---- R226: 常用算子补批（hardsigmoid/hardswish/softsign/reciprocal/threshold/glu/lerp/
 #      hypot/pixel_shuffle/pixel_unshuffle/channel_shuffle/reflection_pad*/replication_pad*/
 #      adaptive_avg_pool2d）—— 组合实现，CPU+CUDA 都有 autograd ----
