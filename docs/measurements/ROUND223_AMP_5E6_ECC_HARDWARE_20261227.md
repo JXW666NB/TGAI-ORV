@@ -65,3 +65,14 @@ Aggregate Single Bit: Device Memory = 1
 - `tools/v100_amp_diag_r221.py`（repro/default_min/block1e8/adamw/noblock5e6/noblock5e6_acc1 + `--stop`）
 - `_r221_diag/san_acc1_long.log`（ECC 记录）、`_r221_diag/noblock5e6_acc1/run.log`（acc1 第 8 步崩的 traceback）
 - `docs/measurements/ROUND221_…`、`ROUND222_…`（前两轮诊断）
+
+
+## R224 addendum（2026-12-27 重启后，重要修正）
+
+用户 14:26:32 远程重启了 V100，ECC volatile 计数归 0（driver 580.88）；但**崩溃照样发生**：
+非 blocking 5e6 崩 3 次（init alloc/memset rc=700、step0 后 d2h rc=716），
+**非 blocking + 默认 min_out 也崩**（29.4s, mul_bcast8 rc=700），而 blocking 的 default_min 通过 1 步。
+
+⇒ 本页「硬件 ECC 是根因」的结论**不足**：ECC 214 只是重启前抓到的一个症状；
+「不是 5e6 的事」已由 default_min_noblock 证伪——共同因素是**非 blocking（异步执行）**，指向 580 驱动 / 卡状态。
+详见 `ROUND224_POST_REBOOT_NONBLOCK_20261227.md`。
