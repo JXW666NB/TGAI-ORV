@@ -7658,6 +7658,20 @@ tanh = functional.tanh
 del _n
 
 
+# ---- R226: 常用算子补批（hardsigmoid/hardswish/softsign/reciprocal/threshold/glu/lerp/
+#      hypot/pixel_shuffle/pixel_unshuffle/channel_shuffle/reflection_pad*/replication_pad*/
+#      adaptive_avg_pool2d）—— 组合实现，CPU+CUDA 都有 autograd ----
+from . import functional_batch_r226 as _fb226_impl                                 # noqa: E402
+for _n in ("hardsigmoid", "hardswish", "softsign", "reciprocal", "threshold", "glu",
+           "lerp", "hypot", "pixel_shuffle", "pixel_unshuffle", "channel_shuffle",
+           "reflection_pad1d", "reflection_pad2d", "replication_pad1d",
+           "replication_pad2d", "adaptive_avg_pool2d"):
+    _fn = getattr(_fb226_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+del _n
+
+
 # ---- R127: shape / index extras (shape_extra.py) ----
 from . import shape_extra as _shape_extra_impl                                   # noqa: E402
 for _n in ("swapaxes", "broadcast_to", "broadcast_tensors", "expand_as", "view_as",

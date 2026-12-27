@@ -104,10 +104,12 @@
 
 | R225：`interpolate(mode='bicubic')`（4D；4-tap cubic conv, A=-0.75；align_corners；size / scale_factor；含 input-grad） | torch 2.13 CPU `F.interpolate(mode='bicubic')` | **verified-cpu** | `tests/test_interp_bicubic_r225.py` **5 passed** | 7 组（上采样/下采样、size/tuple scale_factor、align_corners False/True）：前向与 x-grad rel < 2e-6；align_corners=None≡False；3D→ValueError；antialias→NotImplementedError；`nn.Upsample(mode='bicubic')` 对拍。**antialias / `area` 仍未支持；CUDA 未验证。** |
 
+| R226：常用算子补批 16 个 —— `hardsigmoid / hardswish / softsign / reciprocal / threshold / glu / lerp / hypot / pixel_shuffle / pixel_unshuffle / channel_shuffle / reflection_pad1d(2d) / replication_pad1d(2d) / adaptive_avg_pool2d` + `interpolate(mode='area')`（4D == adaptive_avg_pool2d，支持 size / scale_factor；align_corners 报 ValueError；非 4D 报 NotImplementedError） | torch 2.13 CPU `torch.nn.functional.*` / `torch.*` 对拍 | **verified-cpu** | `tests/test_ops_batch_r226.py` 8 passed；R225/R226 回归 `tests/test_interpolate.py` + `tests/test_interp_bicubic_r225.py` 合计 **36 passed** | 前向 + 输入梯度 rel < 2e-6（含 hardsigmoid/hardswish 在 x=±3 的边界梯度=0/1 按 torch 特判、threshold 严格大于边界、glu 多 dim 含 dim=0、pad reflect/replicate、adaptive_avg 含 (None,3)/int 输出、area 的 scale_factor=0.5 路径）。组合实现（reshape/permute/split/narrow/where/mean/pad）→ CPU/CUDA 共用 autograd；**CUDA 未实测**。 |
+
 ## 下一批候选（按前沿架构与扩散/视觉需要排序；尚未实现）
 
 - 注意力/位置：**YaRN / LongRoPE / MLA 基础块 + 可选 sigmoid 输出门 + optional attention sink / ALiBi helper / gated delta-rule linear attention / selective SSM 参考已完成**；更完整的 Gated MLA 结构、KDA 精确变体、完整 Mamba-2 block、变长 SDPA、任意 head_dim 待做。
-- 归一化/卷积/上采样：GroupNorm / Conv3d / interpolate（nearest/nearest-exact）/ ConvTranspose / bilinear+trilinear / **AdaLN-Zero 调制层**已完成；bicubic/area、完整 DiT block、时间/位置嵌入待做。
+- 归一化/卷积/上采样：GroupNorm / Conv3d / interpolate（nearest/nearest-exact）/ ConvTranspose / bilinear+trilinear / **AdaLN-Zero 调制层**已完成；bicubic/area 已在 R225/R226 补齐；完整 DiT block、时间/位置嵌入待做。
 - MoE：**任意 E/top-k + 多门控 + shared experts 的 CPU/V100 parity 已补；group-limited 路由索引 helper 已补（CPU，未接 MoE）**；sorted/mask 数学等价（R52 显示二者 gnorm 差 2.5e-4）、group-limited 端到端与 V100 仍待做。
 - 序列化/线性代数/FFT：高级索引与布尔 mask、view 零拷贝语义、SVD/eigh、FFT（扩散/音频）；扩散 noise schedule/masked loss/sampler 作为组合层。
 - 并行/AMP：autocast 逐算子策略 + GradScaler（M3）；DP/FSDP/ZeRO/TP/PP/CP/Ring/EP（M4）。

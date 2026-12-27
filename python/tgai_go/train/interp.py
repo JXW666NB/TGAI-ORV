@@ -16,7 +16,8 @@ R52 / M2. Semantics follow PyTorch:
 
 Implementation: flat gather indices + `indexing.gather_flat` (differentiable;
 CPU and CUDA paths).  Non-optimal (2^nd gathers + weight multiplies); first
-correctness, then optimize.  Unsupported modes (area/...) error.
+correctness, then optimize.  area (4D) == adaptive_avg_pool2d.  Unsupported modes
+(lanczos/...) and antialias=True error.
 """
 import itertools
 import math
@@ -63,14 +64,20 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
         if nd != 2:
             raise ValueError("interpolate mode='bicubic' 只支持 4D (N,C,H,W) 输入，收到 ndim=%d"
                              % x.ndim)
+    elif mode == "area":
+        if nd != 2:
+            raise NotImplementedError("interpolate mode='area' 目前只支持 4D (N,C,H,W)，收到 ndim=%d"
+                                      % x.ndim)
     elif mode not in _NEAREST:
         raise NotImplementedError("interpolate 只支持 nearest / nearest-exact / linear / "
-                                  "bilinear / trilinear / bicubic(4D)；收到 mode=%r。修法：area 等需另行实现"
+                                  "bilinear / trilinear / bicubic(4D) / area(4D)；收到 mode=%r"
                                   % (mode,))
     if antialias:
         raise NotImplementedError("interpolate antialias=True 尚未支持。修法：传 antialias=False")
     if mode in _NEAREST and align_corners is not None:
         raise ValueError("nearest 模式不能设置 align_corners（PyT 同样报错）。修法：传 None")
+    if mode == "area" and align_corners is not None:
+        raise ValueError("area 模式不能设置 align_corners（PyT 同样报错）。修法：传 None")
     if (size is None) == (scale_factor is None):
         raise ValueError("interpolate 必须且只能传 size 或 scale_factor 之一。修法：二选一")
     spatial_in = tuple(int(v) for v in x.shape[2:])
@@ -101,6 +108,11 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
     strides = list(reversed(strides))
     plane = np.arange(N * C, dtype=np.int64).reshape((N * C,) + (1,) * nd) * int(acc)
     from .indexing import gather_flat
+
+    if mode == "area":
+        # PyTorch: area == adaptive_avg_pool{1,2,3}d（本实现只支持 4D）。
+        from . import adaptive_avg_pool2d as _aap
+        return _aap(x, tuple(out_spatial))
 
     if mode in _LINEAR_ND:
         ac = bool(align_corners) if align_corners is not None else False
