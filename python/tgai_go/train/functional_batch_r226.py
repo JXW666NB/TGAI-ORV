@@ -49,8 +49,10 @@ def softsign(input):
 
 
 def reciprocal(input):
-    """torch.reciprocal: 1/x。"""
-    return 1.0 / _as_tensor(input)
+    """torch.reciprocal: 1/x（用 ones_like(x)/x，避免 float/Tensor 混用 CPU+CUDA 报错）。"""
+    x = _as_tensor(input)
+    from . import ones_like as _ones_like
+    return _ones_like(x) / x
 
 
 def threshold(input, threshold, value):
