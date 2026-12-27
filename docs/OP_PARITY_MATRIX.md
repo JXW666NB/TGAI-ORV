@@ -106,12 +106,14 @@
 
 | R226：常用算子补批 16 个 —— `hardsigmoid / hardswish / softsign / reciprocal / threshold / glu / lerp / hypot / pixel_shuffle / pixel_unshuffle / channel_shuffle / reflection_pad1d(2d) / replication_pad1d(2d) / adaptive_avg_pool2d` + `interpolate(mode='area')`（4D == adaptive_avg_pool2d，支持 size / scale_factor；align_corners 报 ValueError；非 4D 报 NotImplementedError） | torch 2.13 CPU `torch.nn.functional.*` / `torch.*` 对拍（本地）；CUDA 路径在 V100 对拍 torch 2.6 CPU | **verified-cpu + verified-cuda(V100)** | `tests/test_ops_batch_r226.py` 8 passed（本地）；`tests/test_ops_batch_r226_cuda.py` 5 passed（V100, `CUDA_LAUNCH_BLOCKING=1`）；四文件本地 36 passed + 5 skipped，V100 41 passed | 前向 + 输入梯度 rel < 2e-6（本地 CPU）/ < 2e-5（V100 CUDA，torch 2.6 参考）；含 hardsigmoid/hardswish 在 x=±3 的边界梯度按 torch 2.13 特判（hardsigmoid 0/0、hardswish 0/1；V100 的 torch 2.6 hardswish 边界给 -0.5/1.5，故 ±3 单列断言不进通用对拍）、threshold 严格大于边界、glu 多 dim 含 dim=0、pad reflect/replicate、adaptive_avg 含 (None,3)/int 输出、area 的 scale_factor=0.5 路径。组合实现（reshape/permute/split/narrow/where/mean/pad）→ CPU/CUDA 共用 autograd；CUDA 路径确认输出留在 CUDA；V100 实测顺带修 reciprocal 在 CUDA 下 `1.0/x` 混用 CPU/CUDA 报错（改为 `ones_like(x)/x`）。 |
 
+| R228：音频/信号前端 —— `T.unfold`；`hann/hamming/blackman/bartlett/kaiser_window`；`fft/ifft/rfft/irfft`（**实数打包** `[...,F,2]`，ORV 无 complex dtype）；`stft`（打包）/`stft_mag`/`stft_power`/`istft`；`hz_to_mel/mel_to_hz/melscale_fbanks/mel_spectrogram` | torch 2.13 CPU（fft/stft/istft/windows/unfold）+ torchaudio 2.11 CPU（mel）；CUDA 路径 V100 对拍 CPU | **verified-cpu + verified-cuda(V100)** | `tests/test_audio_ops_r228.py` **6 passed**（本地）；`tests/test_audio_ops_cuda_r228.py` **4 passed**（V100, CUDA_LAUNCH_BLOCKING=1）；形状回归+R228 本地 26 passed, 11 skipped | STFT 9 组配置 real/imag rel≤1.5e-7、mag/power≤1.1e-7、power 梯度 1.4e-7；iSTFT 8 组（length 补零/裁剪、normalized、odd n_fft、center=False）rel≤9.4e-7、经 stft→istft 的波形梯度 1.6e-7；Mel 10 组 vs torchaudio rel≤1.1e-6、梯度 8.6e-7；V100 CUDA fwd+grad rel<5e-5。**限制**：打包实数（非 complex）、组合式 DFT O(n_fft²) 比 cuFFT 慢、`F.unfold`(im2col) 未做、torchaudio `onesided=False` 已弃用（ORV mel 支持全谱但非 torchaudio 对拍）。 |
+
 ## 下一批候选（按前沿架构与扩散/视觉需要排序；尚未实现）
 
 - 注意力/位置：**YaRN / LongRoPE / MLA 基础块 + 可选 sigmoid 输出门 + optional attention sink / ALiBi helper / gated delta-rule linear attention / selective SSM 参考已完成**；更完整的 Gated MLA 结构、KDA 精确变体、完整 Mamba-2 block、变长 SDPA、任意 head_dim 待做。
 - 归一化/卷积/上采样：GroupNorm / Conv3d / interpolate（nearest/nearest-exact）/ ConvTranspose / bilinear+trilinear / **AdaLN-Zero 调制层**已完成；bicubic/area 已在 R225/R226 补齐；最小 ViT/TinyVLM/DiT 与 masked 训练闭环已在 R189/R190/R193/R227（CPU+V100 CUDA 实测）；仍缺真实图文数据管线、text-conditioned DiT/CFG、大规模训练栈接入。
 - MoE：**任意 E/top-k + 多门控 + shared experts 的 CPU/V100 parity 已补；group-limited 路由索引 helper 已补（CPU，未接 MoE）**；sorted/mask 数学等价（R52 显示二者 gnorm 差 2.5e-4）、group-limited 端到端与 V100 仍待做。
-- 序列化/线性代数/FFT：高级索引与布尔 mask、view 零拷贝语义、SVD/eigh、FFT（扩散/音频）；扩散 noise schedule/masked loss/sampler 作为组合层。
+- 序列化/线性代数：高级索引与布尔 mask、view 零拷贝语义、SVD/eigh；**音频频域（FFT/STFT/iSTFT/窗/Mel）已在 R228 补齐（实数打包、组合式；性能待原生 cuFFT 内核）**；扩散 noise schedule/masked loss/sampler 作为组合层。
 - 并行/AMP：autocast 逐算子策略 + GradScaler（M3）；DP/FSDP/ZeRO/TP/PP/CP/Ring/EP（M4）。
 
 ## 测试纪律
