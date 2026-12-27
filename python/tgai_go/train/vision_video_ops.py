@@ -423,6 +423,212 @@ def adaptive_avg_pool3d(input, output_size):
     return _adaptive_avg_pool_gather(x, (od, oh, ow))
 
 
+# ─────────────────────── adaptive_max_pool1d / 2d / 3d ───────────────────────
+
+
+_ADAPTIVE_MAX_PLAN_CACHE = {}
+
+
+def _adaptive_max_plan(N, C, in_shape, out_shape):
+    """adaptive max pool 的 gather 计划（窗口元素 + 无效槽哨兵）。"""
+    key = (N, C, in_shape, out_shape)
+    hit = _ADAPTIVE_MAX_PLAN_CACHE.get(key)
+    if hit is not None:
+        return hit
+    nd = len(in_shape)
+    starts, lens = [], []
+    for i, o in zip(in_shape, out_shape):
+        st = (np.arange(o, dtype=np.int64) * i) // o
+        en = -((-(np.arange(1, o + 1, dtype=np.int64) * i)) // o)
+        starts.append(st)
+        lens.append(en - st)
+    K = 1
+    for l in lens:
+        K *= int(l.max())
+    P = 1
+    for o in out_shape:
+        P *= int(o)
+    plane = 1
+    for s in in_shape:
+        plane *= int(s)
+    sins = []
+    acc = 1
+    for s in reversed(in_shape):
+        sins.append(acc)
+        acc *= int(s)
+    sins = list(reversed(sins))
+    idx_sp = np.zeros((P, K), dtype=np.int64)
+    valid = np.zeros((P, K), dtype=bool)
+    for p, opos in enumerate(np.ndindex(*out_shape)):
+        lens_tuple = tuple(int(lens[d][opos[d]]) for d in range(nd))
+        kk = 0
+        for kpos in np.ndindex(*lens_tuple):
+            flat = 0
+            for d in range(nd):
+                flat += (int(starts[d][opos[d]]) + kpos[d]) * sins[d]
+            idx_sp[p, kk] = flat
+            valid[p, kk] = True
+            kk += 1
+    nc = N * C
+    base = (np.arange(nc, dtype=np.int64) * plane)[:, None, None]
+    sentinel = nc * plane
+    idx_full = np.where(valid[None, :, :], base + idx_sp[None, :, :], sentinel)
+    hit = (idx_full.reshape(-1), K, P, nc, plane, sentinel, idx_sp, valid, out_shape)
+    if len(_ADAPTIVE_MAX_PLAN_CACHE) >= 12:
+        _ADAPTIVE_MAX_PLAN_CACHE.clear()
+    _ADAPTIVE_MAX_PLAN_CACHE[key] = hit
+    return hit
+
+
+def _adaptive_max_pool_gather(x, out_shape, return_indices=False):
+    from .indexing import gather_flat
+    x = _as_tensor(x)
+    shp = tuple(int(s) for s in x.shape)
+    if len(shp) < 3:
+        raise ValueError("adaptive_max_pool 需要 [N,C,*spatial]，收到 shape=%s" % (shp,))
+    nd = len(shp) - 2
+    in_shape = shp[2:]
+    out_shape = tuple(int(o) for o in out_shape)
+    if len(out_shape) != nd:
+        raise ValueError("adaptive_max_pool: out_shape %r 与 spatial 维数 %d 不符" % (out_shape, nd))
+    if any(o <= 0 for o in out_shape):
+        raise ValueError("adaptive_max_pool: 输出尺寸必须为正，收到 %r" % (out_shape,))
+    N, C = shp[0], shp[1]
+    idx_full, K, P, nc, plane, sentinel, idx_sp, valid, oshape = _adaptive_max_plan(
+        N, C, in_shape, out_shape)
+    # 尾哨兵 = -inf，无效槽从哨兵取；梯度不会流向被选中的无效槽（至少有一个有效元素）
+    xflat = x.reshape(-1)
+    from . import cat as _cat, Tensor as _Tensor
+    neg_inf = _Tensor(np.array([-np.inf], np.float32))
+    dev = str(getattr(x, "device", "cpu"))
+    if dev != "cpu":
+        neg_inf = neg_inf.to(dev)
+    xpad = _cat([xflat, neg_inf], dim=0)
+    win = gather_flat(xpad, idx_full).reshape(nc * P, K)
+    y = win.amax(dim=-1).reshape(*(shp[:2] + oshape))
+    if not return_indices:
+        return y
+    xn = np.asarray(x.to_numpy(), np.float32).reshape(nc, plane)
+    vals = xn[:, idx_sp]                                  # [nc, P, K]
+    vals = np.where(valid[None, :, :], vals, -np.inf)
+    arg = np.argmax(vals, axis=-1)                        # [nc, P]
+    local = np.take_along_axis(idx_sp[None, :, :].repeat(nc, axis=0), arg[:, :, None], axis=2)
+    local = local[:, :, 0].reshape(*(shp[:2] + oshape))
+    return y, _Tensor(np.ascontiguousarray(local.astype(np.int64)), dtype=np.int64)
+
+
+def adaptive_max_pool1d(input, output_size, return_indices=False):
+    """F.adaptive_max_pool1d（[N,C,L]；return_indices=True 时返回 (out, indices) 与 torch 一致）。"""
+    x = _as_tensor(input)
+    if len(tuple(x.shape)) != 3:
+        raise ValueError("adaptive_max_pool1d 需要 [N,C,L]，收到 shape=%s" % (tuple(x.shape),))
+    L = int(x.shape[2])
+    if isinstance(output_size, (tuple, list)):
+        if len(output_size) != 1:
+            raise ValueError("adaptive_max_pool1d: output_size 需要 int 或 1 元组")
+        osz = output_size[0]
+    else:
+        osz = output_size
+    O = L if osz is None else int(osz)
+    if O <= 0:
+        raise ValueError("adaptive_max_pool1d: 输出长度必须 > 0，收到 %r" % (output_size,))
+    return _adaptive_max_pool_gather(x, (O,), return_indices=return_indices)
+
+
+def adaptive_max_pool2d(input, output_size, return_indices=False):
+    """F.adaptive_max_pool2d（[N,C,H,W]；output_size 支持 int / 2 元组 / None 分量）。"""
+    x = _as_tensor(input)
+    if len(tuple(x.shape)) != 4:
+        raise ValueError("adaptive_max_pool2d 需要 [N,C,H,W]，收到 shape=%s" % (tuple(x.shape),))
+    H, W = int(x.shape[2]), int(x.shape[3])
+    if isinstance(output_size, (tuple, list)):
+        if len(output_size) != 2:
+            raise ValueError("adaptive_max_pool2d: output_size 需要 int 或 2 元组")
+        oh, ow = output_size
+    else:
+        oh = ow = output_size
+    oh = H if oh is None else int(oh)
+    ow = W if ow is None else int(ow)
+    if oh <= 0 or ow <= 0:
+        raise ValueError("adaptive_max_pool2d: 输出尺寸必须为正，收到 %r" % (output_size,))
+    return _adaptive_max_pool_gather(x, (oh, ow), return_indices=return_indices)
+
+
+def adaptive_max_pool3d(input, output_size, return_indices=False):
+    """F.adaptive_max_pool3d（[N,C,D,H,W]；output_size 支持 int / 3 元组 / None 分量）。"""
+    x = _as_tensor(input)
+    if len(tuple(x.shape)) != 5:
+        raise ValueError("adaptive_max_pool3d 需要 [N,C,D,H,W]，收到 shape=%s" % (tuple(x.shape),))
+    D, H, W = int(x.shape[2]), int(x.shape[3]), int(x.shape[4])
+    if isinstance(output_size, (tuple, list)):
+        if len(output_size) != 3:
+            raise ValueError("adaptive_max_pool3d: output_size 需要 int 或 3 元组")
+        od, oh, ow = output_size
+    else:
+        od = oh = ow = output_size
+    od = D if od is None else int(od)
+    oh = H if oh is None else int(oh)
+    ow = W if ow is None else int(ow)
+    if od <= 0 or oh <= 0 or ow <= 0:
+        raise ValueError("adaptive_max_pool3d: 输出尺寸必须为正，收到 %r" % (output_size,))
+    return _adaptive_max_pool_gather(x, (od, oh, ow), return_indices=return_indices)
+
+
+class AdaptiveAvgPool1d(nn.Module):
+    def __init__(self, output_size):
+        super().__init__()
+        self.output_size = output_size
+
+    def forward(self, x):
+        return adaptive_avg_pool1d(x, self.output_size)
+
+
+class AdaptiveAvgPool2d(nn.Module):
+    def __init__(self, output_size):
+        super().__init__()
+        self.output_size = output_size
+
+    def forward(self, x):
+        from .functional_batch_r226 import adaptive_avg_pool2d
+        return adaptive_avg_pool2d(x, self.output_size)
+
+
+class AdaptiveAvgPool3d(nn.Module):
+    def __init__(self, output_size):
+        super().__init__()
+        self.output_size = output_size
+
+    def forward(self, x):
+        return adaptive_avg_pool3d(x, self.output_size)
+
+
+class AdaptiveMaxPool1d(nn.Module):
+    def __init__(self, output_size, return_indices=False):
+        super().__init__()
+        self.output_size, self.return_indices = output_size, return_indices
+
+    def forward(self, x):
+        return adaptive_max_pool1d(x, self.output_size, return_indices=self.return_indices)
+
+
+class AdaptiveMaxPool2d(nn.Module):
+    def __init__(self, output_size, return_indices=False):
+        super().__init__()
+        self.output_size, self.return_indices = output_size, return_indices
+
+    def forward(self, x):
+        return adaptive_max_pool2d(x, self.output_size, return_indices=self.return_indices)
+
+
+class AdaptiveMaxPool3d(nn.Module):
+    def __init__(self, output_size, return_indices=False):
+        super().__init__()
+        self.output_size, self.return_indices = output_size, return_indices
+
+    def forward(self, x):
+        return adaptive_max_pool3d(x, self.output_size, return_indices=self.return_indices)
+
+
 # ─────────────────────── instance_norm ───────────────────────
 
 

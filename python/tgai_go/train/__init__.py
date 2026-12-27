@@ -7663,7 +7663,8 @@ from . import audio_ops as _audio_ops_impl                                      
 for _n in ("hann_window", "hamming_window", "blackman_window", "bartlett_window",
            "kaiser_window", "fft", "ifft", "rfft", "irfft", "stft", "stft_mag",
            "stft_power", "istft", "hz_to_mel", "mel_to_hz", "melscale_fbanks",
-           "mel_spectrogram"):
+           "mel_spectrogram", "amplitude_to_db", "power_to_db", "db_to_amplitude",
+           "db_to_power"):
     _fn = getattr(_audio_ops_impl, _n)
     globals()[_n] = _fn
     setattr(functional, _n, _fn)
@@ -7675,13 +7676,28 @@ del _n
 from . import vision_video_ops as _vv_ops_impl                                     # noqa: E402
 for _n in ("max_pool1d", "max_pool2d", "max_pool3d", "avg_pool1d", "avg_pool2d",
            "avg_pool3d", "adaptive_avg_pool1d", "adaptive_avg_pool3d", "instance_norm",
-           "conv_transpose1d"):
+           "conv_transpose1d", "adaptive_max_pool1d", "adaptive_max_pool2d",
+           "adaptive_max_pool3d"):
     _fn = getattr(_vv_ops_impl, _n)
     globals()[_n] = _fn
     setattr(functional, _n, _fn)
 for _n in ("MaxPool3d", "AvgPool3d", "InstanceNorm1d", "InstanceNorm2d", "InstanceNorm3d",
-           "ConvTranspose1d"):
+           "ConvTranspose1d", "AdaptiveAvgPool1d", "AdaptiveAvgPool2d", "AdaptiveAvgPool3d",
+           "AdaptiveMaxPool1d", "AdaptiveMaxPool2d", "AdaptiveMaxPool3d"):
     setattr(_NNModule, _n, getattr(_vv_ops_impl, _n))
+del _n
+
+
+# ---- R231: patch / grid 算子（patch_grid_ops.py：F.unfold(im2col) / F.fold / grid_sample / affine_grid）----
+# 注意：`T.unfold` 保持 R228 的 Tensor.unfold 语义；`T.functional.unfold` / `T.unfold2d`
+# 才是 torch.nn.functional.unfold（im2col）。
+from . import patch_grid_ops as _pg_ops_impl                                     # noqa: E402
+for _n in ("fold", "grid_sample", "affine_grid"):
+    _fn = getattr(_pg_ops_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+unfold2d = _pg_ops_impl.unfold
+functional.unfold = _pg_ops_impl.unfold
 del _n
 
 
@@ -7705,7 +7721,8 @@ for _n in ("swapaxes", "broadcast_to", "broadcast_tensors", "expand_as", "view_a
            "unflatten", "select", "tensor_split", "hsplit", "vsplit", "unfold"):
     _fn = getattr(_shape_extra_impl, _n)
     globals()[_n] = _fn
-    setattr(functional, _n, _fn)
+    if _n != "unfold":      # R231: functional.unfold = F.unfold(im2col)，不是 Tensor.unfold
+        setattr(functional, _n, _fn)
     if not hasattr(Tensor, _n):
         setattr(Tensor, _n, _elem_method(_fn))
 del _n

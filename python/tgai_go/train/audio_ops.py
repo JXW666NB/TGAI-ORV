@@ -41,7 +41,8 @@ __all__ = [
     "hann_window", "hamming_window", "blackman_window", "bartlett_window",
     "kaiser_window", "fft", "ifft", "rfft", "irfft", "stft", "stft_mag",
     "stft_power", "istft", "hz_to_mel", "mel_to_hz", "melscale_fbanks",
-    "mel_spectrogram",
+    "mel_spectrogram", "amplitude_to_db", "power_to_db", "db_to_amplitude",
+    "db_to_power",
 ]
 
 _BASIS_CACHE = {}
@@ -778,3 +779,52 @@ def mel_spectrogram(waveform, sample_rate=16000, n_fft=400, win_length=None,
     s2 = spec.reshape(M, F, Tn).permute(0, 2, 1).reshape(M * Tn, F)
     mel = (s2 @ fb).reshape(M, Tn, int(n_mels)).permute(0, 2, 1)   # [M, n_mels, T]
     return mel.reshape(*(lead + (int(n_mels), Tn)))
+
+
+# ─────────────────────── dB scale（R231；对齐 torchaudio.transforms.AmplitudeToDB） ───────────────────────
+
+
+def _db_scale(x, multiplier, amin, top_db, ref):
+    from . import clamp as _clamp, log10 as _log10, amax as _amax, relu as _relu
+    x = _as_tensor(x)
+    amin = float(amin)
+    ref = float(ref)
+    if amin <= 0.0:
+        raise ValueError("amplitude_to_db/power_to_db: amin 必须 > 0，收到 %r" % (amin,))
+    if top_db is not None and float(top_db) < 0.0:
+        raise ValueError("amplitude_to_db/power_to_db: top_db 必须 >= 0，收到 %r" % (top_db,))
+    # 与 torchaudio.amplitude_to_DB / librosa 一致：先 clamp 到 amin，再乘 multiplier
+    # log10(max(x, amin)) - multiplier*log10(max(amin, ref))
+    xc = _clamp(x, min=amin)
+    db = _log10(xc) * float(multiplier) - float(multiplier * math.log10(max(amin, ref)))
+    if top_db is not None:
+        mx = _amax(db)
+        floor = mx - float(top_db)
+        # max(db, floor)；用 relu 组合使 floor（依赖 amax）的梯度也按 torch.max 语义回流
+        db = db + _relu(floor - db)
+    return db
+
+
+def amplitude_to_db(x, amin=1e-10, top_db=None, ref=1.0):
+    """幅度 → dB：20*log10(max(x, amin)) - 20*log10(max(amin, ref))；top_db 截断相对峰值。
+
+    对齐 `torchaudio.transforms.AmplitudeToDB(stype="magnitude", top_db=...)`（top_db=None 默认）。
+    """
+    return _db_scale(x, 20.0, amin, top_db, ref)
+
+
+def power_to_db(x, amin=1e-10, top_db=None, ref=1.0):
+    """功率 → dB：10*log10(max(x, amin)) - 10*log10(max(amin, ref))；对齐 AmplitudeToDB(stype="power")。"""
+    return _db_scale(x, 10.0, amin, top_db, ref)
+
+
+def db_to_amplitude(x, ref=1.0, power=0.5):
+    """dB → 幅度/功率：ref * (10^(x/10))^power（torchaudio DB_to_amplitude）。"""
+    x = _as_tensor(x)
+    # 10^(x/10) = exp(x * ln(10) / 10)；再取 power
+    return (x * (0.1 * math.log(10.0) * float(power))).exp() * float(ref)
+
+
+def db_to_power(x, ref=1.0):
+    """dB → 功率：ref * 10^(x/10)（= db_to_amplitude(..., power=1.0)）。"""
+    return db_to_amplitude(x, ref=ref, power=1.0)
