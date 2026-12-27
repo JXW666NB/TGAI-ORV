@@ -23,6 +23,10 @@ CUDA = pytest.mark.skipif(not _has_cuda(), reason="没有可用 CUDA 设备")
 
 
 def _rel(a, b):
+    if hasattr(a, "to_numpy"):
+        a = a.to_numpy()
+    if hasattr(b, "to_numpy"):
+        b = b.to_numpy()
     a = np.asarray(a, np.float32); b = np.asarray(b, np.float32)
     return float(np.abs(a - b).max()) / max(1e-9, float(np.abs(b).max()))
 
