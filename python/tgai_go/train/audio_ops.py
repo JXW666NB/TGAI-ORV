@@ -508,6 +508,14 @@ def stft(input, n_fft=400, hop_length=None, win_length=None, window=None,
     B = _prod(lead)
     X = x.reshape(B, L)
     pad = nf // 2 if center else 0
+    if getattr(x, "device", "cpu") == "cuda" and B > 0 and L > 0:
+        # R240: 融合原生 STFT（pad 映射+分帧+加窗+FFT+[B,F,T,2] 输出布局）；不适用回退旧链路
+        from .native_kernels import stft_forward as _native_stft
+        _wp0 = _window_padded(window, wl, nf, x.device, "stft")
+        _spec0 = _native_stft(X, _wp0, nf, hl, pad, pad_mode, onesided,
+                              _forward_scale("ortho" if normalized else "backward", nf))
+        if _spec0 is not None:
+            return _spec0.reshape(*(lead + (int(_spec0.shape[1]), int(_spec0.shape[2]), 2)))
     if pad > 0:
         from . import pad as _pad
         X = _pad(X, (pad, pad), mode=pad_mode, value=0.0)

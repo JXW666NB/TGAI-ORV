@@ -63,7 +63,7 @@ __all__ = [
     "native_status", "unary", "pool1d", "pool2d", "pool3d", "adaptive_pool2d",
     "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
     "pad", "unfold", "glu", "bicubic2d", "conv_transpose1d", "overlap_add",
-    "fft_real", "ifft_packed", "spectrum_power", "mel_project",
+    "fft_real", "ifft_packed", "spectrum_power", "mel_project", "stft_forward",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -1867,6 +1867,140 @@ extern "C" __global__ void r233_spec_power_bwd(
         ds[2 * i + 1] = 2.0f * gg * im;
     }
 }
+
+/* ── R240: 融合原生 STFT（pad 映射 + 分帧 + 加窗 + FFT + 直接写 [B,F,T,2] 布局） ──
+ * mode: 0=constant(0) 1=reflect 2=replicate 3=circular；pad=center ? N/2 : 0。
+ * fwd：一块处理一帧 (b,t)：把 padded 坐标 p=t*hop+i 映射回原信号（reflect 单次反弹，要求 pad<L）
+ *      乘窗后入 shared 复数，做正 FFT，直接按 [B,F,T,2] 写出（省去原 permute）。
+ */
+__device__ __forceinline__ int r233_stft_src(int q, int L, int mode) {
+    if (mode == 1) {
+        if (L <= 1) return 0;
+        if (q < 0) q = -q;
+        if (q >= L) q = 2 * (L - 1) - q;
+        return q;
+    }
+    if (mode == 2) {
+        if (q < 0) q = 0;
+        if (q > L - 1) q = L - 1;
+        return q;
+    }
+    if (mode == 3) {
+        q %= L;
+        if (q < 0) q += L;
+        return q;
+    }
+    return q;
+}
+
+extern "C" __global__ void r233_stft_fwd(
+    const float* __restrict__ x, const float* __restrict__ win,
+    float* __restrict__ out, int B, int L, int N, int hop, int Tn,
+    int F, int pad, int mode, float scale) {
+    extern __shared__ float sm[];
+    int blk = (int)blockIdx.x;
+    int b = blk / Tn;
+    int t = blk - b * Tn;
+    if (b >= B) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* xb = x + (long long)b * L;
+    int p0 = t * hop - pad;
+    for (int i = tid; i < N; i += nt) {
+        int p = p0 + i;
+        float v = 0.0f;
+        if (mode == 0) {
+            if (p >= 0 && p < L) v = xb[p];
+        } else {
+            v = xb[r233_stft_src(p, L, mode)];
+        }
+        sm[2 * i] = v * win[i];
+        sm[2 * i + 1] = 0.0f;
+    }
+    __syncthreads();
+    r233_fft_inplace(sm, N, tid, nt, 1);
+    float* o = out + (long long)b * F * Tn * 2;
+    for (int k = tid; k < F; k += nt) {
+        o[((long long)k * Tn + t) * 2] = sm[2 * k] * scale;
+        o[((long long)k * Tn + t) * 2 + 1] = sm[2 * k + 1] * scale;
+    }
+}
+
+/* 反向第 1 步：g [B,F,T,2] → dtw [B,T,N]（每帧零填充逆变换伴随 × scale × window）。 */
+extern "C" __global__ void r233_stft_bwd_frames(
+    const float* __restrict__ g, const float* __restrict__ win,
+    float* __restrict__ dtw, int B, int Tn, int N, int F, float scale) {
+    extern __shared__ float sm[];
+    int blk = (int)blockIdx.x;
+    int b = blk / Tn;
+    int t = blk - b * Tn;
+    if (b >= B) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* gb = g + (long long)b * F * Tn * 2;
+    for (int k = tid; k < N; k += nt) {
+        if (k < F) {
+            sm[2 * k] = gb[((long long)k * Tn + t) * 2];
+            sm[2 * k + 1] = gb[((long long)k * Tn + t) * 2 + 1];
+        } else {
+            sm[2 * k] = 0.0f;
+            sm[2 * k + 1] = 0.0f;
+        }
+    }
+    __syncthreads();
+    r233_fft_inplace(sm, N, tid, nt, -1);
+    float* o = dtw + ((long long)b * Tn + t) * N;
+    for (int i = tid; i < N; i += nt) o[i] = sm[2 * i] * scale * win[i];
+}
+
+/* 反向第 2 步（输入中心确定性 gather）：dtw [B,T,N] → dx [B,L]。
+ * 对输入位置 q 求所有映射到它的 padded 位置 p 的原像（reflect ≤3 点；replicate 连续区间；
+ * circular 每 L 一点），再枚举覆盖 p 的帧 t（p-N < t*hop <= p），累加 dtw[t, p-t*hop]。 */
+__device__ __forceinline__ float r233_stft_dx_at(
+    const float* dtw_b, int p, int N, int hop, int Tn) {
+    if (p < 0) return 0.0f;
+    int t_lo = (p >= N) ? ((p - N) / hop + 1) : 0;
+    int t_hi = p / hop;
+    if (t_hi > Tn - 1) t_hi = Tn - 1;
+    if (t_lo > t_hi) return 0.0f;
+    float acc = 0.0f;
+    for (int t = t_lo; t <= t_hi; ++t) acc += dtw_b[(long long)t * N + (p - t * hop)];
+    return acc;
+}
+
+extern "C" __global__ void r233_stft_bwd_dx(
+    const float* __restrict__ dtw, float* __restrict__ dx,
+    int B, int L, int N, int hop, int Tn, int pad, int mode) {
+    long long total = (long long)B * L;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int q = (int)(idx % L);
+    int b = (int)(idx / L);
+    const float* dtw_b = dtw + (long long)b * Tn * N;
+    int Pmax = L + 2 * pad;
+    float acc = 0.0f;
+    if (mode == 0) {
+        acc = r233_stft_dx_at(dtw_b, q + pad, N, hop, Tn);
+    } else if (mode == 1) {
+        if (L <= 1) {
+            for (int p = 0; p < Pmax; ++p) acc += r233_stft_dx_at(dtw_b, p, N, hop, Tn);
+        } else {
+            acc += r233_stft_dx_at(dtw_b, pad + q, N, hop, Tn);
+            if (q >= 1 && q <= pad) acc += r233_stft_dx_at(dtw_b, pad - q, N, hop, Tn);
+            if (q >= L - 1 - pad && q <= L - 2)
+                acc += r233_stft_dx_at(dtw_b, pad + 2 * (L - 1) - q, N, hop, Tn);
+        }
+    } else if (mode == 2) {
+        int lo, hi;
+        if (L <= 1) { lo = 0; hi = Pmax - 1; }
+        else if (q == 0) { lo = 0; hi = pad; }
+        else if (q == L - 1) { lo = pad + L - 1; hi = Pmax - 1; }
+        else { lo = hi = pad + q; }
+        for (int p = lo; p <= hi; ++p) acc += r233_stft_dx_at(dtw_b, p, N, hop, Tn);
+    } else {
+        int p_start = (q + pad) % L;
+        for (int p = p_start; p < Pmax; p += L) acc += r233_stft_dx_at(dtw_b, p, N, hop, Tn);
+    }
+    dx[idx] = acc;
+}
 """
 
 _AUDIO_SOURCE = r"""
@@ -3278,5 +3412,79 @@ def mel_project(spec, fb):
                       (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
                       [rt._ptr(g), rt._ptr(fb._gpu), rt._ptr(ds)] + geom)
             _acc(grads, spec, ds)
+        out_t._backward = bw
+    return out_t
+
+
+_STFT_PAD_MODES = {"constant": 0, "reflect": 1, "replicate": 2, "circular": 3}
+
+
+def stft_forward(x2d, window, n_fft, hop, pad, pad_mode, onesided, scale):
+    """融合原生 STFT：x2d CUDA f32 [B,L] × window [N] → 打包频谱 [B,F,T,2]。
+
+    单内核完成 pad 映射（constant/reflect/replicate/circular）+ 分帧 + 加窗 + 正 FFT +
+    [B,F,T,2] 输出布局；反向两内核：帧级伴随逆变换（× scale × window）→ 输入中心
+    确定性 gather（pad/分帧伴随，无 atomic）。N 须为 2 的幂 ≤4096。
+    返回 Tensor 或 None（不适用回退旧组合链路）。
+    """
+    x2d = _as_tensor(x2d)
+    window = _as_tensor(window)
+    if not (_is_cuda(x2d) and _is_cuda(window)) or not native_ready():
+        return None
+    if getattr(x2d._gpu, "dtype", None) != np.float32 or \
+            getattr(window._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in x2d.shape)
+    wshape = tuple(int(s) for s in window.shape)
+    if len(shape) != 2 or len(wshape) != 1:
+        return None
+    B, L = shape
+    N = int(n_fft)
+    hop = int(hop)
+    pad = int(pad)
+    if B <= 0 or L <= 0 or wshape[0] != N or hop <= 0 or pad < 0:
+        return None
+    if not _fft_power2_ok(N):
+        return None
+    mode = _STFT_PAD_MODES.get(str(pad_mode))
+    if mode is None:
+        return None
+    if mode == 1 and L > 1 and pad >= L:
+        return None  # 反射填充要求 pad < L；交给旧路径抛同样的 ValueError
+    Lp = L + 2 * pad
+    if Lp < N:
+        return None
+    Tn = (Lp - N) // hop + 1
+    if Tn <= 0:
+        return None
+    F = (N // 2 + 1) if onesided else N
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty((B, F, Tn, 2), dtype=np.float32)
+    shared = 8 * N
+    block = (min(256, max(32, N // 2)), 1, 1)
+    grid = (B * Tn, 1, 1)
+    geom = [_c_int(B), _c_int(L), _c_int(N), _c_int(hop), _c_int(Tn),
+            _c_int(F), _c_int(pad), _c_int(mode), _c_float(float(scale))]
+    if not nk.launch("fft", _PREFIX + "stft_fwd", grid, block,
+                     [rt._ptr(x2d._gpu), rt._ptr(window._gpu), rt._ptr(out)] + geom,
+                     shared=shared):
+        return None
+    need = bool(x2d.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(x2d,) if need else ())
+    if need:
+        def bw(g, grads):
+            dtw = rt.empty((B, Tn, N), dtype=np.float32)
+            nk.launch("fft", _PREFIX + "stft_bwd_frames", grid, block,
+                      [rt._ptr(g), rt._ptr(window._gpu), rt._ptr(dtw),
+                       _c_int(B), _c_int(Tn), _c_int(N), _c_int(F),
+                       _c_float(float(scale))], shared=shared)
+            dx = rt.empty((B, L), dtype=np.float32)
+            tin = B * L
+            nk.launch("fft", _PREFIX + "stft_bwd_dx",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(dtw), rt._ptr(dx), _c_int(B), _c_int(L), _c_int(N),
+                       _c_int(hop), _c_int(Tn), _c_int(pad), _c_int(mode)])
+            _acc(grads, x2d, dx)
         out_t._backward = bw
     return out_t
