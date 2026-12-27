@@ -62,7 +62,7 @@ __all__ = [
     "UnaryKernelSpec", "UNARY_SPECS", "NativeKernels", "native_ready",
     "native_status", "unary", "pool2d", "pool3d", "adaptive_pool2d",
     "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
-    "pad", "unfold", "glu",
+    "pad", "unfold", "glu", "bicubic2d",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -1196,6 +1196,167 @@ extern "C" __global__ void r233_glu_bwd(
 }
 """
 
+_BICUBIC_SOURCE = r"""
+/* ── R236: native bicubic 2D（PyTorch 语义：4-tap cubic，A=-0.75；可分离两趟） ──
+ * 1) r233_bicubic_axis：对每条轴预计算每个输出坐标的 4 个 tap 下标 + 4 个权重
+ *    （src = scale*(o+0.5)-0.5 或 align_corners 下 scale*o；tap 裁剪到 [0,in_s-1]；
+ *     权重取 c2(t+1), c1(t), c1(1-t), c2(2-t)）。
+ * 2) r233_bicubic_h_fwd：沿 W 插值 x[NC,H,W] → tmp[NC,H,OW]（4 读 1 写）。
+ * 3) r233_bicubic_v_fwd：沿 H 插值 tmp[NC,H,OW] → y[NC,OH,OW]。
+ * 反向（输入中心 gather，确定性、无 atomic）：
+ * 4) r233_bicubic_v_bwd：g[NC,OH,OW] → dtmp[NC,H,OW]；对每个输入行 h 枚举可能包含 h 的
+ *    输出行 oh，把重复 tap 的权重相加 wsum=Σ_{t: tap==h} w_t，再累加 g*wsum。
+ * 5) r233_bicubic_h_bwd：dtmp[NC,H,OW] → dx[NC,H,W]（同理沿 W）。
+ */
+__device__ __forceinline__ void r233_cubic_w(float t, float* w) {
+    const float A = -0.75f;
+    float z0 = t + 1.0f, z2 = 1.0f - t, z3 = 2.0f - t;
+    w[0] = ((A * z0 - 5.0f * A) * z0 + 8.0f * A) * z0 - 4.0f * A;
+    w[1] = ((A + 2.0f) * t - (A + 3.0f)) * t * t + 1.0f;
+    w[2] = ((A + 2.0f) * z2 - (A + 3.0f)) * z2 * z2 + 1.0f;
+    w[3] = ((A * z3 - 5.0f * A) * z3 + 8.0f * A) * z3 - 4.0f * A;
+}
+
+extern "C" __global__ void r233_bicubic_axis(
+    float* __restrict__ taps, float* __restrict__ wts,
+    int in_s, int out_s, float scale, int ac) {
+    int o = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_s) return;
+    float src;
+    if (ac) src = (out_s > 1) ? scale * (float)o : 0.0f;
+    else src = scale * ((float)o + 0.5f) - 0.5f;
+    int i0 = (int)floorf(src);
+    float frac = src - (float)i0;
+    float w[4];
+    r233_cubic_w(frac, w);
+    int raw[4] = {i0 - 1, i0, i0 + 1, i0 + 2};
+    int b = 4 * o;
+    for (int k = 0; k < 4; ++k) {
+        int v = raw[k];
+        if (v < 0) v = 0;
+        if (v > in_s - 1) v = in_s - 1;
+        taps[b + k] = (float)v;
+        wts[b + k] = w[k];
+    }
+}
+
+extern "C" __global__ void r233_bicubic_h_fwd(
+    const float* __restrict__ x, const float* __restrict__ tapsW,
+    const float* __restrict__ wtsW, float* __restrict__ tmp,
+    int NC, int H, int W, int OW) {
+    long long total = (long long)NC * H * OW;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW);
+    long long q = idx / OW;
+    int h = (int)(q % H);
+    int nc = (int)(q / H);
+    const float* xr = x + ((long long)nc * H + h) * W;
+    int b = 4 * ow;
+    float v = wtsW[b] * xr[(int)tapsW[b]]
+            + wtsW[b + 1] * xr[(int)tapsW[b + 1]]
+            + wtsW[b + 2] * xr[(int)tapsW[b + 2]]
+            + wtsW[b + 3] * xr[(int)tapsW[b + 3]];
+    tmp[idx] = v;
+}
+
+extern "C" __global__ void r233_bicubic_v_fwd(
+    const float* __restrict__ tmp, const float* __restrict__ tapsH,
+    const float* __restrict__ wtsH, float* __restrict__ y,
+    int NC, int H, int OW, int OH) {
+    long long total = (long long)NC * OH * OW;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW);
+    long long q = idx / OW;
+    int oh = (int)(q % OH);
+    int nc = (int)(q / OH);
+    const float* tp = tmp + (long long)nc * H * OW;
+    int b = 4 * oh;
+    float v = wtsH[b] * tp[(long long)(int)tapsH[b] * OW + ow]
+            + wtsH[b + 1] * tp[(long long)(int)tapsH[b + 1] * OW + ow]
+            + wtsH[b + 2] * tp[(long long)(int)tapsH[b + 2] * OW + ow]
+            + wtsH[b + 3] * tp[(long long)(int)tapsH[b + 3] * OW + ow];
+    y[idx] = v;
+}
+
+/* 输入坐标 ih 可能命中的输出坐标范围（含 ±1 余量；精确性由 taps 匹配保证）。 */
+__device__ __forceinline__ void r233_bicubic_obounds(
+    int ih, int out_s, float scale, int ac, int* lo, int* hi) {
+    if (scale <= 0.0f) { *lo = 0; *hi = out_s - 1; return; }
+    float a = (float)(ih - 2), b = (float)(ih + 2);
+    float l, h;
+    if (ac) {
+        l = a / scale - 1.0f;
+        h = b / scale + 1.0f;
+    } else {
+        l = (a + 0.5f) / scale - 1.5f;
+        h = (b + 0.5f) / scale + 0.5f;
+    }
+    int il = (int)floorf(l);
+    int ihh = (int)ceilf(h);
+    if (il < 0) il = 0;
+    if (ihh > out_s - 1) ihh = out_s - 1;
+    if (ihh < il) { il = 0; ihh = out_s - 1; }
+    *lo = il;
+    *hi = ihh;
+}
+
+extern "C" __global__ void r233_bicubic_v_bwd(
+    const float* __restrict__ g, const float* __restrict__ tapsH,
+    const float* __restrict__ wtsH, float* __restrict__ dtmp,
+    int NC, int H, int OW, int OH, float scale_h, int ac_h) {
+    long long total = (long long)NC * H * OW;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW);
+    long long q = idx / OW;
+    int h = (int)(q % H);
+    int nc = (int)(q / H);
+    int lo, hi;
+    r233_bicubic_obounds(h, OH, scale_h, ac_h, &lo, &hi);
+    const float* gb = g + (long long)nc * OH * OW;
+    float acc = 0.0f;
+    for (int oh = lo; oh <= hi; ++oh) {
+        int b = 4 * oh;
+        float wsum = 0.0f;
+        if ((int)tapsH[b] == h) wsum += wtsH[b];
+        if ((int)tapsH[b + 1] == h) wsum += wtsH[b + 1];
+        if ((int)tapsH[b + 2] == h) wsum += wtsH[b + 2];
+        if ((int)tapsH[b + 3] == h) wsum += wtsH[b + 3];
+        if (wsum != 0.0f) acc += gb[(long long)oh * OW + ow] * wsum;
+    }
+    dtmp[idx] = acc;
+}
+
+extern "C" __global__ void r233_bicubic_h_bwd(
+    const float* __restrict__ dtmp, const float* __restrict__ tapsW,
+    const float* __restrict__ wtsW, float* __restrict__ dx,
+    int NC, int H, int W, int OW, float scale_w, int ac_w) {
+    long long total = (long long)NC * H * W;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int iw = (int)(idx % W);
+    long long q = idx / W;
+    int h = (int)(q % H);
+    int nc = (int)(q / H);
+    int lo, hi;
+    r233_bicubic_obounds(iw, OW, scale_w, ac_w, &lo, &hi);
+    const float* tb = dtmp + ((long long)nc * H + h) * OW;
+    float acc = 0.0f;
+    for (int ow = lo; ow <= hi; ++ow) {
+        int b = 4 * ow;
+        float wsum = 0.0f;
+        if ((int)tapsW[b] == iw) wsum += wtsW[b];
+        if ((int)tapsW[b + 1] == iw) wsum += wtsW[b + 1];
+        if ((int)tapsW[b + 2] == iw) wsum += wtsW[b + 2];
+        if ((int)tapsW[b + 3] == iw) wsum += wtsW[b + 3];
+        if (wsum != 0.0f) acc += tb[ow] * wsum;
+    }
+    dx[idx] = acc;
+}
+"""
+
 _GROUP_SOURCES = {}
 
 
@@ -1209,6 +1370,7 @@ def _init_groups():
     _GROUP_SOURCES["norm"] = (_NORM_SOURCE, b"tgai_r233_norm.cu")
     _GROUP_SOURCES["pad"] = (_PAD_SOURCE, b"tgai_r233_pad.cu")
     _GROUP_SOURCES["window"] = (_WINDOW_SOURCE, b"tgai_r233_window.cu")
+    _GROUP_SOURCES["resample"] = (_BICUBIC_SOURCE, b"tgai_r233_bicubic.cu")
 
 
 class NativeKernels:
@@ -2072,6 +2234,78 @@ def glu(x, dim=-1):
                       (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
                       [rt._ptr(x._gpu), rt._ptr(g), rt._ptr(dx),
                        _c_int(outer), _c_int(half), _c_int(inner)])
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def bicubic2d(x, out_h, out_w, scale_h, scale_w, align_corners):
+    """原生 bicubic 2D 插值（4D NCHW，PyTorch 语义 A=-0.75，可分离两趟）。
+
+    scale_h/scale_w 与 interp.py 的尺度定义一致（align_corners=True: (in-1)/(out-1)；
+    否则 1/scale_factor 或 in/out）。前向 H/V 两趟；反向输入中心确定性 gather（无 atomic）。
+    返回 Tensor 或 None（不适用/原生不可用时回退旧组合实现）。
+    """
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready():
+        return None
+    if getattr(x._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in x.shape)
+    if len(shape) != 4:
+        return None
+    N, C, H, W = shape
+    OH, OW = int(out_h), int(out_w)
+    if N <= 0 or C <= 0 or H <= 0 or W <= 0 or OH <= 0 or OW <= 0:
+        return None
+    NC = N * C
+    ac = 1 if align_corners else 0
+    _init_groups()
+    rt, nk = _get_nk()
+    taps_h = rt.empty((4 * OH,), dtype=np.float32)
+    wts_h = rt.empty((4 * OH,), dtype=np.float32)
+    taps_w = rt.empty((4 * OW,), dtype=np.float32)
+    wts_w = rt.empty((4 * OW,), dtype=np.float32)
+    if not nk.launch("resample", _PREFIX + "bicubic_axis",
+                     (max(1, (OH + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(taps_h), rt._ptr(wts_h), _c_int(H), _c_int(OH),
+                      _c_float(float(scale_h)), _c_int(ac)]):
+        return None
+    if not nk.launch("resample", _PREFIX + "bicubic_axis",
+                     (max(1, (OW + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(taps_w), rt._ptr(wts_w), _c_int(W), _c_int(OW),
+                      _c_float(float(scale_w)), _c_int(ac)]):
+        return None
+    tmp = rt.empty((NC, H, OW), dtype=np.float32)
+    total_h = NC * H * OW
+    if not nk.launch("resample", _PREFIX + "bicubic_h_fwd",
+                     (max(1, (total_h + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(x._gpu), rt._ptr(taps_w), rt._ptr(wts_w), rt._ptr(tmp),
+                      _c_int(NC), _c_int(H), _c_int(W), _c_int(OW)]):
+        return None
+    out = rt.empty((N, C, OH, OW), dtype=np.float32)
+    total = NC * OH * OW
+    if not nk.launch("resample", _PREFIX + "bicubic_v_fwd",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(tmp), rt._ptr(taps_h), rt._ptr(wts_h), rt._ptr(out),
+                      _c_int(NC), _c_int(H), _c_int(OW), _c_int(OH)]):
+        return None
+    need = bool(x.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dtmp = rt.empty((NC, H, OW), dtype=np.float32)
+            dx = rt.empty((N, C, H, W), dtype=np.float32)
+            nk.launch("resample", _PREFIX + "bicubic_v_bwd",
+                      (max(1, (total_h + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(taps_h), rt._ptr(wts_h), rt._ptr(dtmp),
+                       _c_int(NC), _c_int(H), _c_int(OW), _c_int(OH),
+                       _c_float(float(scale_h)), _c_int(ac)])
+            nk.launch("resample", _PREFIX + "bicubic_h_bwd",
+                      (max(1, (NC * H * W + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(dtmp), rt._ptr(taps_w), rt._ptr(wts_w), rt._ptr(dx),
+                       _c_int(NC), _c_int(H), _c_int(W), _c_int(OW),
+                       _c_float(float(scale_w)), _c_int(ac)])
             _acc(grads, x, dx)
         out_t._backward = bw
     return out_t

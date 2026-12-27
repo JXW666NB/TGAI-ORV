@@ -154,6 +154,21 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest",
         # src = (i+0.5)*sc - 0.5 (align_corners=False) — NOT clamped to >=0 for
         # cubic; negative floor() is fine because the 4 taps are clipped.
         ac = bool(align_corners) if align_corners is not None else False
+        # R236: 原生可分离两趟 bicubic 内核（CUDA f32）；不适用时回退下方组合实现
+        if getattr(x, "device", "cpu") == "cuda":
+            from .native_kernels import bicubic2d as _native_bicubic
+            _scales = []
+            for d, (in_s, out_s) in enumerate(zip(spatial_in, out_spatial)):
+                if ac:
+                    _sc = (float(in_s - 1) / float(out_s - 1)) if out_s > 1 else 0.0
+                else:
+                    _sc = (1.0 / sf[d]) if (sf is not None and recompute_scale_factor is not True) \
+                        else (float(in_s) / float(out_s))
+                _scales.append(_sc)
+            _res = _native_bicubic(x, out_spatial[0], out_spatial[1],
+                                   _scales[0], _scales[1], ac)
+            if _res is not None:
+                return _res
         A = -0.75
         cs = []
         for d, (in_s, out_s) in enumerate(zip(spatial_in, out_spatial)):
