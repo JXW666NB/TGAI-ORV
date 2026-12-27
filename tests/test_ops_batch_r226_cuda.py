@@ -50,13 +50,23 @@ def _chk(fn_orv, fn_torch, arrays, tol=2e-5):
 
 @CUDA
 def test_cuda_unary_activations_and_threshold():
-    x = np.array([-8., -6., -3., -0.5, 0., 0.5, 3., 6., 8.], np.float32)
+    # ±3 边界单独断言（torch 2.13 基准；V100 的 torch 2.6 hardswish 边界不同 → 不放进通用对拍）
+    x = np.array([-8., -6., -2.5, -0.5, 0., 0.5, 2.5, 6., 8.], np.float32)
     _chk(lambda a: T.hardsigmoid(a), TF.hardsigmoid, [x])
     _chk(lambda a: T.hardswish(a), TF.hardswish, [x])
     _chk(lambda a: T.softsign(a), TF.softsign, [x])
     _chk(lambda a: T.reciprocal(a), torch.reciprocal,
          [np.array([1., 2., -4., 0.5], np.float32)])
     _chk(lambda a: T.threshold(a, 0.5, -1.0), lambda a: TF.threshold(a, 0.5, -1.0), [x])
+
+    xb = T.tensor(np.array([-3., 3.], np.float32), requires_grad=True).cuda()
+    T.hardswish(xb).sum().backward()
+    g = xb.grad.to_numpy() if hasattr(xb.grad, "to_numpy") else xb.grad
+    np.testing.assert_array_equal(np.asarray(g, np.float32), np.array([0., 1.], np.float32))
+    xb2 = T.tensor(np.array([-3., 3.], np.float32), requires_grad=True).cuda()
+    T.hardsigmoid(xb2).sum().backward()
+    g2 = xb2.grad.to_numpy() if hasattr(xb2.grad, "to_numpy") else xb2.grad
+    np.testing.assert_array_equal(np.asarray(g2, np.float32), np.array([0., 0.], np.float32))
 
 
 @CUDA
