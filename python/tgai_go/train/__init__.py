@@ -2140,6 +2140,33 @@ class Tensor:
                     % (n, int(arr.min()), int(arr.max())) +
                     "。修法：检查索引数组，或确认首轴长度是 %d" % n)
             return self._array_index_cuda(arr)
+        # R241: 简单单轴切片/整维索引走原生 slice 内核（省去通用 index_gather/scatter-add）；
+        # 其余索引（多轴切片/负步长/...）仍走下方通用路径。
+        if getattr(self, "_lazy_T", None) is None:
+            _fast = _simple_axis_slice(self.shape, idx)
+            if _fast is not None:
+                from .native_kernels import slice_axis_fwd as _sl_fwd, slice_axis_bwd as _sl_bwd
+                _d, _start, _R, _drop, _out_shape = _fast
+                _shp = tuple(int(s) for s in self.shape)
+                _O = 1
+                for _s in _shp[:_d]:
+                    _O *= _s
+                _I = 1
+                for _s in _shp[_d + 1:]:
+                    _I *= _s
+                _buf = _sl_fwd(self._gpu, _O, _shp[_d], _I, _start, _R)
+                if _buf is not None:
+                    if tuple(_buf.shape) != tuple(_out_shape):
+                        _buf = rt.reshape(_buf, _out_shape)
+                    _out = Tensor._from_gpu(_buf, requires_grad=self.requires_grad,
+                                            _parents=(self,))
+                    if self.requires_grad:
+                        def _bw(g, grads):
+                            _dx = _sl_bwd(g, _shp, _d, _start, _R)
+                            if _dx is not None:
+                                _acc(grads, self, _dx)
+                        _out._backward = _bw
+                    return _out
         out_shape, base, divs, strides = _slice_gather_plan(self.shape, idx)
         buf = rt.index_gather(self._cuda_logical_storage(), out_shape, base, divs, strides)
         out = Tensor._from_gpu(buf, requires_grad=self.requires_grad, _parents=(self,))
@@ -2555,6 +2582,66 @@ def _is_int_index(it):
     if isinstance(it, (bool, np.bool_)):
         return False
     return isinstance(it, (int, np.integer))
+
+
+def _simple_axis_slice(shape, idx):
+    """识别「仅一个维度做步长 1 切片或整维整数索引、其余维全取」的简单索引。
+
+    返回 (dim, start, R, drop_dim, out_shape) 或 None（交给通用 index_gather）。
+    用于 R241 CUDA 原生单轴切片快路径：比通用 gather/scatter-add 省去 div/mod 与 atomic。
+    """
+    shape = tuple(int(s) for s in shape)
+    nd = len(shape)
+    if not isinstance(idx, tuple):
+        idx = (idx,)
+    if any(it is Ellipsis for it in idx):
+        if sum(1 for it in idx if it is Ellipsis) > 1:
+            return None
+        consumed = sum(1 for it in idx if it is not Ellipsis)
+        fill = nd - consumed
+        if fill < 0:
+            return None
+        items = []
+        for it in idx:
+            if it is Ellipsis:
+                items.extend([slice(None)] * fill)
+            else:
+                items.append(it)
+    else:
+        if len(idx) > nd:
+            return None
+        items = list(idx) + [slice(None)] * (nd - len(idx))
+    if len(items) != nd:
+        return None
+    nonfull = []
+    for d, (it, n) in enumerate(zip(items, shape)):
+        if isinstance(it, slice):
+            if it.start is None and it.stop is None and it.step is None:
+                continue
+            step = 1 if it.step is None else int(it.step)
+            if step != 1:
+                return None
+            start, stop, _ = it.indices(n)
+            R = stop - start
+            if R < 0:
+                R = 0
+            if start == 0 and R == n:
+                continue                      # [0:n] 等价整维
+            nonfull.append((d, start, R, False))
+        elif _is_int_index(it):
+            ii = int(it)
+            if ii < 0:
+                ii += n
+            if ii < 0 or ii >= n:
+                return None
+            nonfull.append((d, ii, 1, True))
+        else:
+            return None
+    if len(nonfull) != 1:
+        return None
+    d, start, R, drop = nonfull[0]
+    out_shape = shape[:d] + (() if drop else (R,)) + shape[d + 1:]
+    return d, start, R, drop, out_shape
 
 
 def _slice_gather_plan(shape, idx):

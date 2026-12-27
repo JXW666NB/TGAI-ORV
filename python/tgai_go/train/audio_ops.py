@@ -448,6 +448,32 @@ _WINDOW_PAD_CACHE = {}
 _MEL_HANN_CACHE = {}
 _MEL_FB_CACHE = {}
 _ISTFT_DEN_CACHE = {}
+_ISTFT_DEN_NP_CACHE = {}
+
+
+def _istft_den_np(Tn, w_np, hop):
+    """窗口² 重叠相加分母（numpy，float32，按 Tn/hop/窗内容缓存）；用于 iSTFT 的 NOLA 校验。"""
+    key = (int(Tn), int(hop), w_np.tobytes())
+    hit = _ISTFT_DEN_NP_CACHE.get(key)
+    if hit is not None:
+        return hit
+    Tn = int(Tn)
+    hop = int(hop)
+    K = int(w_np.shape[0])
+    full = (Tn - 1) * hop + K
+    w2 = np.asarray(w_np, np.float64) ** 2
+    den = np.zeros(full, np.float64)
+    J = (K + hop - 1) // hop
+    for j in range(J):
+        wj = min(hop, K - j * hop)
+        seg = w2[j * hop:j * hop + wj]
+        for t in range(Tn):
+            st = (t + j) * hop
+            den[st:st + wj] += seg
+    den = den.astype(np.float32)
+    if len(_ISTFT_DEN_NP_CACHE) < 16:
+        _ISTFT_DEN_NP_CACHE[key] = den
+    return den
 
 
 def _window_padded(window, win_length, n_fft, device, name):
@@ -647,6 +673,44 @@ def istft(input, n_fft=400, hop_length=None, win_length=None, window=None,
         if F != want:
             raise ValueError("istft: onesided=%s 时 F 应为 %d，收到 F=%d" % (one, want, F))
     B = _prod(lead)
+    # R241: 融合原生 iSTFT（帧级逆 FFT + overlap-add/NOLA 归一；常量窗，一次自定义 autograd）
+    if getattr(spec, "device", "cpu") == "cuda" and B > 0 and Tn > 0:
+        _pad0 = nf // 2 if center else 0
+        _full0 = (Tn - 1) * hl + nf
+        if length is not None:
+            _L0 = int(length)
+            if _L0 < 0:
+                raise ValueError("istft: length 必须 >= 0，收到 %r" % (length,))
+            _start0 = _pad0
+            _seg_end0 = min(_start0 + _L0, _full0)
+            _ok0 = (_L0 > 0 and _start0 <= _full0)
+        else:
+            if _pad0 > 0 and _full0 < 2 * _pad0:
+                raise ValueError("istft: 输出长度 %d < 2*(n_fft//2)=%d，无法 center 裁剪"
+                                 % (_full0, 2 * _pad0))
+            _start0 = _pad0
+            _L0 = (_full0 - 2 * _pad0) if _pad0 > 0 else _full0
+            _seg_end0 = (_full0 - _pad0) if _pad0 > 0 else _full0
+            _ok0 = _L0 > 0
+        if _ok0:
+            _w_np0 = _window_np(window, wl, "istft")
+            if wl < nf:
+                _left0 = (nf - wl) // 2
+                _w_np0 = np.pad(_w_np0, (_left0, nf - wl - _left0))
+            _den_np0 = _istft_den_np(Tn, _w_np0, hl)
+            if _seg_end0 > _start0 and float(_den_np0[_start0:_seg_end0].min()) <= 0.0:
+                if length is not None:
+                    raise ValueError("istft: 窗重叠相加后有 0 值（NOLA 条件不满足）。修法：检查 window / "
+                                     "hop_length / center")
+                raise ValueError("istft: 窗重叠相加后有 0 值（NOLA 条件不满足）。修法：检查 window / "
+                                 "hop_length / center（例如 center=False + hann 窗在端点=0 无重叠）")
+            from .native_kernels import istft_core as _native_istft
+            _wp0 = _window_padded(window, wl, nf, spec.device, "istft")
+            _base0 = _inverse_base_scale("ortho" if normalized else "backward", nf)
+            _res0 = _native_istft(spec.reshape(B, F, Tn, 2), _wp0, nf, hl, one,
+                                  _base0, _start0, _full0, _L0)
+            if _res0 is not None:
+                return _res0.reshape(*(lead + (_L0,)))
     re2 = re_t.reshape(B, F, Tn)
     im2 = im_t.reshape(B, F, Tn)
     # 逆变换：[B,F,T] → 帧 [B,T,n_fft]

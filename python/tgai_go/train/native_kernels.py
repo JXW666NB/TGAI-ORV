@@ -64,6 +64,7 @@ __all__ = [
     "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
     "pad", "unfold", "glu", "bicubic2d", "conv_transpose1d", "overlap_add",
     "fft_real", "ifft_packed", "spectrum_power", "mel_project", "stft_forward",
+    "slice_axis_fwd", "slice_axis_bwd", "istft_core",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -2001,6 +2002,122 @@ extern "C" __global__ void r233_stft_bwd_dx(
     }
     dx[idx] = acc;
 }
+
+/* ── R241: 融合原生 iSTFT（帧级逆 FFT（Hermitian 扩展）× base × window → overlap-add / NOLA 归一）──
+ * fwd 第 1 步：spec [B,F,T,2] → fw [B,T,N]，fw[b,t,i] = Re(IFFT_unscaled(Hermitian(spec_frame))) * base * win[i]；
+ * fwd 第 2 步：fw + win → wave [B,L]（输出坐标 p 对应 full 坐标 p_full=p+start；
+ *              p_full>=full 写 0（length 超出全长的尾部补零）；num=Σ_t fw[t,p_full-t*hop]，
+ *              den=Σ_t win[p_full-t*hop]²，wave=num/den；NOLA 校验在 Python 侧用缓存 numpy 分母完成）。
+ * bwd 第 1 步：g [B,L] → dfw [B,T,N]（每 (b,t,i) 求 p_full=t*hop+i；有效时 g/den，否则 0）；
+ * bwd 第 2 步：dfw → dspec [B,F,T,2]（dfw*win*base 做实部正 FFT_unscaled，乘 s_k；s_k 同 irfft 反向）。
+ */
+extern "C" __global__ void r233_istft_frames(
+    const float* __restrict__ spec, const float* __restrict__ win,
+    float* __restrict__ fw, int B, int Tn, int N, int F, int onesided, float base) {
+    extern __shared__ float sm[];
+    int blk = (int)blockIdx.x;
+    int b = blk / Tn;
+    int t = blk - b * Tn;
+    if (b >= B) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* sb = spec + (long long)b * F * Tn * 2;
+    for (int k = tid; k < N; k += nt) {
+        if (k < F) {
+            sm[2 * k] = sb[((long long)k * Tn + t) * 2];
+            sm[2 * k + 1] = sb[((long long)k * Tn + t) * 2 + 1];
+        } else {
+            sm[2 * k] = 0.0f;
+            sm[2 * k + 1] = 0.0f;
+        }
+    }
+    __syncthreads();
+    if (onesided) {
+        int kmax = (N % 2 == 0) ? (F - 2) : (F - 1);
+        for (int k = 1 + tid; k <= kmax; k += nt) {
+            sm[2 * (N - k)] = sm[2 * k];
+            sm[2 * (N - k) + 1] = -sm[2 * k + 1];
+        }
+        __syncthreads();
+    }
+    r233_fft_inplace(sm, N, tid, nt, -1);
+    float* o = fw + ((long long)b * Tn + t) * N;
+    for (int i = tid; i < N; i += nt) o[i] = sm[2 * i] * base * win[i];
+}
+
+extern "C" __global__ void r233_istft_ola(
+    const float* __restrict__ fw, const float* __restrict__ win,
+    float* __restrict__ wave, int B, int Tn, int N, int hop, int start, int full, int L) {
+    long long total = (long long)B * L;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int p = (int)(idx % L);
+    int b = (int)(idx / L);
+    int p_full = p + start;
+    if (p_full >= full) { wave[idx] = 0.0f; return; }
+    int t_lo = (p_full >= N) ? ((p_full - N) / hop + 1) : 0;
+    int t_hi = p_full / hop;
+    if (t_hi > Tn - 1) t_hi = Tn - 1;
+    const float* fb = fw + (long long)b * Tn * N;
+    float num = 0.0f, den = 0.0f;
+    for (int t = t_lo; t <= t_hi; ++t) {
+        int i = p_full - t * hop;
+        num += fb[(long long)t * N + i];
+        float w = win[i];
+        den += w * w;
+    }
+    wave[idx] = (den > 0.0f) ? (num / den) : 0.0f;
+}
+
+extern "C" __global__ void r233_istft_bwd_ola(
+    const float* __restrict__ g, const float* __restrict__ win,
+    float* __restrict__ dfw, int B, int Tn, int N, int hop, int start, int full, int L) {
+    long long total = (long long)B * Tn * N;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int i = (int)(idx % N);
+    long long q = idx / N;
+    int t = (int)(q % Tn);
+    int b = (int)(q / Tn);
+    int p_full = t * hop + i;
+    float v = 0.0f;
+    if (p_full >= start && p_full < full && p_full - start < L) {
+        int t_lo = (p_full >= N) ? ((p_full - N) / hop + 1) : 0;
+        int t_hi = p_full / hop;
+        if (t_hi > Tn - 1) t_hi = Tn - 1;
+        float den = 0.0f;
+        for (int tt = t_lo; tt <= t_hi; ++tt) {
+            float w = win[p_full - tt * hop];
+            den += w * w;
+        }
+        if (den > 0.0f) v = g[(long long)b * L + (p_full - start)] / den;
+    }
+    dfw[idx] = v;
+}
+
+extern "C" __global__ void r233_istft_bwd_spec(
+    const float* __restrict__ dfw, const float* __restrict__ win,
+    float* __restrict__ dspec, int B, int Tn, int N, int F, int onesided, float base) {
+    extern __shared__ float sm[];
+    int blk = (int)blockIdx.x;
+    int b = blk / Tn;
+    int t = blk - b * Tn;
+    if (b >= B) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* fb = dfw + ((long long)b * Tn + t) * N;
+    for (int i = tid; i < N; i += nt) {
+        sm[2 * i] = fb[i] * win[i] * base;
+        sm[2 * i + 1] = 0.0f;
+    }
+    __syncthreads();
+    r233_fft_inplace(sm, N, tid, nt, 1);
+    float* o = dspec + (long long)b * F * Tn * 2;
+    for (int k = tid; k < F; k += nt) {
+        float sc = 1.0f;
+        if (onesided && k >= 1 && !((N % 2 == 0) && k == F - 1)) sc = 2.0f;
+        o[((long long)k * Tn + t) * 2] = sm[2 * k] * sc;
+        o[((long long)k * Tn + t) * 2 + 1] = sm[2 * k + 1] * sc;
+    }
+}
 """
 
 _AUDIO_SOURCE = r"""
@@ -2042,6 +2159,43 @@ extern "C" __global__ void r233_mel_bwd(
 }
 """
 
+_SLICE_SOURCE = r"""
+/* ── R241: 单轴步长 1 切片 gather / 确定性伴随（其余维全取） ──
+ * x 视为 [O, D, I]，切第 1 维 [start, start+R)：
+ *   fwd: y[(o*R + r)*I + j] = x[(o*D + start + r)*I + j]
+ *   bwd: dx[(o*D + d)*I + j] = (d in [start,start+R)) ? g[(o*R + d-start)*I + j] : 0
+ * 单轴步长 1 切片是一一映射：反向零填充 + 写入切片，无 atomic、确定性。
+ */
+extern "C" __global__ void r233_slice_axis_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int O, int D, int I, int start, int R) {
+    long long total = (long long)O * R * I;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int j = (int)(idx % I);
+    long long q = idx / I;
+    int r = (int)(q % R);
+    int o = (int)(q / R);
+    y[idx] = x[((long long)o * D + start + r) * I + j];
+}
+
+extern "C" __global__ void r233_slice_axis_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int O, int D, int I, int start, int R) {
+    long long total = (long long)O * D * I;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int j = (int)(idx % I);
+    long long q = idx / I;
+    int d = (int)(q % D);
+    int o = (int)(q / D);
+    float v = 0.0f;
+    if (d >= start && d < start + R)
+        v = g[((long long)o * R + (d - start)) * I + j];
+    dx[idx] = v;
+}
+"""
+
 _GROUP_SOURCES = {}
 
 
@@ -2058,6 +2212,7 @@ def _init_groups():
     _GROUP_SOURCES["resample"] = (_BICUBIC_SOURCE, b"tgai_r233_bicubic.cu")
     _GROUP_SOURCES["fft"] = (_FFT_SOURCE, b"tgai_r233_fft.cu")
     _GROUP_SOURCES["audio"] = (_AUDIO_SOURCE, b"tgai_r233_audio.cu")
+    _GROUP_SOURCES["slice"] = (_SLICE_SOURCE, b"tgai_r233_slice.cu")
 
 
 class NativeKernels:
@@ -2120,7 +2275,13 @@ def native_ready():
         return False
     try:
         rt = _cuda()
-        return bool(rt is not None and rt.free_device_bytes() is not None)
+        if rt is None:
+            return False
+        # 运行时就绪后直接返回 True（避免每次调 cuMemGetInfo 的驱动开销；
+        # 未就绪时仍按旧逻辑探测设备可用性）
+        if getattr(rt, "ready", False):
+            return True
+        return bool(rt.free_device_bytes() is not None)
     except Exception:                                 # noqa: BLE001
         return False
 
@@ -3486,5 +3647,140 @@ def stft_forward(x2d, window, n_fft, hop, pad, pad_mode, onesided, scale):
                       [rt._ptr(dtw), rt._ptr(dx), _c_int(B), _c_int(L), _c_int(N),
                        _c_int(hop), _c_int(Tn), _c_int(pad), _c_int(mode)])
             _acc(grads, x2d, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def slice_axis_fwd(xbuf, O, D, I, start, R):
+    """低层原生单轴切片 gather：x [O,D,I] 取第 1 维 [start,start+R) → [O,R,I] GpuBuf。
+
+    不适用/原生不可用返回 None（调用方回退通用 index_gather）。
+    """
+    if not native_ready() or getattr(xbuf, "dtype", None) != np.float32:
+        return None
+    O, D, I, start, R = int(O), int(D), int(I), int(start), int(R)
+    if O < 0 or D <= 0 or I < 0 or start < 0 or R < 0 or start + R > D:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty((O * R * I,), dtype=np.float32)
+    total = O * R * I
+    if total > 0:
+        if not nk.launch("slice", _PREFIX + "slice_axis_fwd",
+                         (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                         [rt._ptr(xbuf), rt._ptr(out), _c_int(O), _c_int(D),
+                          _c_int(I), _c_int(start), _c_int(R)]):
+            return None
+    return out
+
+
+def slice_axis_bwd(gbuf, in_shape, d, start, R):
+    """低层原生单轴切片伴随：g（切片输出 [O,R,I]）→ 与输入同形的 dx（切片外 0）。
+
+    不适用/原生不可用返回 None。
+    """
+    if not native_ready() or getattr(gbuf, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in in_shape)
+    d = int(d)
+    if d < 0 or d >= len(shape):
+        return None
+    O = 1
+    for s in shape[:d]:
+        O *= s
+    D = shape[d]
+    I = 1
+    for s in shape[d + 1:]:
+        I *= s
+    start, R = int(start), int(R)
+    if O < 0 or D <= 0 or I < 0 or start < 0 or R < 0 or start + R > D:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    dx = rt.empty(shape, dtype=np.float32)
+    total = O * D * I
+    if total > 0:
+        if not nk.launch("slice", _PREFIX + "slice_axis_bwd",
+                         (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                         [rt._ptr(gbuf), rt._ptr(dx), _c_int(O), _c_int(D),
+                          _c_int(I), _c_int(start), _c_int(R)]):
+            return None
+    return dx
+
+
+def istft_core(spec2d, window, n_fft, hop, onesided, base_scale, start, full, out_len):
+    """融合原生 iSTFT：spec2d CUDA f32 [B,F,T,2] × window [N] → wave [B,out_len]。
+
+    前向 2 内核：帧级 Hermitian 扩展逆 FFT（× base × window）→ overlap-add/NOLA 归一化；
+    反向 2 内核：g → dfw（按 den 归一）→ dspec（正 FFT 伴随 × s_k）。
+    输出坐标 p 对应 full 坐标 p+start；p+start>=full 写 0（length 尾部补零）。
+    返回 Tensor 或 None（不适用回退旧路径）。
+    """
+    spec2d = _as_tensor(spec2d)
+    window = _as_tensor(window)
+    if not (_is_cuda(spec2d) and _is_cuda(window)) or not native_ready():
+        return None
+    if getattr(spec2d._gpu, "dtype", None) != np.float32 or \
+            getattr(window._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in spec2d.shape)
+    wshape = tuple(int(s) for s in window.shape)
+    if len(shape) != 4 or shape[3] != 2 or len(wshape) != 1:
+        return None
+    B, F, Tn, _ = shape
+    N = int(n_fft)
+    hop = int(hop)
+    start = int(start)
+    full = int(full)
+    out_len = int(out_len)
+    if B <= 0 or Tn <= 0 or hop <= 0 or wshape[0] != N or out_len <= 0:
+        return None
+    if start < 0 or full <= 0 or start > full:
+        return None
+    if not _fft_power2_ok(N):
+        return None
+    one = 1 if onesided else 0
+    want = (N // 2 + 1) if one else N
+    if F != want:
+        return None
+    if full != (Tn - 1) * hop + N:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    shared = 8 * N
+    block = (min(256, max(32, N // 2)), 1, 1)
+    fgrid = (B * Tn, 1, 1)
+    fw = rt.empty((B, Tn, N), dtype=np.float32)
+    if not nk.launch("fft", _PREFIX + "istft_frames", fgrid, block,
+                     [rt._ptr(spec2d._gpu), rt._ptr(window._gpu), rt._ptr(fw),
+                      _c_int(B), _c_int(Tn), _c_int(N), _c_int(F), _c_int(one),
+                      _c_float(float(base_scale))], shared=shared):
+        return None
+    wave = rt.empty((B, out_len), dtype=np.float32)
+    total = B * out_len
+    if not nk.launch("fft", _PREFIX + "istft_ola",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(fw), rt._ptr(window._gpu), rt._ptr(wave),
+                      _c_int(B), _c_int(Tn), _c_int(N), _c_int(hop),
+                      _c_int(start), _c_int(full), _c_int(out_len)]):
+        return None
+    need = bool(spec2d.requires_grad)
+    out_t = Tensor._from_gpu(wave, requires_grad=need,
+                             _parents=(spec2d,) if need else ())
+    if need:
+        def bw(g, grads):
+            dfw = rt.empty((B, Tn, N), dtype=np.float32)
+            tin = B * Tn * N
+            nk.launch("fft", _PREFIX + "istft_bwd_ola",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(window._gpu), rt._ptr(dfw),
+                       _c_int(B), _c_int(Tn), _c_int(N), _c_int(hop),
+                       _c_int(start), _c_int(full), _c_int(out_len)])
+            dspec = rt.empty((B, F, Tn, 2), dtype=np.float32)
+            nk.launch("fft", _PREFIX + "istft_bwd_spec", fgrid, block,
+                      [rt._ptr(dfw), rt._ptr(window._gpu), rt._ptr(dspec),
+                       _c_int(B), _c_int(Tn), _c_int(N), _c_int(F), _c_int(one),
+                       _c_float(float(base_scale))], shared=shared)
+            _acc(grads, spec2d, dspec)
         out_t._backward = bw
     return out_t
