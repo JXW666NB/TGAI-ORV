@@ -43,7 +43,9 @@ def _chk(fn_orv, fn_torch, arrays, tol=2e-5):
     assert _rel(o.to_numpy(), r.detach().numpy()) < tol
     for i, (t, rr) in enumerate(zip(ts, rs)):
         if t.grad is not None and rr.grad is not None:
-            assert _rel(t.grad, rr.grad.numpy()) < tol, "grad%d" % i
+            # CUDA 下 Tensor.grad 是 Tensor（CPU 下常是 ndarray）→ 统一取 numpy
+            g = t.grad.to_numpy() if hasattr(t.grad, "to_numpy") else t.grad
+            assert _rel(g, rr.grad.numpy()) < tol, "grad%d" % i
 
 
 @CUDA
