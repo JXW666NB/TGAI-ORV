@@ -16,7 +16,7 @@ import numpy as np
 from . import Tensor, _as_tensor
 
 __all__ = ["swapaxes", "broadcast_to", "broadcast_tensors", "expand_as", "view_as",
-           "unflatten", "select", "tensor_split", "hsplit", "vsplit"]
+           "unflatten", "select", "tensor_split", "hsplit", "vsplit", "unfold"]
 
 
 def _norm_dim(dim, ndim, name="dim"):
@@ -179,3 +179,51 @@ def vsplit(input, sections):
         raise RuntimeError("vsplit: 需要至少 2 维张量（收到 %dD）" % nd
                            + "。修法：对 1-D 用 tensor_split / split")
     return tensor_split(x, sections, dim=0)
+
+
+def unfold(input, dimension, size, step):
+    """torch.Tensor.unfold 语义：沿 `dimension` 以 size/step 滑窗。
+
+    输出形状 = shape[:d] + ((L - size)//step + 1,) + shape[d+1:] + (size,)
+    （与 torch.Tensor.unfold 一致：dim 维替换成窗口数，窗口内偏移 size 追加在最后）；
+    **不是** `F.unfold`（im2col 那种把通道/空间拍平的版本，F.unfold 尚未实现）。
+    用 gather_flat 实现 → 自动可微、CPU/CUDA 共用（R228，音频分帧 / patch 滑窗用）。
+    """
+    x = _as_tensor(input)
+    nd = len(tuple(x.shape))
+    if nd < 1:
+        raise ValueError("unfold: 0-D 张量不能 unfold")
+    d = _norm_dim(dimension, nd, "dimension")
+    shape = tuple(int(s) for s in x.shape)
+    L = shape[d]
+    k = int(size)
+    s = int(step)
+    if k <= 0 or s <= 0:
+        raise ValueError("unfold: size/step 必须 > 0，收到 size=%r step=%r" % (size, step))
+    if k > L:
+        raise ValueError("unfold: size=%d 大于 dim=%d 的长度 %d。修法：减小 size 或检查输入长度"
+                         % (k, d, L))
+    out_len = (L - k) // s + 1
+    out_shape = shape[:d] + (out_len,) + shape[d + 1:] + (k,)
+    strides = [0] * nd
+    acc = 1
+    for i in range(nd - 1, -1, -1):
+        strides[i] = acc
+        acc *= shape[i]
+    idx = np.zeros(out_shape, dtype=np.int64)
+    for i in range(nd):
+        if i == d:
+            continue
+        sh = [1] * len(out_shape)
+        sh[i] = shape[i]
+        idx = idx + np.arange(shape[i], dtype=np.int64).reshape(sh) * strides[i]
+    t = np.arange(out_len, dtype=np.int64)[:, None]
+    r = np.arange(k, dtype=np.int64)[None, :]
+    win = (t * s + r) * strides[d]                     # [out_len, k]
+    sh = [1] * len(out_shape)
+    sh[d] = out_len
+    sh[-1] = k
+    idx = idx + win.reshape(sh)
+    from .indexing import gather_flat
+    y = gather_flat(x.reshape(-1), idx.reshape(-1))
+    return y.reshape(out_shape)

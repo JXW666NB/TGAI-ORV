@@ -7658,6 +7658,18 @@ tanh = functional.tanh
 del _n
 
 
+# ---- R228: 音频/信号频域前端（audio_ops.py：窗函数 / FFT(实数打包) / STFT / iSTFT / Mel）----
+from . import audio_ops as _audio_ops_impl                                         # noqa: E402
+for _n in ("hann_window", "hamming_window", "blackman_window", "bartlett_window",
+           "kaiser_window", "fft", "ifft", "rfft", "irfft", "stft", "stft_mag",
+           "stft_power", "istft", "hz_to_mel", "mel_to_hz", "melscale_fbanks",
+           "mel_spectrogram"):
+    _fn = getattr(_audio_ops_impl, _n)
+    globals()[_n] = _fn
+    setattr(functional, _n, _fn)
+del _n
+
+
 # ---- R226: 常用算子补批（hardsigmoid/hardswish/softsign/reciprocal/threshold/glu/lerp/
 #      hypot/pixel_shuffle/pixel_unshuffle/channel_shuffle/reflection_pad*/replication_pad*/
 #      adaptive_avg_pool2d）—— 组合实现，CPU+CUDA 都有 autograd ----
@@ -7675,7 +7687,7 @@ del _n
 # ---- R127: shape / index extras (shape_extra.py) ----
 from . import shape_extra as _shape_extra_impl                                   # noqa: E402
 for _n in ("swapaxes", "broadcast_to", "broadcast_tensors", "expand_as", "view_as",
-           "unflatten", "select", "tensor_split", "hsplit", "vsplit"):
+           "unflatten", "select", "tensor_split", "hsplit", "vsplit", "unfold"):
     _fn = getattr(_shape_extra_impl, _n)
     globals()[_n] = _fn
     setattr(functional, _n, _fn)
