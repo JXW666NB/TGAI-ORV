@@ -512,6 +512,12 @@ def _overlap_add(frames, hop):
     """
     B, Tn, K = (int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2]))
     h = int(hop)
+    if getattr(frames, "device", "cpu") == "cuda":
+        # R238: 原生 overlap-add 内核（fwd 求和 + 确定性 gather 反向），替代 J 次 pad+add 编排
+        from .native_kernels import overlap_add as _native_oa
+        _res = _native_oa(frames, h)
+        if _res is not None:
+            return _res
     J = (K + h - 1) // h
     Q = Tn - 1 + J
     L_out = (Tn - 1) * h + K

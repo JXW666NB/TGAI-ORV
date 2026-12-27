@@ -62,7 +62,7 @@ __all__ = [
     "UnaryKernelSpec", "UNARY_SPECS", "NativeKernels", "native_ready",
     "native_status", "unary", "pool1d", "pool2d", "pool3d", "adaptive_pool2d",
     "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
-    "pad", "unfold", "glu", "bicubic2d", "conv_transpose1d",
+    "pad", "unfold", "glu", "bicubic2d", "conv_transpose1d", "overlap_add",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -1490,6 +1490,43 @@ extern "C" __global__ void r233_glu_bwd(
     dx[base] = gg * s;
     dx[base + (long long)half * inner] = gg * a * s * (1.0f - s);
 }
+
+/* ── R238: native overlap-add（istft 用；frames [B,T,K] → out [B,Lout]） ──
+ * out[b,p] = Σ_{t: 0<=p-t*hop<K} frames[b,t,p-t*hop]，Lout=(T-1)*hop+K；
+ * 反向 dframes[b,t,q] = g[b, t*hop+q]（每个 frames 元素只贡献到一个输出位置，
+ * 确定性 gather、无 atomic）。替代 J 次 pad+add 编排。
+ */
+extern "C" __global__ void r233_overlap_add_fwd(
+    const float* __restrict__ frames, float* __restrict__ out,
+    int B, int Tn, int K, int hop, int Lout) {
+    long long total = (long long)B * Lout;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int p = (int)(idx % Lout);
+    int b = (int)(idx / Lout);
+    const float* fb = frames + (long long)b * Tn * K;
+    // p < K 时 t=0 必有效（q=p<K）；C 整数除法向零截断，不能直接对负的 (p-K) 做 /hop+1
+    int t_lo = (p >= K) ? ((p - K) / hop + 1) : 0;
+    int t_hi = p / hop;
+    if (t_hi > Tn - 1) t_hi = Tn - 1;
+    float acc = 0.0f;
+    for (int t = t_lo; t <= t_hi; ++t) acc += fb[(long long)t * K + (p - t * hop)];
+    out[idx] = acc;
+}
+
+extern "C" __global__ void r233_overlap_add_bwd(
+    const float* __restrict__ g, float* __restrict__ dframes,
+    int B, int Tn, int K, int hop, int Lout) {
+    long long total = (long long)B * Tn * K;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int q = (int)(idx % K);
+    long long s = idx / K;
+    int t = (int)(s % Tn);
+    int b = (int)(s / Tn);
+    int p = t * hop + q;
+    dframes[idx] = (p < Lout) ? g[(long long)b * Lout + p] : 0.0f;
+}
 """
 
 _BICUBIC_SOURCE = r"""
@@ -2637,6 +2674,50 @@ def glu(x, dim=-1):
                       [rt._ptr(x._gpu), rt._ptr(g), rt._ptr(dx),
                        _c_int(outer), _c_int(half), _c_int(inner)])
             _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def overlap_add(frames, hop):
+    """原生 overlap-add（istft 用）：frames CUDA f32 [B,T,K] → out [B,(T-1)*hop+K]。
+
+    替代 `audio_ops._overlap_add` 的多次 pad+add 编排；反向确定性 gather（无 atomic）。
+    不适用返回 None 回退旧实现。
+    """
+    frames = _as_tensor(frames)
+    if not _is_cuda(frames) or not native_ready():
+        return None
+    if getattr(frames._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in frames.shape)
+    if len(shape) != 3:
+        return None
+    B, Tn, K = shape
+    hop = int(hop)
+    if B <= 0 or Tn <= 0 or K <= 0 or hop <= 0:
+        return None
+    Lout = (Tn - 1) * hop + K
+    if Lout <= 0:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty((B, Lout), dtype=np.float32)
+    geom = [_c_int(B), _c_int(Tn), _c_int(K), _c_int(hop), _c_int(Lout)]
+    if not nk.launch("window", _PREFIX + "overlap_add_fwd",
+                     (max(1, (B * Lout + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(frames._gpu), rt._ptr(out)] + geom):
+        return None
+    need = bool(frames.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need,
+                             _parents=(frames,) if need else ())
+    if need:
+        def bw(g, grads):
+            dframes = rt.empty((B, Tn, K), dtype=np.float32)
+            tin = B * Tn * K
+            nk.launch("window", _PREFIX + "overlap_add_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(dframes)] + geom)
+            _acc(grads, frames, dframes)
         out_t._backward = bw
     return out_t
 
