@@ -29,6 +29,8 @@ BASE_OUT = os.path.join(ROOT, "_r221_diag")
 MODES = {
     "repro":       dict(blocking=True,  minout="5000000",   opt="muon",  stop=4),
     "default_min": dict(blocking=True,  minout=None,        opt="muon",  stop=1),
+    # R224: 非 blocking + 默认 min_out（262144）—— 检验"崩不崩"到底是 5e6 导致，还是非 blocking 导致
+    "default_min_noblock": dict(blocking=False, minout=None, opt="muon", stop=1),
     "block1e8":    dict(blocking=True,  minout="100000000", opt="muon",  stop=1),
     "adamw":       dict(blocking=True,  minout="5000000",   opt="adamw", stop=1),
     "noblock5e6":  dict(blocking=False, minout="5000000",   opt="muon",  stop=2),
