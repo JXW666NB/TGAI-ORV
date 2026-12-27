@@ -61,7 +61,7 @@ from . import Tensor, _as_tensor, _cuda, _acc
 __all__ = [
     "UnaryKernelSpec", "UNARY_SPECS", "NativeKernels", "native_ready",
     "native_status", "unary", "pool2d", "pool3d", "adaptive_pool2d",
-    "adaptive_pool3d", "extreme",
+    "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -834,6 +834,204 @@ extern "C" __global__ void r233_axis_extreme_bwd(
 # 4. 模块加载/发射抽象
 # ═══════════════════════════════════════════════════════════════════════════
 
+_CONV_SOURCE = r"""
+/* ── R233/R234: native conv2d im2col / col2im (groups=1; groups>1 由上层按组切片) ──
+ * cols 布局: [P=N*OH*OW, K=C*kh*kw]；列序 (c, ka, kb) 与 w.reshape(Cout, C*kh*kw) 一致。
+ * 无效(padding)位置写 0；反向 col2im 用输入中心遍历（确定性累加，无 atomic，不需要清零）。
+ */
+extern "C" __global__ void r233_im2col2d_fwd(
+    const float* __restrict__ x, float* __restrict__ cols,
+    int N, int C, int H, int W, int OH, int OW,
+    int kh, int kw, int sh, int sw, int ph, int pw, int dh, int dw) {
+    int K = C * kh * kw;
+    long long total = (long long)N * OH * OW * K;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int j = (int)(idx % K);
+    long long p = idx / K;
+    int kb = j % kw; int t = j / kw;
+    int ka = t % kh; int c = t / kh;
+    int ow = (int)(p % OW); p /= OW;
+    int oh = (int)(p % OH); int n = (int)(p / OH);
+    int ih = oh * sh - ph + ka * dh;
+    int iw = ow * sw - pw + kb * dw;
+    float v = 0.0f;
+    if (ih >= 0 && ih < H && iw >= 0 && iw < W)
+        v = x[(((long long)n * C + c) * H + ih) * W + iw];
+    cols[idx] = v;
+}
+
+extern "C" __global__ void r233_col2im2d_bwd(
+    const float* __restrict__ dcols, float* __restrict__ dx,
+    int N, int C, int H, int W, int OH, int OW,
+    int kh, int kw, int sh, int sw, int ph, int pw, int dh, int dw) {
+    long long total = (long long)N * C * H * W;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int K = C * kh * kw;
+    int col_base = c * kh * kw;
+    int a = ih + ph - (kh - 1) * dh;
+    int oh_lo = a > 0 ? (a + sh - 1) / sh : 0;
+    int oh_hi = (ih + ph) / sh;
+    if (oh_hi > OH - 1) oh_hi = OH - 1;
+    int b = iw + pw - (kw - 1) * dw;
+    int ow_lo = b > 0 ? (b + sw - 1) / sw : 0;
+    int ow_hi = (iw + pw) / sw;
+    if (ow_hi > OW - 1) ow_hi = OW - 1;
+    float acc = 0.0f;
+    long long row_base = (long long)n * OH * OW;
+    for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+        int num_h = ih + ph - oh * sh;
+        if (num_h < 0 || (num_h % dh) != 0) continue;
+        int ka = num_h / dh;
+        if (ka < 0 || ka >= kh) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+            int num_w = iw + pw - ow * sw;
+            if (num_w < 0 || (num_w % dw) != 0) continue;
+            int kb = num_w / dw;
+            if (kb < 0 || kb >= kw) continue;
+            long long p = row_base + (long long)oh * OW + ow;
+            acc += dcols[p * K + col_base + ka * kw + kb];
+        }
+    }
+    dx[idx] = acc;
+}
+"""
+
+_NORM_SOURCE = r"""
+/* ── R234: native instance_norm（per-(N,C) 两遍均值/方差 + 仿射，fwd/bwd，任意空间维展平） ──
+ * 布局：x/y/g/dx 连续 [rows=N*C, S=prod(spatial)]；weight/bias [C]。
+ * 前向两遍（先均值、再中心化方差，数值稳定）；反向按标准 BN 公式：
+ *   dx_i = (γ/σ) * (g_i - mean(g) - xhat_i * mean(g*xhat))
+ * 并输出每行 sum(g*xhat) / sum(g) 供按通道累加得到 dγ / dβ。
+ */
+__device__ __forceinline__ float r233_warp_sum2(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    return v;
+}
+
+extern "C" __global__ void r233_instancenorm_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    float* __restrict__ mean, float* __restrict__ rstd,
+    const float* __restrict__ w, const float* __restrict__ b,
+    int rows, int S, int C, float eps, int has_affine) {
+    __shared__ float sh[32];
+    int r = (int)blockIdx.x;
+    if (r >= rows || S <= 0) return;
+    const float* xr = x + (long long)r * S;
+    float* yr = y + (long long)r * S;
+    int tid = (int)threadIdx.x;
+    int nt = (int)blockDim.x;
+    int nw = (nt + 31) >> 5;
+    int lane = tid & 31, wid = tid >> 5;
+    /* pass 1: mean */
+    float s = 0.0f;
+    for (int i = tid; i < S; i += nt) s += xr[i];
+    s = r233_warp_sum2(s);
+    if (lane == 0) sh[wid] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < nw; ++i) t += sh[i];
+        sh[0] = t / (float)S;
+    }
+    __syncthreads();
+    float m = sh[0];
+    /* pass 2: centered variance */
+    float v2 = 0.0f;
+    for (int i = tid; i < S; i += nt) { float d = xr[i] - m; v2 += d * d; }
+    v2 = r233_warp_sum2(v2);
+    __syncthreads();
+    if (lane == 0) sh[wid] = v2;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < nw; ++i) t += sh[i];
+        float var = t / (float)S;
+        float rs = rsqrtf(var + eps);
+        mean[r] = m;
+        rstd[r] = rs;
+        sh[0] = rs;
+    }
+    __syncthreads();
+    float rs = sh[0];
+    int c = r % C;
+    float ww = 1.0f, bb = 0.0f;
+    if (has_affine) { ww = w[c]; bb = b[c]; }
+    float scale = rs * ww;
+    float shift = bb - m * scale;
+    for (int i = tid; i < S; i += nt) yr[i] = xr[i] * scale + shift;
+}
+
+extern "C" __global__ void r233_instancenorm_bwd(
+    const float* __restrict__ g, const float* __restrict__ x,
+    const float* __restrict__ mean, const float* __restrict__ rstd,
+    const float* __restrict__ w,
+    float* __restrict__ dx, float* __restrict__ dw_row, float* __restrict__ db_row,
+    int rows, int S, int C, int has_affine) {
+    __shared__ float sh[64];
+    int r = (int)blockIdx.x;
+    if (r >= rows || S <= 0) return;
+    const float* gr = g + (long long)r * S;
+    const float* xr = x + (long long)r * S;
+    float* dxr = dx + (long long)r * S;
+    int tid = (int)threadIdx.x;
+    int nt = (int)blockDim.x;
+    int nw = (nt + 31) >> 5;
+    int lane = tid & 31, wid = tid >> 5;
+    float m = mean[r], rs = rstd[r];
+    int c = r % C;
+    float ww = 1.0f;
+    if (has_affine) ww = w[c];
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int i = tid; i < S; i += nt) {
+        float gg = gr[i];
+        float xh = (xr[i] - m) * rs;
+        s1 += gg;
+        s2 += gg * xh;
+    }
+    s1 = r233_warp_sum2(s1);
+    s2 = r233_warp_sum2(s2);
+    __syncthreads();
+    if (lane == 0) { sh[wid] = s1; sh[32 + wid] = s2; }
+    __syncthreads();
+    if (tid == 0) {
+        float t1 = 0.0f, t2 = 0.0f;
+        for (int i = 0; i < nw; ++i) { t1 += sh[i]; t2 += sh[32 + i]; }
+        sh[0] = t1 / (float)S;
+        sh[1] = t2 / (float)S;
+        dw_row[r] = t2;
+        db_row[r] = t1;
+    }
+    __syncthreads();
+    float mg = sh[0], mgx = sh[1];
+    float scale = ww * rs;
+    for (int i = tid; i < S; i += nt) {
+        float gg = gr[i];
+        float xh = (xr[i] - m) * rs;
+        dxr[i] = scale * (gg - mg - xh * mgx);
+    }
+}
+
+extern "C" __global__ void r233_instancenorm_affine_bwd(
+    const float* __restrict__ dw_row, const float* __restrict__ db_row,
+    float* __restrict__ dw, float* __restrict__ db, int N, int C) {
+    int c = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float a = 0.0f, bsum = 0.0f;
+    for (int n = 0; n < N; ++n) {
+        int r = n * C + c;
+        a += dw_row[r];
+        bsum += db_row[r];
+    }
+    dw[c] = a;
+    db[c] = bsum;
+}
+"""
+
 _GROUP_SOURCES = {}
 
 
@@ -843,6 +1041,8 @@ def _init_groups():
     _GROUP_SOURCES["ewise"] = (_generate_ewise_source(), b"tgai_r233_ewise.cu")
     _GROUP_SOURCES["pool"] = (_POOL_SOURCE, b"tgai_r233_pool.cu")
     _GROUP_SOURCES["reduce"] = (_REDUCE_SOURCE, b"tgai_r233_reduce.cu")
+    _GROUP_SOURCES["conv"] = (_CONV_SOURCE, b"tgai_r233_conv.cu")
+    _GROUP_SOURCES["norm"] = (_NORM_SOURCE, b"tgai_r233_norm.cu")
 
 
 class NativeKernels:
@@ -1366,5 +1566,152 @@ def extreme(x, dim=None, keepdim=False, is_max=True):
                       [rt._ptr(gflat), rt._ptr(idxb), rt._ptr(dx),
                        _c_int(outer), _c_int(R), _c_int(inner)])
             _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def conv2d(x, weight, bias=None, stride=(1, 1), padding=(0, 0), dilation=(1, 1)):
+    """原生 conv2d（groups=1）：im2col 设备内核 + cuBLAS matmul + col2im 反向。
+
+    x: CUDA [N,C,H,W]；weight: CUDA [Cout,C,kh,kw]；返回 Tensor 或 None（回退旧 gather 路径）。
+    autograd：
+      * 对 weight/bias：cols_t @ w2 走 ORV matmul 现有反向（cuBLAS）自动求导；
+      * 对 x：cols_t 是一个带自定义 `_backward` 的 Tensor，收到 dcols 后跑原生
+        `r233_col2im2d_bwd` 得到 dx 并 `_acc` 回 x。
+    """
+    x = _as_tensor(x)
+    w = _as_tensor(weight)
+    if not (_is_cuda(x) and _is_cuda(w)) or not native_ready():
+        return None
+    if len(tuple(x.shape)) != 4 or len(tuple(w.shape)) != 4:
+        return None
+    N, C, H, W = (int(s) for s in x.shape)
+    Cout, Cg, kh, kw = (int(s) for s in w.shape)
+    if Cg != C or Cout <= 0 or kh <= 0 or kw <= 0:
+        return None
+    sh, sw = (int(stride[0]), int(stride[1])) if isinstance(stride, (tuple, list)) else (int(stride), int(stride))
+    ph, pw = (int(padding[0]), int(padding[1])) if isinstance(padding, (tuple, list)) else (int(padding), int(padding))
+    dh, dw = (int(dilation[0]), int(dilation[1])) if isinstance(dilation, (tuple, list)) else (int(dilation), int(dilation))
+    if sh <= 0 or sw <= 0 or dh <= 0 or dw <= 0:
+        return None
+    oh = (H + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    ow = (W + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    if oh <= 0 or ow <= 0:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    K = C * kh * kw
+    P = N * oh * ow
+    if P <= 0 or K <= 0:
+        return None
+    cols = rt.empty((P, K), dtype=np.float32)
+    geom = [_c_int(N), _c_int(C), _c_int(H), _c_int(W), _c_int(oh), _c_int(ow),
+            _c_int(kh), _c_int(kw), _c_int(sh), _c_int(sw), _c_int(ph), _c_int(pw),
+            _c_int(dh), _c_int(dw)]
+    total = P * K
+    if not nk.launch("conv", _PREFIX + "im2col2d_fwd",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(x._gpu), rt._ptr(cols)] + geom):
+        return None
+    need_x = bool(x.requires_grad)
+    cols_t = Tensor._from_gpu(cols, requires_grad=need_x, _parents=(x,) if need_x else ())
+    if need_x:
+        def bw_cols(g, grads):
+            dx = rt.empty((N, C, H, W), dtype=np.float32)
+            tin = N * C * H * W
+            nk.launch("conv", _PREFIX + "col2im2d_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(dx)] + geom)
+            _acc(grads, x, dx)
+        cols_t._backward = bw_cols
+    w2 = w.reshape(Cout, K).transpose(1, 0)          # [K, Cout]（autograd 链保留）
+    y = (cols_t @ w2).reshape(N, oh, ow, Cout).permute(0, 3, 1, 2)
+    if bias is not None:
+        y = y + _as_tensor(bias).reshape(1, Cout, 1, 1)
+    return y
+
+
+def instance_norm(input, weight=None, bias=None, eps=1e-5):
+    """原生 instance_norm（训练统计：每个 (N,C) 平面独立归一化；可选 affine）。
+
+    返回 Tensor 或 None（非 CUDA/原生不可用/权重形状不符时回退 group_norm 组合路径）。
+    autograd：自定义 backward 一次给出 dx（行内两遍统计），并给出 dγ/dβ（按行统计后按通道汇总）。
+    """
+    x = _as_tensor(input)
+    if not _is_cuda(x) or not native_ready():
+        return None
+    shape = tuple(int(s) for s in x.shape)
+    if len(shape) < 2:
+        return None
+    N, C = shape[0], shape[1]
+    S = 1
+    for s in shape[2:]:
+        S *= s
+    if N <= 0 or C <= 0 or S <= 0:
+        return None
+    if getattr(x._gpu, "dtype", None) != np.float32:
+        return None
+    wt = bt = None
+    if weight is not None:
+        wt = _as_tensor(weight)
+        if (not _is_cuda(wt)) or tuple(int(s) for s in wt.shape) != (C,) or \
+                getattr(wt._gpu, "dtype", None) != np.float32:
+            return None
+    if bias is not None:
+        bt = _as_tensor(bias)
+        if (not _is_cuda(bt)) or tuple(int(s) for s in bt.shape) != (C,) or \
+                getattr(bt._gpu, "dtype", None) != np.float32:
+            return None
+    _init_groups()
+    rt, nk = _get_nk()
+    rows = N * C
+    xb = x._gpu
+    out = rt.empty(shape, dtype=np.float32)
+    mean = rt.empty((rows,), dtype=np.float32)
+    rstd = rt.empty((rows,), dtype=np.float32)
+    has_affine = 1 if (wt is not None or bt is not None) else 0
+    wbuf = wt._gpu if wt is not None else rt.h2d(np.ones(C, np.float32))
+    bbuf = bt._gpu if bt is not None else rt.h2d(np.zeros(C, np.float32))
+    grid = (rows, 1, 1)
+    if not nk.launch("norm", _PREFIX + "instancenorm_fwd", grid, (256, 1, 1),
+                     [rt._ptr(xb), rt._ptr(out), rt._ptr(mean), rt._ptr(rstd),
+                      rt._ptr(wbuf), rt._ptr(bbuf),
+                      _c_int(rows), _c_int(S), _c_int(C), _c_float(float(eps)),
+                      _c_int(has_affine)]):
+        return None
+    need = bool(x.requires_grad or
+                (wt is not None and wt.requires_grad) or
+                (bt is not None and bt.requires_grad))
+    parents = []
+    if x.requires_grad:
+        parents.append(x)
+    if wt is not None and wt.requires_grad:
+        parents.append(wt)
+    if bt is not None and bt.requires_grad:
+        parents.append(bt)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=tuple(parents) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty(shape, dtype=np.float32)
+            dw_row = rt.empty((rows,), dtype=np.float32)
+            db_row = rt.empty((rows,), dtype=np.float32)
+            nk.launch("norm", _PREFIX + "instancenorm_bwd", grid, (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(xb), rt._ptr(mean), rt._ptr(rstd), rt._ptr(wbuf),
+                       rt._ptr(dx), rt._ptr(dw_row), rt._ptr(db_row),
+                       _c_int(rows), _c_int(S), _c_int(C), _c_int(has_affine)])
+            if x.requires_grad:
+                _acc(grads, x, dx)
+            if has_affine and (wt is not None and wt.requires_grad or
+                               bt is not None and bt.requires_grad):
+                dw = rt.empty((C,), dtype=np.float32)
+                db = rt.empty((C,), dtype=np.float32)
+                nk.launch("norm", _PREFIX + "instancenorm_affine_bwd",
+                          (max(1, (C + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(dw_row), rt._ptr(db_row), rt._ptr(dw), rt._ptr(db),
+                           _c_int(N), _c_int(C)])
+                if wt is not None and wt.requires_grad:
+                    _acc(grads, wt, dw)
+                if bt is not None and bt.requires_grad:
+                    _acc(grads, bt, db)
         out_t._backward = bw
     return out_t

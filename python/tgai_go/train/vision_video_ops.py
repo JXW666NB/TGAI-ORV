@@ -687,6 +687,12 @@ def instance_norm(input, running_mean=None, running_var=None, weight=None, bias=
         raise ValueError("instance_norm 需要至少 [N,C,...]，收到 shape=%s" % (shape,))
     C = shape[1]
     if use_input_stats:
+        if getattr(x, "device", "cpu") == "cuda":
+            # R234: 原生 instance_norm 内核（任意空间维展平；fwd/bwd 一次完成）
+            from .native_kernels import instance_norm as _native_in
+            _res = _native_in(x, weight, bias, eps=eps)
+            if _res is not None:
+                return _res
         from .norms import group_norm
         return group_norm(x, C, weight=weight, bias=bias, eps=eps)
     if running_mean is None or running_var is None:

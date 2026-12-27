@@ -136,6 +136,11 @@ def _conv2d_cuda_single(x, w, bias, stride, padding, dilation):
     代价：多一份补丁矩阵（N*OH*OW*C*kh*kw），gather 逐元素，**大 kernel / 大 batch 明显慢于
     cuDNN**；索引在主机侧用 Python 循环构造。这是"可用且可验证"的实现，不是最优实现。
     """
+    # R234: 原生 im2col/col2im 内核 + cuBLAS matmul（替代 gather_flat + 主机索引）；不可用时回退旧路径
+    from .native_kernels import conv2d as _native_conv2d
+    _res = _native_conv2d(x, w, bias, stride=stride, padding=padding, dilation=dilation)
+    if _res is not None:
+        return _res
     import tgai_go.train as _T
     from .indexing import gather_flat
 
