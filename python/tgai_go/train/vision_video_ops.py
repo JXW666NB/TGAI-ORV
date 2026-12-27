@@ -52,7 +52,16 @@ def _check_dilation(dilation, ndim, name):
 # ─────────────────────── 3D 池化（gather_flat 计划） ───────────────────────
 
 
+_POOL3D_PLAN_CACHE = {}
+
+
 def _pool_plan_3d(N, C, D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, ceil_mode=False):
+    key = (int(N), int(C), int(D), int(H), int(W), int(kd), int(kh), int(kw),
+           int(sd), int(sh), int(sw), int(pd), int(ph), int(pw), bool(ceil_mode))
+    hit = _POOL3D_PLAN_CACHE.get(key)
+    if hit is not None:
+        return hit
+
     def out_size(n, k, s, p):
         if ceil_mode:
             o = -((-(n + 2 * p - k)) // s) + 1
@@ -66,39 +75,39 @@ def _pool_plan_3d(N, C, D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, ceil_mode=F
     if od <= 0 or oh <= 0 or ow <= 0:
         raise ValueError("pool3d 输出尺寸非正（D=%d H=%d W=%d k=%d,%d,%d s=%d,%d,%d p=%d,%d,%d → %d,%d,%d）"
                          % (D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, od, oh, ow))
-    k = kd * kh * kw
-    P = N * C * od * oh * ow
-    total = P * k
-    idx = np.zeros(total, dtype=np.int64)
-    valid = np.zeros(total, dtype=bool)
-    inpad = np.zeros(total, dtype=bool)
-    t = 0
-    for n in range(N):
-        for c in range(C):
-            base = (n * C + c) * (D * H * W)
-            for i in range(od):
-                id0 = i * sd - pd
-                for j in range(oh):
-                    ih0 = j * sh - ph
-                    for l in range(ow):
-                        iw0 = l * sw - pw
-                        for a in range(kd):
-                            idp = id0 + a
-                            okd = 0 <= idp < D
-                            inpd = -pd <= idp < D + pd
-                            for b in range(kh):
-                                ihp = ih0 + b
-                                okh = okd and 0 <= ihp < H
-                                inph = inpd and -ph <= ihp < H + ph
-                                for cc in range(kw):
-                                    iwp = iw0 + cc
-                                    if okh and 0 <= iwp < W:
-                                        idx[t] = base + (idp * H + ihp) * W + iwp
-                                        valid[t] = True
-                                    if inph and -pw <= iwp < W + pw:
-                                        inpad[t] = True
-                                    t += 1
-    return od, oh, ow, idx, valid, inpad
+    # R230 向量化（numpy 广播）+ 计划缓存：原纯 Python 七重循环在大视频张量上不可用
+    shp = (N, C, od, oh, ow, kd, kh, kw)
+    n0 = np.arange(N, dtype=np.int64)[:, None, None, None, None, None, None, None]
+    c0 = np.arange(C, dtype=np.int64)[None, :, None, None, None, None, None, None]
+    o0 = np.arange(od, dtype=np.int64)[None, None, :, None, None, None, None, None]
+    o1 = np.arange(oh, dtype=np.int64)[None, None, None, :, None, None, None, None]
+    o2 = np.arange(ow, dtype=np.int64)[None, None, None, None, :, None, None, None]
+    a = np.arange(kd, dtype=np.int64)[None, None, None, None, None, :, None, None]
+    b = np.arange(kh, dtype=np.int64)[None, None, None, None, None, None, :, None]
+    cc = np.arange(kw, dtype=np.int64)[None, None, None, None, None, None, None, :]
+    idp = o0 * sd - pd + a
+    ihp = o1 * sh - ph + b
+    iwp = o2 * sw - pw + cc
+    okd = (idp >= 0) & (idp < D)
+    okh = (ihp >= 0) & (ihp < H)
+    okw = (iwp >= 0) & (iwp < W)
+    valid = okd & okh & okw
+    inpd = (idp >= -pd) & (idp < D + pd)
+    inph = (ihp >= -ph) & (ihp < H + ph)
+    inpw = (iwp >= -pw) & (iwp < W + pw)
+    inpad = inpd & inph & inpw
+    idc = np.clip(idp, 0, max(D - 1, 0))
+    ihc = np.clip(ihp, 0, max(H - 1, 0))
+    iwc = np.clip(iwp, 0, max(W - 1, 0))
+    base = (n0 * C + c0) * (D * H * W)
+    idx = np.broadcast_to(base + (idc * H + ihc) * W + iwc, shp).reshape(-1).astype(np.int64)
+    valid = np.broadcast_to(valid, shp).reshape(-1)
+    inpad = np.broadcast_to(inpad, shp).reshape(-1)
+    res = (od, oh, ow, idx, valid, inpad)
+    if len(_POOL3D_PLAN_CACHE) >= 16:
+        _POOL3D_PLAN_CACHE.clear()
+    _POOL3D_PLAN_CACHE[key] = res
+    return res
 
 
 def _pool3d(x, kernel, stride, padding, mode, count_include_pad=True,
@@ -110,9 +119,27 @@ def _pool3d(x, kernel, stride, padding, mode, count_include_pad=True,
     kd, kh, kw = _triple(kernel, "kernel_size")
     sd, sh, sw = _triple(stride if stride is not None else kernel, "stride")
     pd, ph, pw = _triple(padding, "padding")
+
+    def _osz(n, k, s, p):
+        if ceil_mode:
+            o = -((-(n + 2 * p - k)) // s) + 1
+            if o > 1 and (o - 1) * s >= n + p:
+                o -= 1
+            return o
+        return (n + 2 * p - k) // s + 1
+
+    od, oh, ow = _osz(D, kd, sd, pd), _osz(H, kh, sh, ph), _osz(W, kw, sw, pw)
+    if od <= 0 or oh <= 0 or ow <= 0:
+        raise ValueError("pool3d 输出尺寸非正（D=%d H=%d W=%d k=%d,%d,%d s=%d,%d,%d p=%d,%d,%d → %d,%d,%d）"
+                         % (D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, od, oh, ow))
+    k = kd * kh * kw
+    if mode == "avg" and k <= 64:
+        # R230: 切片+stack+sum 快路径（3×3×3=27 个切片，原生内核；比 884k 大 gather 快）
+        return _avg_pool3d_slices(x, N, C, D, H, W, kd, kh, kw, sd, sh, sw,
+                                  pd, ph, pw, od, oh, ow,
+                                  count_include_pad, divisor_override)
     od, oh, ow, idx, valid, inpad = _pool_plan_3d(
         N, C, D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, ceil_mode=ceil_mode)
-    k = kd * kh * kw
     P = N * C * od * oh * ow
     from .indexing import gather_flat
     if mode == "avg":
@@ -135,6 +162,61 @@ def _pool3d(x, kernel, stride, padding, mode, count_include_pad=True,
     else:
         raise ValueError("未知池化模式 %r" % (mode,))
     return y.reshape(N, C, od, oh, ow)
+
+
+def _avg_pool3d_slices(x, N, C, D, H, W, kd, kh, kw, sd, sh, sw,
+                       pd, ph, pw, od, oh, ow, count_include_pad=True,
+                       divisor_override=None):
+    from . import cat as _cat, stack as _stack, zeros as _zeros
+    pb = max(0, (oh - 1) * sh + kh - (H + ph))
+    pr = max(0, (ow - 1) * sw + kw - (W + pw))
+    pbd = max(0, (od - 1) * sd + kd - (D + pd))
+    xp = x
+    if pw or pr:
+        parts = []
+        if pw:
+            parts.append(_zeros(N, C, D, H, pw, device=x.device))
+        parts.append(xp)
+        if pr:
+            parts.append(_zeros(N, C, D, H, pr, device=x.device))
+        xp = parts[0] if len(parts) == 1 else _cat(parts, dim=4)
+    if ph or pb:
+        parts = []
+        if ph:
+            parts.append(_zeros(N, C, D, ph, int(xp.shape[4]), device=x.device))
+        parts.append(xp)
+        if pb:
+            parts.append(_zeros(N, C, D, pb, int(xp.shape[4]), device=x.device))
+        xp = parts[0] if len(parts) == 1 else _cat(parts, dim=3)
+    if pd or pbd:
+        parts = []
+        if pd:
+            parts.append(_zeros(N, C, pd, int(xp.shape[3]), int(xp.shape[4]), device=x.device))
+        parts.append(xp)
+        if pbd:
+            parts.append(_zeros(N, C, pbd, int(xp.shape[3]), int(xp.shape[4]), device=x.device))
+        xp = parts[0] if len(parts) == 1 else _cat(parts, dim=2)
+    slices = []
+    for a in range(kd):
+        for b in range(kh):
+            for c in range(kw):
+                slices.append(xp[:, :, a:a + od * sd:sd, b:b + oh * sh:sh, c:c + ow * sw:sw])
+    st = _stack(slices, dim=5)                       # [N,C,od,oh,ow,kd*kh*kw]
+    s = st.sum(axis=5)
+    if divisor_override is not None:
+        return s / _like_local(np.float32(divisor_override), x)
+
+    def _cnt(n, out, k, s_, p_):
+        pos = np.arange(out, dtype=np.int64)[:, None] * s_ - p_ + np.arange(k, dtype=np.int64)[None, :]
+        if count_include_pad:
+            return (((pos >= -p_) & (pos < n + p_)).sum(axis=1)).astype(np.float32)
+        return (((pos >= 0) & (pos < n)).sum(axis=1)).astype(np.float32)
+    cd = _cnt(D, od, kd, sd, pd)
+    ch = _cnt(H, oh, kh, sh, ph)
+    cw = _cnt(W, ow, kw, sw, pw)
+    div = np.maximum(cd[:, None, None] * ch[None, :, None] * cw[None, None, :], 1.0)
+    div = div.reshape(1, 1, od, oh, ow)
+    return s / _like_local(div, x)
 
 
 def _like_local(arr, x):
@@ -225,6 +307,84 @@ class AvgPool3d(nn.Module):
 # ─────────────────────── adaptive_avg_pool1d / 3d ───────────────────────
 
 
+_ADAPTIVE_PLAN_CACHE = {}
+
+
+def _adaptive_avg_pool_gather(x, out_shape):
+    """gather 版 adaptive_avg_pool（任意 1D/2D/3D）：窗口索引/权重按 shape 缓存。
+
+    旧实现逐输出位置 narrow+mean：输出 28×28 要 ~800 次算子调用（area/interpolate 270 ms）。
+    这里把每个输出窗口展平成 K=max窗口元素数 的 gather 列表（越界补 index=0/权重 0），
+    一次 gather_flat + 一次乘权重 + 一次 sum 得到结果（R230；CUDA 上快 1–2 个数量级）。
+    """
+    from .indexing import gather_flat
+    x = _as_tensor(x)
+    shp = tuple(int(s) for s in x.shape)
+    if len(shp) < 3:
+        raise ValueError("adaptive_avg_pool 需要 [N,C,*spatial]，收到 shape=%s" % (shp,))
+    nd = len(shp) - 2
+    in_shape = shp[2:]
+    out_shape = tuple(int(o) for o in out_shape)
+    if len(out_shape) != nd:
+        raise ValueError("adaptive_avg_pool: out_shape %r 与 spatial 维数 %d 不符" % (out_shape, nd))
+    if any(o <= 0 for o in out_shape):
+        raise ValueError("adaptive_avg_pool: 输出尺寸必须为正，收到 %r" % (out_shape,))
+    N, C = shp[0], shp[1]
+    key = (N, C, in_shape, out_shape)
+    hit = _ADAPTIVE_PLAN_CACHE.get(key)
+    if hit is None:
+        starts = []
+        lens = []
+        for i, o in zip(in_shape, out_shape):
+            st = (np.arange(o, dtype=np.int64) * i) // o
+            en = -((-(np.arange(1, o + 1, dtype=np.int64) * i)) // o)
+            starts.append(st)
+            lens.append(en - st)
+        kmax = [int(l.max()) for l in lens]
+        K = 1
+        for k in kmax:
+            K *= k
+        P = 1
+        for o in out_shape:
+            P *= o
+        plane = 1
+        for s in in_shape:
+            plane *= int(s)
+        sins = []
+        acc = 1
+        for s in reversed(in_shape):
+            sins.append(acc)
+            acc *= int(s)
+        sins = list(reversed(sins))
+        idx_sp = np.zeros((P, K), dtype=np.int64)
+        w_np = np.zeros((P, K), dtype=np.float32)
+        for p, opos in enumerate(np.ndindex(*out_shape)):
+            lens_tuple = tuple(int(lens[d][opos[d]]) for d in range(nd))
+            cnt = 1
+            for L in lens_tuple:
+                cnt *= L
+            kk = 0
+            for kpos in np.ndindex(*lens_tuple):
+                flat = 0
+                for d in range(nd):
+                    flat += (int(starts[d][opos[d]]) + kpos[d]) * sins[d]
+                idx_sp[p, kk] = flat
+                w_np[p, kk] = 1.0 / float(cnt)
+                kk += 1
+        nc = N * C
+        base = (np.arange(nc, dtype=np.int64) * plane)[:, None, None]
+        idx_full = (base + idx_sp[None, :, :]).reshape(-1)
+        hit = (idx_full, w_np.astype(np.float32), out_shape, P, K, nc)
+        if len(_ADAPTIVE_PLAN_CACHE) >= 12:
+            _ADAPTIVE_PLAN_CACHE.clear()
+        _ADAPTIVE_PLAN_CACHE[key] = hit
+    idx_full, w_np, oshape, P, K, nc = hit
+    win = gather_flat(x.reshape(-1), idx_full)
+    wt = _like_local(w_np, x).reshape(1, P, K)
+    y = (win.reshape(nc, P, K) * wt).sum(axis=-1)   # [nc, P]
+    return y.reshape(*(shp[:2] + oshape))
+
+
 def adaptive_avg_pool1d(input, output_size):
     """F.adaptive_avg_pool1d（[N,C,L] → [N,C,Lout]；out = [floor(i*L/o), ceil((i+1)*L/o))）。"""
     x = _as_tensor(input)
@@ -240,13 +400,7 @@ def adaptive_avg_pool1d(input, output_size):
     O = L if osz is None else int(osz)
     if O <= 0:
         raise ValueError("adaptive_avg_pool1d: 输出长度必须 > 0，收到 %r" % (output_size,))
-    from . import cat as _cat, narrow as _narrow
-    parts = []
-    for i in range(O):
-        s = (i * L) // O
-        e = -((-(i + 1) * L) // O)
-        parts.append(_narrow(x, 2, s, e - s).mean(axis=2, keepdims=True))
-    return _cat(parts, dim=2)
+    return _adaptive_avg_pool_gather(x, (O,))
 
 
 def adaptive_avg_pool3d(input, output_size):
@@ -266,29 +420,7 @@ def adaptive_avg_pool3d(input, output_size):
     ow = W if ow is None else int(ow)
     if od <= 0 or oh <= 0 or ow <= 0:
         raise ValueError("adaptive_avg_pool3d: 输出尺寸必须为正，收到 %r" % (output_size,))
-    from . import cat as _cat, narrow as _narrow
-    d_blocks = []
-    for i in range(od):
-        d0 = (i * D) // od
-        d1 = -((-(i + 1) * D) // od)
-        di = _narrow(x, 2, d0, d1 - d0)
-        h_blocks = []
-        for j in range(oh):
-            h0 = (j * H) // oh
-            h1 = -((-(j + 1) * H) // oh)
-            hi = _narrow(di, 3, h0, h1 - h0)
-            w_cells = []
-            for k in range(ow):
-                w0 = (k * W) // ow
-                w1 = -((-(k + 1) * W) // ow)
-                cell = _narrow(hi, 4, w0, w1 - w0)
-                # mean 只支持单轴 → 依次沿 W/H/D 归约
-                w_cells.append(cell.mean(axis=4, keepdims=True)
-                               .mean(axis=3, keepdims=True)
-                               .mean(axis=2, keepdims=True))
-            h_blocks.append(_cat(w_cells, dim=4))
-        d_blocks.append(_cat(h_blocks, dim=3))
-    return _cat(d_blocks, dim=2)
+    return _adaptive_avg_pool_gather(x, (od, oh, ow))
 
 
 # ─────────────────────── instance_norm ───────────────────────
@@ -373,28 +505,126 @@ class InstanceNorm3d(_InstanceNorm):
 # ─────────────────────── conv_transpose1d ───────────────────────
 
 
+_CT1D_PLAN_CACHE = {}
+
+
+def _ct1d_plan(N, Cin_g, L, K, s, p, op, d):
+    """conv_transpose1d 的移位计划（R230 快路径）。
+
+    输出位置 t = i*s - p + k*d。按 t mod s 分成 s 个余数类，每个余数类里
+    每个 kernel tap k 只是把 xk = x^T @ w[:,:,k] 平移 shift = (k*d-p-r)//s 位后相加。
+    返回 (Lout, Jr_max, residues)，residues[r] = (r, Jr, terms)，
+    terms 元素为 (k, src_lo, src_hi, dst_lo, dst_hi)。
+    """
+    key = (int(N), int(Cin_g), int(L), int(K), int(s), int(p), int(op), int(d))
+    hit = _CT1D_PLAN_CACHE.get(key)
+    if hit is not None:
+        return hit
+    Lout = (L - 1) * s - 2 * p + d * (K - 1) + op + 1
+    if Lout <= 0:
+        raise ValueError("conv_transpose1d 输出尺寸非正（Lout=%d）" % Lout)
+    Jr_max = (Lout + s - 1) // s
+    residues = []
+    for r in range(s):
+        Jr = (Lout - 1 - r) // s + 1 if r < Lout else 0
+        terms = []
+        for k in range(K):
+            off = k * d - p
+            if off % s != r:
+                continue
+            shift = (off - r) // s
+            lo = max(0, shift)
+            hi = min(Jr, L + shift)
+            if hi <= lo:
+                continue
+            terms.append((k, lo - shift, hi - shift, lo, hi))
+        residues.append((r, Jr, terms))
+    hit = (Lout, Jr_max, residues)
+    if len(_CT1D_PLAN_CACHE) >= 32:
+        _CT1D_PLAN_CACHE.clear()
+    _CT1D_PLAN_CACHE[key] = hit
+    return hit
+
+
+def _ct1d_zeros_like_rows(x, n):
+    from . import zeros as _zeros
+    return _zeros(*tuple(int(v) for v in x.shape[:-2]), n, int(x.shape[-1]),
+                  device=x.device)
+
+
 def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_padding=0,
                      groups=1, dilation=1):
-    """F.conv_transpose1d（[N,Cin,L]，weight [Cin,Cout/g,k]）—— 经 conv_transpose2d 实现。"""
+    """F.conv_transpose1d（[N,Cin,L]，weight [Cin,Cout/g,k]）。
+
+    R230 快路径：按 stride 余数类分解，每个 kernel tap 一次 matmul（x^T @ w_k），
+    再对移位后的切片求和（+ 按余数类交错 stack/reshape）。相比旧版（逐通道/逐 tap
+    调 conv_transpose2d 的 gather+cat，CUDA [2,64,1600] fwd+bwd 103 ms）快 ~50×，
+    且前向/反向都走 ORV 原生可微算子（CPU/CUDA 共用，自动求导）。
+    """
     x = _as_tensor(input)
     w = _as_tensor(weight)
     if len(tuple(x.shape)) != 3 or len(tuple(w.shape)) != 3:
         raise ValueError("conv_transpose1d 期望 x=[N,Cin,L]、weight=[Cin,Cout/g,k]，收到 %s / %s"
                          % (tuple(x.shape), tuple(w.shape)))
-    from .conv import conv_transpose2d
+    from . import cat as _cat, stack as _stack, narrow as _narrow, zeros as _zeros
     N, Cin, L = (int(s) for s in x.shape)
     Cin_w, Cout_g, K = (int(s) for s in w.shape)
     st = _single(stride, "stride")
     pd = _single(padding, "padding")
     op = _single(output_padding, "output_padding")
     di = _single(dilation, "dilation")
-    x2 = x.reshape(N, Cin, 1, L)
-    w2 = w.reshape(Cin_w, Cout_g, 1, K)
-    b2 = None if bias is None else _as_tensor(bias).reshape(1, -1, 1, 1)
-    y = conv_transpose2d(x2, w2, bias=b2, stride=(1, st), padding=(0, pd),
-                         output_padding=(0, op), groups=int(groups), dilation=(1, di))
-    Cout = int(y.shape[1])
-    return y.reshape(N, Cout, int(y.shape[3]))
+    g = int(groups)
+    if g <= 0 or Cin % g or Cin_w != Cin or Cout_g <= 0:
+        raise ValueError("conv_transpose1d: groups=%d 与 Cin=%d / weight.Cin=%d 不匹配"
+                         % (g, Cin, Cin_w))
+    if st <= 0 or di <= 0:
+        raise ValueError("conv_transpose1d: stride/dilation 必须为正（收到 %d/%d）" % (st, di))
+    if op < 0 or op >= max(st, di):
+        raise ValueError("conv_transpose1d: output_padding 必须满足 0<=op<max(stride,dilation)"
+                         "（收到 %d, stride=%d, dilation=%d）" % (op, st, di))
+    Cout = Cout_g * g
+    Cin_g = Cin // g
+    Lout, Jr_max, residues = _ct1d_plan(N, Cin_g, L, K, st, pd, op, di)
+    outs = []
+    for gi in range(g):
+        xg = x[:, gi * Cin_g:(gi + 1) * Cin_g, :]        # [N, Cin_g, L]
+        wg = w[gi * Cin_g:(gi + 1) * Cin_g, :, :]        # [Cin_g, Cg_out, K]
+        xg_t = xg.permute(0, 2, 1).reshape(N * L, Cin_g)
+        xks = [(xg_t @ wg[:, :, k]).reshape(N, L, Cout_g) for k in range(K)]
+        res_blocks = []
+        for r, Jr, terms in residues:
+            if Jr == 0:
+                res_blocks.append(_zeros(N, Jr_max, Cout_g, device=x.device))
+                continue
+            acc = None
+            for (k, src_lo, src_hi, lo, hi) in terms:
+                xk = xks[k]
+                parts = []
+                if lo > 0:
+                    parts.append(_ct1d_zeros_like_rows(xk, lo))
+                parts.append(xk[:, src_lo:src_hi, :])
+                if hi < Jr:
+                    parts.append(_ct1d_zeros_like_rows(xk, Jr - hi))
+                term = parts[0] if len(parts) == 1 else _cat(parts, dim=1)
+                acc = term if acc is None else acc + term
+            if acc is None:
+                acc = _zeros(N, Jr, Cout_g, device=x.device)
+            if Jr < Jr_max:
+                acc = _cat([acc, _zeros(N, Jr_max - Jr, Cout_g, device=x.device)], dim=1)
+            res_blocks.append(acc)
+        if st == 1:
+            y = res_blocks[0]
+        else:
+            stk = _stack(res_blocks, dim=2)                # [N, Jr_max, s, Cg_out]
+            y = stk.reshape(N, Jr_max * st, Cout_g)
+            if Jr_max * st != Lout:
+                y = _narrow(y, 1, 0, Lout)
+        outs.append(y)
+    out = outs[0] if g == 1 else _cat(outs, dim=2)       # [N, Lout, Cout]
+    out = out.permute(0, 2, 1)                           # [N, Cout, Lout]
+    if bias is not None:
+        out = out + _as_tensor(bias).reshape(1, Cout, 1)
+    return out
 
 
 class ConvTranspose1d(nn.Module):

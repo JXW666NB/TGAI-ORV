@@ -26,20 +26,19 @@ def hardsigmoid(input):
     """F.hardsigmoid: -3<x<3 → x/6+0.5；x<=-3 → 0；x>=3 → 1。
 
     边界点（x=±3）的梯度按 torch：**0**（torch 的 hardsigmoid 反向只在严格内部给 1/6）。
-    用 where 分层实现（而不是 clamp），这样边界梯度与 torch 一致。
+    R230：改为 relu6(x+3)/6 —— 原生激活内核（CUDA 快 ~50×），relu6 在 0/6 边界梯度=0，
+    值与边界梯度都和 torch 2.13 一致（R226 的 where 版要比较→D2H→h2d，1M 元素 21 ms）。
     """
+    from . import relu6 as _relu6
     x = _as_tensor(input)
-    from . import where as _where, zeros_like as _zeros_like
-    inner = x * (1.0 / 6.0) + 0.5
-    z = _zeros_like(x)
-    return _where((x > -3.0) & (x < 3.0), inner,
-                  _where(x <= -3.0, z, z + 1.0))
+    return _relu6(x + 3.0) * (1.0 / 6.0)
 
 
 def hardswish(input):
-    """F.hardswish: x * hardsigmoid(x)（边界梯度同 torch：x=±3 → 0 / 1）。"""
+    """F.hardswish: x * relu6(x+3) / 6（边界梯度同 torch 2.13：x=-3→0, x=+3→1）。"""
     x = _as_tensor(input)
-    return x * hardsigmoid(x)
+    from . import relu6 as _relu6
+    return x * (_relu6(x + 3.0) * (1.0 / 6.0))
 
 
 def softsign(input):
@@ -191,8 +190,60 @@ def replication_pad2d(input, padding):
 
 
 def _pad(x, padding, mode):
-    from . import pad as _pad_fn
-    return _pad_fn(x, padding, mode=mode)
+    """reflect / replicate 的快速实现（R230）：用 slice+flip/cat 沿各维拼接，
+    避免 T.pad 的 gather_flat 大索引（CUDA 上 35× 慢 → ~2-3×）。语义对齐 torch。
+    """
+    from . import (cat as _cat, flip as _flip)
+    x = _as_tensor(x)
+    nd = x.ndim
+    p = [int(v) for v in padding]
+    if len(p) % 2:
+        raise ValueError("pad 长度必须为偶数（每维 left,right），收到 %r" % (padding,))
+    k = len(p) // 2
+    if k > nd:
+        raise ValueError("pad 长度 %d 超过输入维度 %d 的两倍上限" % (len(p), nd))
+    by_dim = {nd - 1 - i: (p[2 * i], p[2 * i + 1]) for i in range(k)}
+    for dim, (l, r) in by_dim.items():
+        n = int(x.shape[dim])
+        if l == 0 and r == 0:
+            continue
+        if l < 0 or r < 0:
+            raise NotImplementedError("%s 模式暂不支持负 padding；收到 %r" % (mode, padding))
+        if mode == "reflect":
+            if l >= n or r >= n:
+                raise ValueError("reflect padding 必须小于对应输入维度（dim=%d n=%d pad=%r）"
+                                 % (dim, n, (l, r)))
+            parts = []
+            if l:
+                sl = [slice(None)] * x.ndim
+                sl[dim] = slice(1, l + 1)
+                parts.append(_flip(x[tuple(sl)], dims=(dim,)))
+            parts.append(x)
+            if r:
+                sl = [slice(None)] * x.ndim
+                sl[dim] = slice(n - r - 1, n - 1)
+                parts.append(_flip(x[tuple(sl)], dims=(dim,)))
+            if len(parts) > 1:
+                x = _cat(parts, dim=dim)
+        elif mode == "replicate":
+            parts = []
+            if l:
+                sl = [slice(None)] * x.ndim
+                sl[dim] = slice(0, 1)
+                edge = x[tuple(sl)]
+                parts.extend([edge] * l)
+            parts.append(x)
+            if r:
+                sl = [slice(None)] * x.ndim
+                sl[dim] = slice(n - 1, n)
+                edge = x[tuple(sl)]
+                parts.extend([edge] * r)
+            if len(parts) > 1:
+                x = _cat(parts, dim=dim)
+        else:
+            from . import pad as _pad_fn
+            return _pad_fn(x, padding, mode=mode)
+    return x
 
 
 def adaptive_avg_pool2d(input, output_size):
@@ -209,18 +260,7 @@ def adaptive_avg_pool2d(input, output_size):
     ow = W if ow is None else int(ow)
     if oh <= 0 or ow <= 0:
         raise ValueError("adaptive_avg_pool2d: 输出尺寸必须为正，收到 %r" % (output_size,))
-    from . import cat as _cat, narrow as _narrow
-    row_blocks = []
-    for i in range(oh):
-        h0 = (i * H) // oh
-        h1 = -((-(i + 1) * H) // oh)          # ceil((i+1)*H/oh)
-        rowi = _narrow(x, 2, h0, h1 - h0)
-        cells = []
-        for j in range(ow):
-            w0 = (j * W) // ow
-            w1 = -((-(j + 1) * W) // ow)
-            cell = _narrow(rowi, 3, w0, w1 - w0)
-            # mean 不支持 tuple axis（CPU/CUDA 都只支持单轴）→ 两步单轴 mean
-            cells.append(cell.mean(axis=3, keepdims=True).mean(axis=2, keepdims=True))
-        row_blocks.append(_cat(cells, dim=3))
-    return _cat(row_blocks, dim=2)
+    # R230: 改为 gather 版（窗口索引/权重按 shape 缓存）；旧逐 cell narrow+mean 在
+    # 28×28 输出上要 ~800 次算子调用（interpolate area 270 ms → 现 ~几 ms）。
+    from .vision_video_ops import _adaptive_avg_pool_gather
+    return _adaptive_avg_pool_gather(x, (oh, ow))

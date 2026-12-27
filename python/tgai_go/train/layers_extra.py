@@ -59,9 +59,21 @@ class Dropout(Module):
 
 
 # ---------------- 池化：索引在主机按形状构造 ----------------
+_POOL_PLAN_CACHE = {}
+
+
 def _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw, ceil_mode=False):
     """返回 (oh, ow, idx_full, valid_full, inpad_full)：
-    idx_full 是整张量扁平索引，长度 N*C*OH*OW*kh*kw；valid=落在 input 内；inpad=落在 padded 区 [-p, H+p)。"""
+    idx_full 是整张量扁平索引，长度 N*C*OH*OW*kh*kw；valid=落在 input 内；inpad=落在 padded 区 [-p, H+p)。
+
+    R230 向量化 + 缓存：原先纯 Python 四重循环在大张量（如 [8,64,56,56] k=3）要构造 3.6M
+    个元素，慢到几十毫秒~秒级；改为 numpy 广播并缓存计划（同一 shape/配置只算一次）。
+    """
+    key = (int(N), int(C), int(H), int(W), int(kh), int(kw), int(sh), int(sw),
+           int(ph), int(pw), bool(ceil_mode))
+    hit = _POOL_PLAN_CACHE.get(key)
+    if hit is not None:
+        return hit
     if ceil_mode:
         oh = -((-(H + 2 * ph - kh)) // sh) + 1
         ow = -((-(W + 2 * pw - kw)) // sw) + 1
@@ -79,30 +91,32 @@ def _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw, ceil_mode=False):
                          "。修法：减小 kernel 或 padding，或加大输入")
     k = kh * kw
     total = N * C * oh * ow * k
-    idx = np.zeros(total, dtype=np.int64)
-    valid = np.zeros(total, dtype=bool)
-    inpad = np.zeros(total, dtype=bool)
-    t = 0
-    for n in range(N):
-        for c in range(C):
-            base = (n * C + c) * (H * W)
-            for i in range(oh):
-                ih0 = i * sh - ph
-                for j in range(ow):
-                    iw0 = j * sw - pw
-                    for a in range(kh):
-                        ih = ih0 + a
-                        okh = 0 <= ih < H
-                        inph = -ph <= ih < H + ph
-                        for b in range(kw):
-                            iw = iw0 + b
-                            if okh and 0 <= iw < W:
-                                idx[t] = base + ih * W + iw
-                                valid[t] = True
-                            if inph and -pw <= iw < W + pw:
-                                inpad[t] = True
-                            t += 1
-    return oh, ow, idx, valid, inpad
+    # 位置网格 [N,C,OH,OW,KH,KW]（与其他维广播）；内存 idx 最大 8*sizeof(total)
+    n0 = np.arange(N, dtype=np.int64)[:, None, None, None, None, None]
+    c0 = np.arange(C, dtype=np.int64)[None, :, None, None, None, None]
+    oi = np.arange(oh, dtype=np.int64)[None, None, :, None, None, None]
+    oj = np.arange(ow, dtype=np.int64)[None, None, None, :, None, None]
+    a = np.arange(kh, dtype=np.int64)[None, None, None, None, :, None]
+    b = np.arange(kw, dtype=np.int64)[None, None, None, None, None, :]
+    ih = oi * sh - ph + a
+    iw = oj * sw - pw + b
+    okh = (ih >= 0) & (ih < H)
+    okw = (iw >= 0) & (iw < W)
+    valid = okh & okw
+    inph = (ih >= -ph) & (ih < H + ph)
+    inpw = (iw >= -pw) & (iw < W + pw)
+    inpad = inph & inpw
+    ihc = np.clip(ih, 0, max(H - 1, 0))
+    iwc = np.clip(iw, 0, max(W - 1, 0))
+    base = (n0 * C + c0) * (H * W)
+    idx = np.broadcast_to(base + ihc * W + iwc, (N, C, oh, ow, kh, kw)).reshape(-1).astype(np.int64)
+    valid = np.broadcast_to(valid, (N, C, oh, ow, kh, kw)).reshape(-1)
+    inpad = np.broadcast_to(inpad, (N, C, oh, ow, kh, kw)).reshape(-1)
+    res = (oh, ow, idx, valid, inpad)
+    if len(_POOL_PLAN_CACHE) >= 16:
+        _POOL_PLAN_CACHE.clear()
+    _POOL_PLAN_CACHE[key] = res
+    return res
 
 
 def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_override=None,
@@ -119,6 +133,10 @@ def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
     k = kh * kw
     P = N * C * oh * ow
     if mode == "avg":
+        if k <= 64:
+            # R230: slice+stack+sum 快路径（CUDA 上比 gather_flat 大索引快 ~10×）
+            return _avg_pool2d_slices(x, N, C, H, W, kh, kw, sh, sw, ph, pw, oh, ow,
+                                      count_include_pad, divisor_override)
         win = gather_flat(x, idx, n_src=N * C * H * W)
         v = _like(valid.astype(np.float32), x)
         win = win * v
@@ -142,6 +160,52 @@ def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
     else:
         raise ValueError("未知池化模式 %r" % (mode,) + "。修法：用 max 或 avg")
     return y.reshape(N, C, oh, ow)
+
+
+def _avg_pool2d_slices(x, N, C, H, W, kh, kw, sh, sw, ph, pw, oh, ow,
+                       count_include_pad=True, divisor_override=None):
+    """avg_pool2d 的切片+stack+sum 实现（用原生 slice/cat/sum 内核，避免 3.6M 大 gather）。"""
+    from . import cat as _cat, stack as _stack, zeros as _zeros
+    pb = max(0, (oh - 1) * sh + kh - (H + ph))
+    pr = max(0, (ow - 1) * sw + kw - (W + pw))
+    xp = x
+    if pw or pr:
+        parts = []
+        if pw:
+            parts.append(_zeros(N, C, H, pw, device=x.device))
+        parts.append(xp)
+        if pr:
+            parts.append(_zeros(N, C, H, pr, device=x.device))
+        xp = parts[0] if len(parts) == 1 else _cat(parts, dim=3)
+    if ph or pb:
+        parts = []
+        if ph:
+            parts.append(_zeros(N, C, ph, int(xp.shape[3]), device=x.device))
+        parts.append(xp)
+        if pb:
+            parts.append(_zeros(N, C, pb, int(xp.shape[3]), device=x.device))
+        xp = parts[0] if len(parts) == 1 else _cat(parts, dim=2)
+    slices = []
+    for a in range(kh):
+        for b in range(kw):
+            slices.append(xp[:, :, a:a + oh * sh:sh, b:b + ow * sw:sw])
+    st = _stack(slices, dim=4)                       # [N,C,oh,ow,kh*kw]
+    s = st.sum(axis=4)                               # [N,C,oh,ow]
+    if divisor_override is not None:
+        return s / _like(np.float32(divisor_override), x)
+    # 每个输出位置的除数（行 × 列）：count_include_pad 时数 padded 区 [-p, n+p)，否则数有效输入
+    ai = np.arange(kh, dtype=np.int64)[None, :]
+    bj = np.arange(kw, dtype=np.int64)[None, :]
+    ih = np.arange(oh, dtype=np.int64)[:, None] * sh - ph + ai
+    iw = np.arange(ow, dtype=np.int64)[:, None] * sw - pw + bj
+    if count_include_pad:
+        rc = (((ih >= -ph) & (ih < H + ph)).sum(axis=1)).astype(np.float32)
+        cc = (((iw >= -pw) & (iw < W + pw)).sum(axis=1)).astype(np.float32)
+    else:
+        rc = (((ih >= 0) & (ih < H)).sum(axis=1)).astype(np.float32)
+        cc = (((iw >= 0) & (iw < W)).sum(axis=1)).astype(np.float32)
+    div = np.maximum(rc[:, None] * cc[None, :], 1.0).reshape(1, 1, oh, ow)
+    return s / _like(div, x)
 
 
 def _pool1d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_override=None,
