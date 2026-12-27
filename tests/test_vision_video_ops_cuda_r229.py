@@ -104,5 +104,6 @@ def test_cuda_instance_norm_and_conv_transpose1d():
     _chk_cuda(lambda a, ww, bb: T.conv_transpose1d(a, ww, bb, stride=2, padding=1,
                                                    output_padding=1),
               [x1, wt, bt])
+    bt9 = rng.normal(size=(9,)).astype(np.float32)   # groups=3 × Cout/g=3 → Cout=9
     _chk_cuda(lambda a, ww, bb: T.conv_transpose1d(a, ww, bb, groups=3, dilation=2),
-              [x1, rng.normal(size=(3, 3, 3)).astype(np.float32), bt], seed=9)
+              [x1, rng.normal(size=(3, 3, 3)).astype(np.float32), bt9], seed=9)
