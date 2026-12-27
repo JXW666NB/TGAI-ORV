@@ -32,6 +32,13 @@ def pad(input, pad, mode="constant", value=None):
     if mode != "constant" and any(l < 0 or r < 0 for l, r in by_dim.values()):
         raise NotImplementedError("%s 模式暂不支持负 padding（constant 支持裁剪）；收到 %r"
                                   % (mode, pad))
+    if mode in ("reflect", "replicate") and k in (1, 2) \
+            and getattr(x, "device", "cpu") == "cuda":
+        # R235: 原生 pad 内核（尾 1/2 维 reflect/replicate；高阶或非法参数回退通用实现）
+        from .native_kernels import pad as _native_pad
+        _res = _native_pad(x, tuple(p), mode)
+        if _res is not None:
+            return _res
     out_shape = []
     srcs = []
     mask = None

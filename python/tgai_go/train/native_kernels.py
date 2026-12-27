@@ -62,6 +62,7 @@ __all__ = [
     "UnaryKernelSpec", "UNARY_SPECS", "NativeKernels", "native_ready",
     "native_status", "unary", "pool2d", "pool3d", "adaptive_pool2d",
     "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
+    "pad", "unfold", "glu",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -1032,6 +1033,169 @@ extern "C" __global__ void r233_instancenorm_affine_bwd(
 }
 """
 
+_PAD_SOURCE = r"""
+/* ── R235: native pad（reflect / replicate，2D；1D 经 H=1 视图复用） ──
+ * x: [B,H,W]（B 为任意前导维展平），y: [B,OH,OW]；mode: 0=reflect, 1=replicate。
+ * fwd：输出中心映射到输入坐标（reflect 单次反弹；Python 侧保证 pad < L；L<=1 全部映射 0）。
+ * bwd：输入中心 gather 所有映射到该输入位置的输出梯度（reflect 每维至多 3 个原像点，
+ *      replicate 为连续区间）；确定性累加，无 atomic、无需清零。
+ */
+__device__ __forceinline__ int r233_pad_src(int o, int p0, int L, int mode) {
+    if (L <= 1) return 0;
+    int raw = o - p0;
+    if (mode == 1) {
+        if (raw < 0) raw = 0;
+        if (raw > L - 1) raw = L - 1;
+        return raw;
+    }
+    if (raw < 0) raw = -raw;
+    if (raw > L - 1) raw = 2 * (L - 1) - raw;
+    return raw;
+}
+
+extern "C" __global__ void r233_pad2d_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int B, int H, int W, int OH, int OW, int pl, int pt, int mode) {
+    long long total = (long long)B * OH * OW;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW);
+    long long q = idx / OW;
+    int oh = (int)(q % OH);
+    int b = (int)(q / OH);
+    int ih = r233_pad_src(oh, pt, H, mode);
+    int iw = r233_pad_src(ow, pl, W, mode);
+    y[idx] = x[((long long)b * H + ih) * W + iw];
+}
+
+/* 输入坐标 ih 在输出维上的原像：写至多 3 个区间 [lo,hi]。
+ * replicate：1 个连续区间（边界行/列可能被多个输出位置复制）；
+ * reflect：主体 1 个点 + 顶部/底部各至多 1 个镜像点。 */
+__device__ __forceinline__ int r233_pad_bwd_ranges(
+    int ih, int p0, int p1, int L, int mode, int* lo, int* hi) {
+    int O = L + p0 + p1;
+    if (L <= 1) { lo[0] = 0; hi[0] = O - 1; return 1; }
+    if (mode == 1) {
+        if (ih == 0) { lo[0] = 0; hi[0] = p0; }
+        else if (ih == L - 1) { lo[0] = p0 + L - 1; hi[0] = O - 1; }
+        else { lo[0] = p0 + ih; hi[0] = p0 + ih; }
+        return 1;
+    }
+    int n = 0;
+    lo[n] = p0 + ih; hi[n] = p0 + ih; ++n;
+    if (ih >= 1 && ih <= p0) { lo[n] = p0 - ih; hi[n] = p0 - ih; ++n; }
+    if (ih >= L - 1 - p1 && ih <= L - 2) {
+        lo[n] = p0 + 2 * (L - 1) - ih; hi[n] = lo[n]; ++n;
+    }
+    return n;
+}
+
+extern "C" __global__ void r233_pad2d_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int B, int H, int W, int OH, int OW,
+    int pl, int pr, int pt, int pb, int mode) {
+    long long total = (long long)B * H * W;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int iw = (int)(idx % W);
+    long long q = idx / W;
+    int ih = (int)(q % H);
+    int b = (int)(q / H);
+    int rlo[3], rhi[3], clo[3], chi[3];
+    int rn = r233_pad_bwd_ranges(ih, pt, pb, H, mode, rlo, rhi);
+    int cn = r233_pad_bwd_ranges(iw, pl, pr, W, mode, clo, chi);
+    const float* gb = g + (long long)b * OH * OW;
+    float acc = 0.0f;
+    for (int a = 0; a < rn; ++a)
+        for (int c = 0; c < cn; ++c)
+            for (int oh = rlo[a]; oh <= rhi[a]; ++oh)
+                for (int ow = clo[c]; ow <= chi[c]; ++ow)
+                    acc += gb[(long long)oh * OW + ow];
+    dx[idx] = acc;
+}
+"""
+
+_WINDOW_SOURCE = r"""
+/* ── R235: native Tensor.unfold（任意维滑窗）+ glu（沿任意维对半切门控） ── */
+extern "C" __global__ void r233_unfold_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int outer, int L, int inner, int out_len, int k, int step) {
+    long long total = (long long)outer * out_len * inner * k;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int r = (int)(idx % k);
+    long long q = idx / k;
+    int j = (int)(q % inner);
+    q /= inner;
+    int t = (int)(q % out_len);
+    int o = (int)(q / out_len);
+    long long src = ((long long)o * L + (long long)t * step + r) * inner + j;
+    y[idx] = x[src];
+}
+
+/* 输入中心 gather：dx[o,l,j] = Σ_r g[o, (l-r)/step, j, r]（r 满足 (l-r)%step==0 且窗口合法）。
+ * 确定性、无 atomic、无需清零。 */
+extern "C" __global__ void r233_unfold_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int outer, int L, int inner, int out_len, int k, int step) {
+    long long total = (long long)outer * L * inner;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int j = (int)(idx % inner);
+    long long q = idx / inner;
+    int l = (int)(q % L);
+    int o = (int)(q / L);
+    float acc = 0.0f;
+    for (int r = 0; r < k; ++r) {
+        int rem = l - r;
+        if (rem >= 0 && rem % step == 0) {
+            int t = rem / step;
+            if (t < out_len) {
+                long long gi = (((long long)o * out_len + t) * inner + j) * k + r;
+                acc += g[gi];
+            }
+        }
+    }
+    dx[idx] = acc;
+}
+
+extern "C" __global__ void r233_glu_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int outer, int half, int inner) {
+    long long total = (long long)outer * half * inner;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int j = (int)(idx % inner);
+    long long q = idx / inner;
+    int i = (int)(q % half);
+    int o = (int)(q / half);
+    long long base = ((long long)o * (2 * half) + i) * inner + j;
+    float a = x[base];
+    float b = x[base + (long long)half * inner];
+    float s = 1.0f / (1.0f + expf(-b));
+    y[idx] = a * s;
+}
+
+extern "C" __global__ void r233_glu_bwd(
+    const float* __restrict__ x, const float* __restrict__ g, float* __restrict__ dx,
+    int outer, int half, int inner) {
+    long long total = (long long)outer * half * inner;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int j = (int)(idx % inner);
+    long long q = idx / inner;
+    int i = (int)(q % half);
+    int o = (int)(q / half);
+    long long base = ((long long)o * (2 * half) + i) * inner + j;
+    float a = x[base];
+    float b = x[base + (long long)half * inner];
+    float s = 1.0f / (1.0f + expf(-b));
+    float gg = g[idx];
+    dx[base] = gg * s;
+    dx[base + (long long)half * inner] = gg * a * s * (1.0f - s);
+}
+"""
+
 _GROUP_SOURCES = {}
 
 
@@ -1043,6 +1207,8 @@ def _init_groups():
     _GROUP_SOURCES["reduce"] = (_REDUCE_SOURCE, b"tgai_r233_reduce.cu")
     _GROUP_SOURCES["conv"] = (_CONV_SOURCE, b"tgai_r233_conv.cu")
     _GROUP_SOURCES["norm"] = (_NORM_SOURCE, b"tgai_r233_norm.cu")
+    _GROUP_SOURCES["pad"] = (_PAD_SOURCE, b"tgai_r233_pad.cu")
+    _GROUP_SOURCES["window"] = (_WINDOW_SOURCE, b"tgai_r233_window.cu")
 
 
 class NativeKernels:
@@ -1713,5 +1879,199 @@ def instance_norm(input, weight=None, bias=None, eps=1e-5):
                     _acc(grads, wt, dw)
                 if bt is not None and bt.requires_grad:
                     _acc(grads, bt, db)
+        out_t._backward = bw
+    return out_t
+
+
+def pad(x, padding, mode):
+    """原生 reflect/replicate padding（支持 1D / 2D 尾维；更高维或非法参数返回 None 回退）。
+
+    1D 经 H=1 的 2D 内核复用；x 前导维展平为 B。可微（fwd 映射；bwd 输入中心确定性 gather）。
+    """
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready():
+        return None
+    if mode not in ("reflect", "replicate"):
+        return None
+    if getattr(x._gpu, "dtype", None) != np.float32:
+        return None
+    p = [int(v) for v in padding]
+    k = len(p) // 2
+    if len(p) % 2 or k not in (1, 2):
+        return None
+    if any(v < 0 for v in p):
+        return None
+    shape = tuple(int(s) for s in x.shape)
+    nd = len(shape)
+    if k > nd:
+        return None
+    if all(v == 0 for v in p):
+        return None
+    if k == 1:
+        pl, pr = p[0], p[1]
+        pt = pb = 0
+        B = 1
+        for s in shape[:-1]:
+            B *= s
+        H, W = 1, shape[-1]
+        out_shape = shape[:-1] + (W + pl + pr,)
+    else:
+        pl, pr, pt, pb = p[0], p[1], p[2], p[3]
+        B = 1
+        for s in shape[:-2]:
+            B *= s
+        H, W = shape[-2], shape[-1]
+        out_shape = shape[:-2] + (H + pt + pb, W + pl + pr)
+    if B <= 0 or H <= 0 or W <= 0:
+        return None
+    if mode == "reflect":
+        # 内核为单次反弹公式：要求 pad < 对应输入维（反射填充的 torch 约束）
+        if pl >= W or pr >= W:
+            return None
+        if k == 2 and (pt >= H or pb >= H):
+            return None
+    OH, OW = H + pt + pb, W + pl + pr
+    if OH <= 0 or OW <= 0:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty(out_shape, dtype=np.float32)
+    mflag = 0 if mode == "reflect" else 1
+    total = B * OH * OW
+    if not nk.launch("pad", _PREFIX + "pad2d_fwd",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(x._gpu), rt._ptr(out),
+                      _c_int(B), _c_int(H), _c_int(W), _c_int(OH), _c_int(OW),
+                      _c_int(pl), _c_int(pt), _c_int(mflag)]):
+        return None
+    need = bool(x.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty(shape, dtype=np.float32)
+            tin = B * H * W
+            nk.launch("pad", _PREFIX + "pad2d_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(dx),
+                       _c_int(B), _c_int(H), _c_int(W), _c_int(OH), _c_int(OW),
+                       _c_int(pl), _c_int(pr), _c_int(pt), _c_int(pb), _c_int(mflag)])
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def unfold(x, dimension, size, step):
+    """原生 Tensor.unfold（任意维滑窗）：输出 shape[:d]+(out_len,)+shape[d+1:]+(k,)。
+
+    fwd 映射 gather；bwd 输入中心 gather（确定性、无 atomic）。不支持时返回 None 回退旧实现。
+    """
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready():
+        return None
+    if getattr(x._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in x.shape)
+    nd = len(shape)
+    if nd < 1:
+        return None
+    d = int(dimension)
+    if d < 0:
+        d += nd
+    if d < 0 or d >= nd:
+        return None
+    L = shape[d]
+    k = int(size)
+    s = int(step)
+    if k <= 0 or s <= 0 or k > L:
+        return None
+    out_len = (L - k) // s + 1
+    if out_len <= 0:
+        return None
+    outer = 1
+    for v in shape[:d]:
+        outer *= v
+    inner = 1
+    for v in shape[d + 1:]:
+        inner *= v
+    if outer <= 0 or inner <= 0:
+        return None
+    out_shape = shape[:d] + (out_len,) + shape[d + 1:] + (k,)
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty(out_shape, dtype=np.float32)
+    total = outer * out_len * inner * k
+    if not nk.launch("window", _PREFIX + "unfold_fwd",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(x._gpu), rt._ptr(out),
+                      _c_int(outer), _c_int(L), _c_int(inner),
+                      _c_int(out_len), _c_int(k), _c_int(s)]):
+        return None
+    need = bool(x.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty(shape, dtype=np.float32)
+            tin = outer * L * inner
+            nk.launch("window", _PREFIX + "unfold_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(dx),
+                       _c_int(outer), _c_int(L), _c_int(inner),
+                       _c_int(out_len), _c_int(k), _c_int(s)])
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def glu(x, dim=-1):
+    """原生 glu：沿 dim 对半切 a/b，y = a * sigmoid(b)（任意前导/尾随维）。
+
+    fwd 与 bwd 单次内核（da = g*s, db = g*a*s*(1-s)）；不适用返回 None 回退旧实现。
+    """
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready():
+        return None
+    if getattr(x._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in x.shape)
+    nd = len(shape)
+    if nd < 1:
+        return None
+    d = int(dim)
+    if d < 0:
+        d += nd
+    if d < 0 or d >= nd:
+        return None
+    D = shape[d]
+    if D <= 0 or D % 2:
+        return None
+    half = D // 2
+    outer = 1
+    for v in shape[:d]:
+        outer *= v
+    inner = 1
+    for v in shape[d + 1:]:
+        inner *= v
+    if outer <= 0 or inner <= 0:
+        return None
+    out_shape = shape[:d] + (half,) + shape[d + 1:]
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty(out_shape, dtype=np.float32)
+    total = outer * half * inner
+    if not nk.launch("window", _PREFIX + "glu_fwd",
+                     (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                     [rt._ptr(x._gpu), rt._ptr(out),
+                      _c_int(outer), _c_int(half), _c_int(inner)]):
+        return None
+    need = bool(x.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty(shape, dtype=np.float32)
+            nk.launch("window", _PREFIX + "glu_bwd",
+                      (max(1, (total + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(x._gpu), rt._ptr(g), rt._ptr(dx),
+                       _c_int(outer), _c_int(half), _c_int(inner)])
+            _acc(grads, x, dx)
         out_t._backward = bw
     return out_t

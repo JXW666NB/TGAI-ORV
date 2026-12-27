@@ -98,6 +98,12 @@ def glu(input, dim=-1):
     size = int(x.shape[d])
     if size % 2:
         raise ValueError("glu: dim %d 大小 %d 必须为偶数" % (d, size))
+    if getattr(x, "device", "cpu") == "cuda":
+        # R235: 原生 glu 内核（fwd+bwd 各一次发射）
+        from .native_kernels import glu as _native_glu
+        _res = _native_glu(x, d)
+        if _res is not None:
+            return _res
     half = size // 2
     a, b = _split_half(x, d, half)
     return a * b.sigmoid()
@@ -223,6 +229,13 @@ def _pad(x, padding, mode):
     if k > nd:
         raise ValueError("pad 长度 %d 超过输入维度 %d 的两倍上限" % (len(p), nd))
     by_dim = {nd - 1 - i: (p[2 * i], p[2 * i + 1]) for i in range(k)}
+    if getattr(x, "device", "cpu") == "cuda" and mode in ("reflect", "replicate") \
+            and k in (1, 2):
+        # R235: 原生 pad 内核（1D 经 H=1 视图复用 2D；非法参数/高阶返回 None 回退旧路径）
+        from .native_kernels import pad as _native_pad
+        _res = _native_pad(x, tuple(p), mode)
+        if _res is not None:
+            return _res
     for dim, (l, r) in by_dim.items():
         n = int(x.shape[dim])
         if l == 0 and r == 0:

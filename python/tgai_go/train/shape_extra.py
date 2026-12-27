@@ -205,6 +205,12 @@ def unfold(input, dimension, size, step):
                          % (k, d, L))
     out_len = (L - k) // s + 1
     out_shape = shape[:d] + (out_len,) + shape[d + 1:] + (k,)
+    if getattr(x, "device", "cpu") == "cuda":
+        # R235: 原生滑窗内核（fwd 映射 + 输入中心确定性 bwd）；不适用时回退 gather 实现
+        from .native_kernels import unfold as _native_unfold
+        _res = _native_unfold(x, d, k, s)
+        if _res is not None:
+            return _res
     strides = [0] * nd
     acc = 1
     for i in range(nd - 1, -1, -1):
