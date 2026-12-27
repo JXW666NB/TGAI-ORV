@@ -27,6 +27,56 @@ __all__ = ["patchify", "PatchEmbed", "ViTBlock", "VisionTransformer",
            "ImageProjector", "build_image_text_sequence", "TinyVLM"]
 
 
+def _seq_key_mask(image_mask, attention_mask, B, n_img, n_patch, n_text):
+    """把 image_mask [B,N] / attention_mask [B,T] 拼成 token 级 key mask [B, N*n_patch+T]。
+
+    True = 有效 key（参与注意力）；False = padding（被 mask 掉，不参与 softmax）。
+    给 None 时该模态视为全部有效。
+    """
+    parts = []
+    if n_img > 0:
+        if image_mask is None:
+            im = np.ones((B, n_img), dtype=bool)
+        else:
+            im = np.asarray(image_mask, dtype=bool)
+            if im.ndim == 1:
+                im = im.reshape(B, -1)
+            if im.shape != (B, n_img):
+                raise ValueError("image_mask 形状 %r 与 (B=%d, N=%d) 不符。修法：检查上面给出的形状："
+                                 "左边最后一维要等于右边倒数第二维；需要广播时先 reshape"
+                                 % (tuple(im.shape), B, n_img))
+        parts.append(np.repeat(im, int(n_patch), axis=1))
+    if attention_mask is None:
+        tm = np.ones((B, n_text), dtype=bool)
+    else:
+        tm = np.asarray(attention_mask, dtype=bool)
+        if tm.shape != (B, n_text):
+            raise ValueError("attention_mask 形状 %r 与 (B=%d, T=%d) 不符。修法：检查上面给出的形状："
+                             "左边最后一维要等于右边倒数第二维；需要广播时先 reshape"
+                             % (tuple(tm.shape), B, n_text))
+    parts.append(tm)
+    return np.concatenate(parts, axis=1)
+
+
+def _additive_key_mask(key_mask, n_heads):
+    """bool [B,S]（True=可见）→ 加性 0/-inf，形状 [B*H, 1, S]（可广播到 SDPA 的 [BH,S,S]）。
+
+    整行都被 mask（该样本没有任何有效 key）时把该行改成全可见：softmax 全 -inf 出 NaN；
+    这些位置本来就不会进 loss（labels=ignore_index），保数值安全优先。
+    """
+    km = np.asarray(key_mask, dtype=bool)
+    if km.ndim != 2:
+        raise ValueError("key_mask 需要 [B,S] bool，收到 %r" % (tuple(km.shape),))
+    B, S = km.shape
+    empty = ~km.any(axis=1)
+    if bool(empty.any()):
+        km = km.copy()
+        km[empty] = True
+    add = np.where(km, np.float32(0.0), np.float32(-np.inf)).astype(np.float32)
+    out = np.broadcast_to(add[:, None, None, :], (B, int(n_heads), 1, S))
+    return np.ascontiguousarray(out.reshape(B * int(n_heads), 1, S))
+
+
 def patchify(images, patch_size):
     """[B, C, H, W] → [B, N, C*P*P]，N = (H/P)*(W/P)。
 
@@ -83,7 +133,8 @@ class ViTBlock(T.nn.Module):
         self.fc1 = T.nn.Linear(self.d_model, h)
         self.fc2 = T.nn.Linear(h, self.d_model)
 
-    def forward(self, x):
+    def forward(self, x, attn_mask=None):
+        """x: [B,S,D]。attn_mask: 可选加性掩码（可广播到 [B*H,S,S]），R227 起用于 padding mask。"""
         B, S, D = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
         H, Dh = self.n_heads, self.d_head
 
@@ -94,7 +145,13 @@ class ViTBlock(T.nn.Module):
         q = split(self.q_proj(h.reshape(B * S, D)))
         k = split(self.k_proj(h.reshape(B * S, D)))
         v = split(self.v_proj(h.reshape(B * S, D)))
-        o = Fn.scaled_dot_product_attention(q, k, v, causal=False)
+        am = None
+        if attn_mask is not None:
+            am = (attn_mask if isinstance(attn_mask, T.Tensor)
+                  else T.tensor(np.ascontiguousarray(attn_mask, np.float32)))
+            if getattr(am, "device", "cpu") != getattr(x, "device", "cpu"):
+                am = am.to(x.device)
+        o = Fn.scaled_dot_product_attention(q, k, v, causal=False, attn_mask=am)
         o = o.reshape(B, H, S, Dh).permute(0, 2, 1, 3).reshape(B * S, D)
         x = x + self.o_proj(o).reshape(B, S, D)
         h2 = self.ln2(x).reshape(B * S, D)
@@ -206,25 +263,47 @@ class TinyVLM(T.nn.Module):
         self.head = T.nn.Linear(d_lm, self.vocab_size, bias=False)
         self.n_image = self.vision.n_tokens
 
-    def forward(self, images, ids):
-        if len(tuple(images.shape)) == 5:
+    def forward(self, images, ids, image_mask=None, attention_mask=None):
+        """images: [B,C,H,W] 或 [B,N,C,H,W]；ids: [B,T]（Tensor 或 numpy）。
+
+        image_mask [B,N]（True=该图有效）与 attention_mask [B,T]（True=该文本 token 有效）
+        用来把 padding 图/文本 token 从注意力 key 里 mask 掉（R227）；None = 全有效。
+        """
+        shp = tuple(int(s) for s in images.shape)
+        if len(shp) == 5:
             # 多图： [B,N,C,H,W] → 每张图各出 Ni 个 token → 拼成 [B, N*Ni, d_lm]
-            # （注意：padding 图目前也会产生 token；attention mask 留给上层，见 multimodal_data）
-            B, N = int(images.shape[0]), int(images.shape[1])
-            v = self.projector(self.vision(images.reshape(B * N, *images.shape[2:])))
+            B, N = shp[0], shp[1]
+            n_img = N
+            v = self.projector(self.vision(images.reshape(B * N, *shp[2:])))
             vt = v.reshape(B, N * self.n_image, self.d_lm)
-        else:
+        elif len(shp) == 4:
+            B = shp[0]
+            n_img = 1
             vt = self.projector(self.vision(images))     # [B,Ni,d_lm]
+        else:
+            raise ValueError("TinyVLM: images 需要 4D [B,C,H,W] 或 5D [B,N,C,H,W]，收到 %r" % (shp,))
+        ids_np = ids.to_numpy() if isinstance(ids, T.Tensor) else np.asarray(ids)
+        if ids_np.ndim != 2 or int(ids_np.shape[0]) != B:
+            raise ValueError("TinyVLM: ids 需要 [B,T] 且 B=%d，收到 %r" % (B, tuple(ids_np.shape)))
+        n_text = int(ids_np.shape[1])
         tt = self.embed(ids)                          # [B,Nt,d_lm]
         seq, info = build_image_text_sequence(vt, tt)
+        seq_mask = _seq_key_mask(image_mask, attention_mask, B, n_img,
+                                 self.n_image, n_text)
+        am = None
+        if not bool(seq_mask.all()):
+            am = T.tensor(_additive_key_mask(seq_mask, self.fusion[0].n_heads))
+            if getattr(vt, "device", "cpu") != "cpu":
+                am = am.to(vt.device)
         for blk in self.fusion:
-            seq = blk(seq)
+            seq = blk(seq, attn_mask=am)
         B, S, D = int(seq.shape[0]), int(seq.shape[1]), int(seq.shape[2])
         logits = self.head(seq.reshape(B * S, D)).reshape(B, S, self.vocab_size)
         return logits
 
-    def text_logits(self, images, ids):
-        logits = self.forward(images, ids)
+    def text_logits(self, images, ids, image_mask=None, attention_mask=None):
+        logits = self.forward(images, ids, image_mask=image_mask,
+                              attention_mask=attention_mask)
         ni = int(self.n_image) * (int(images.shape[1]) if len(tuple(images.shape)) == 5 else 1)
         nt = int(ids.shape[1])
         B = int(ids.shape[0])

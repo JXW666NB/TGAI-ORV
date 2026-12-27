@@ -52,6 +52,10 @@ class TimestepEmbedder(T.nn.Module):
         # t: numpy int 数组（或可转 numpy 的）→ sinusoidal Tensor [B,d]
         emb = sinusoidal_timestep_embedding(np.asarray(t).reshape(-1), self.d_model,
                                              self.max_period)
+        # R227: sinusoidal 是在 CPU 上算的常量；模型搬到 CUDA 后要先把 emb 搬过去，
+        # 否则 fc1(emb) 混用 CPU/CUDA 张量报错。
+        if getattr(self.fc1.weight, "device", "cpu") == "cuda":
+            emb = emb.cuda()
         return self.fc2(Fn.gelu(self.fc1(emb)))
 
 

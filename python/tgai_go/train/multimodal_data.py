@@ -57,12 +57,20 @@ def collate_image_text(samples, pad_id=0, ignore_index=-100, n_images_max=None):
             "labels": labels, "attention_mask": attn}
 
 
-def vlm_text_loss(model, batch, ignore_index=-100):
-    """TinyVLM 的文本 CE loss：text_logits 对 labels（ignore_index 位置不算）。"""
+def vlm_text_loss(model, batch, ignore_index=-100, device="cpu"):
+    """TinyVLM 的文本 CE loss：text_logits 对 labels（ignore_index 位置不算）。
+
+    R227：把 batch 的 image_mask / attention_mask 传给模型做 padding mask
+    （padding 图与 padding 文本 token 不参与注意力）；`device="cuda"` 时把图像搬到 GPU，
+    ids 留在 CPU（Embedding 的 CUDA 路径自己 h2d 下标）。
+    """
     import tgai_go.train as T
-    imgs = T.tensor(batch["images"])              # [B,N,C,H,W]（TinyVLM 支持多图）
-    ids = T.tensor(batch["ids"])
-    lg = model.text_logits(imgs, ids)                      # [B, S, V]
+    dev = "cpu" if device is None else str(device)
+    imgs = T.tensor(np.ascontiguousarray(batch["images"], np.float32), device=dev)
+    ids = np.ascontiguousarray(batch["ids"], np.int64)
+    lg = model.text_logits(imgs, ids,
+                           image_mask=batch.get("image_mask"),
+                           attention_mask=batch.get("attention_mask"))  # [B, S, V]
     B, S, V = int(lg.shape[0]), int(lg.shape[1]), int(lg.shape[2])
-    tgt = T.tensor(np.asarray(batch["labels"], np.int64).reshape(-1))
+    tgt = np.asarray(batch["labels"], np.int64).reshape(-1)
     return T.nn.functional.cross_entropy(lg.reshape(B * S, V), tgt, ignore_index=ignore_index)
