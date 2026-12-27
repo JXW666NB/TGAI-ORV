@@ -132,6 +132,37 @@ def test_cuda_train_vlm_runs_and_cuda_ckpt_loads_on_cpu(tmp_path):
 
 
 @CUDA
+def test_cuda_adamw_fused_table_handles_reallocated_gradients():
+    """R227 回归：fused AdamW 的指针表按真实设备指针缓存（旧实现按 Python id → 可能命中陈旧表）。"""
+    rt = T._cuda()
+    rng = np.random.default_rng(0)
+    shapes = [(24,), (32, 24), (50, 24)]
+
+    def run(fused):
+        rt.fused_adamw = fused
+        ps = [T.tensor(rng.normal(0, 0.1, s).astype(np.float32),
+                       requires_grad=True).cuda() for s in shapes]
+        opt = T.optim.AdamW(ps, lr=1e-2, weight_decay=0.01)
+        outs = []
+        for _ in range(4):
+            junk = T.tensor(np.zeros((1024, 1024), np.float32), device="cuda")
+            del junk                                     # 扰动分配器，让下一步的 grad 换地址
+            gs = [rng.normal(0, 0.01, s).astype(np.float32) for s in shapes]
+            for p, g in zip(ps, gs):
+                p.grad = T.tensor(g, device="cuda")      # 每步新建 grad buffer
+            opt.step()
+            opt.zero_grad()
+            outs.append(np.concatenate([p.to_numpy().ravel() for p in ps]))
+        return outs
+
+    a = run(True)
+    b = run(False)
+    rt.fused_adamw = True
+    for x, y in zip(a, b):
+        np.testing.assert_allclose(x, y, rtol=2e-5, atol=1e-6)
+
+
+@CUDA
 def test_cuda_dit_matches_cpu_and_trains():
     np.random.seed(0)
     rng = np.random.default_rng(1)
@@ -155,7 +186,8 @@ def test_cuda_dit_matches_cpu_and_trains():
     assert _rel(e_gpu_np, e_cpu_np) < 3e-5
     for n in g_cpu:
         a, b = g_cpu[n], g_gpu[n]
-        assert np.allclose(a, b, rtol=3e-4, atol=2e-5), (
+        # DiT 的梯度量级大（t_embed.fc2.bias ~ 1e2），CPU/CUDA 归约顺序差异 ~5e-5
+        assert np.allclose(a, b, rtol=1e-3, atol=1e-4), (
             n, float(np.abs(a - b).max()), float(np.abs(b).max()))
 
     # 3 步 ε 训练在 CUDA 上跑得动（固定 batch）

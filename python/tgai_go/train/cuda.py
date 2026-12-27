@@ -11460,7 +11460,13 @@ class CudaRuntime:
             self._split_forget_ptr(p)
             self._split_forget_ptr(m)
             self._split_forget_ptr(v)
-        key = tuple(id(x) for ent in entries for x in ent)
+        # ★ R227: 指针表缓存键必须看 **真实设备指针**，不能只看 Python 对象 id。
+        #   每步 backward 都会重建 grad buffer；旧 buffer 对象被释放后新对象的 id 可能
+        #   复用（CPython id 复用），key 命中却拿着上一轮的旧指针表 → 读到已释放/挪走的
+        #   显存 → cuLaunchKernel rc=700 illegal memory access（V100 上偶发复现）。
+        #   用 (p.ptr, g.ptr, m.ptr, v.ptr) 判等：指针变了就重建表（通常只在 grad 换地址时）。
+        key = tuple((int(ent[0].ptr), int(ent[1].ptr),
+                     int(ent[2].ptr), int(ent[3].ptr)) for ent in entries)
         tb = getattr(self, "_adamw_table", None)
         if tb is None or tb[0] != key:
             sizes = [int(ent[0].n) for ent in entries]
@@ -11503,7 +11509,9 @@ class CudaRuntime:
             self._split_forget_ptr(p)
             self._split_forget_ptr(m)
             self._split_forget_ptr(v)
-        key = tuple(id(x) for ent in entries for x in ent)
+        # ★ R227: 同上——按真实设备指针判等，避免 id 复用命中陈旧指针表导致 rc=700。
+        key = tuple((int(ent[0].ptr), int(ent[1].ptr),
+                     int(ent[2].ptr), int(ent[3].ptr)) for ent in entries)
         tbname = "_adamw_torch_table"
         tb = getattr(self, tbname, None)
         if tb is None or tb[0] != key:
