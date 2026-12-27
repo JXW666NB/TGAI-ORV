@@ -1,0 +1,1370 @@
+# -*- coding: utf-8 -*-
+"""R233 — 原生 CUDA 内核抽象层 + 第一批原生算子内核（elementwise / pooling / extreme reduce）。
+
+## 为什么有这个文件（内核抽象）
+
+之前 R226–R231 的算子多为「组合已有算子」或「CUDA 上 host numpy 回退」：
+  * 一元激活（hardsigmoid/hardswish/relu6/softsign/threshold/...）在 CUDA 上 D2H→numpy→H2D，
+    1M 元素 ~8–21 ms（torch ~0.14 ms，100×+）；
+  * max_pool2d/3d 靠 `to_numpy()` 取 argmax → 在 1M 级张量上 24 ms（torch 0.17 ms）；
+  * amax/amin 整体 host 回退；
+  * 池化里有些走 slice+stack+sum 组合，正确但比原生慢数倍到数十倍。
+
+本轮起建立**原生内核抽象**，规则：
+  1. **声明式**：一元算子只写 `UnaryKernelSpec(name, fwd_expr, bwd_expr, params)`；
+     `generate_unary_source()` 自动生成标量 + float4 向量化 fwd/bwd 内核（块 256、尾部标量处理），
+     保证所有逐元素算子在同一水平线上，不一个个手抄。
+  2. **独立 NVRTC 模块 + 懒编译**：每组内核（ewise / pool / reduce）是独立 CUDA 源，经
+     `CudaRuntime._load_optional_module()` 编译加载（cubin 优先、逐级 arch 降级），
+     不污染主模块、不增加引擎启动编译时间；`NativeKernels` 统一缓存模块/函数句柄/发射。
+  3. **约定固定**：`extern "C" __global__` 内核名以 `r233_` 前缀（避免与主模块及插件重名）；
+     Python 侧统一 grid/block、ctypes 参数表与 autograd 包装；CUDA 侧只接受连续 f32 GpuBuf
+     （ORV CUDA 张量经 permute/reshape 均为连续物化缓冲）。
+  4. **可回退、可观测**：`TG_NO_NATIVE=1` 可整组关闭（A/B 对拍）；模块编译/加载失败时
+     `unary()/pool*/extreme()` 返回 None，调用方回退旧实现并 stderr 提示一次；
+     `native_status()` 暴露已加载组与已发射内核名，测试用它确认走的是原生路径。
+  5. **数值对齐**：边界点按 torch 2.13 语义：hardsigmoid/hardswish/relu6/hardtanh 边界梯度 0，
+     hardswish x=+3 梯度 1；max/adaptive_max 并列取窗口 row-major 第一个最大值（同 numpy/torch CPU）；
+     amax/amin 梯度落到第一个极值位置（与 ORV CPU 语义一致）。
+
+## 覆盖（R233）
+
+  * 一元逐元素（fwd+bwd 原生，float4 向量化）：
+    relu6, hardsigmoid, hardswish, softsign, reciprocal, threshold(thr,value),
+    hardtanh(lo,hi), hardshrink(lambd), softshrink(lambd), celu(alpha),
+    logsigmoid, tanhshrink
+  * 固定池化原生内核（fwd+bwd，支持 stride/padding/ceil_mode/count_include_pad/divisor_override）：
+    avg_pool2d, max_pool2d, avg_pool3d, max_pool3d（1D 经 H=1 视图复用 2D 内核）
+  * 自适应池化原生内核（fwd+bwd）：adaptive_avg_pool2d/3d, adaptive_max_pool2d/3d
+    （1D 经 H=1 视图复用 2D）
+  * 极值归约原生内核：amax/amin（dim=None / 任意 dim / keepdim）——
+    `rowwise_min`（与既有 `rowwise_max` 对称）+ 通用 axis 内核。
+
+调用入口（供算子实现模块使用；均返回 None 表示「不可用/不适用，请回退」）：
+    native_ready() -> bool
+    unary(name, x, **params) -> Tensor | None
+    pool2d(x, mode, kernel, stride, padding, count_include_pad, divisor_override, ceil_mode)
+    pool3d(...)
+    adaptive_pool2d(x, out_h, out_w, mode) / adaptive_pool3d(x, out_d, out_h, out_w, mode)
+    extreme(x, dim, keepdim, is_max) -> Tensor | None
+    native_status() -> dict
+"""
+import ctypes
+import os
+import sys
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import Tensor, _as_tensor, _cuda, _acc
+
+__all__ = [
+    "UnaryKernelSpec", "UNARY_SPECS", "NativeKernels", "native_ready",
+    "native_status", "unary", "pool2d", "pool3d", "adaptive_pool2d",
+    "adaptive_pool3d", "extreme",
+]
+
+_NATIVE_ENV = "TG_NO_NATIVE"
+_PREFIX = "r233_"
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 1. 一元逐元素内核：声明式 spec → 生成标量 + float4 向量化 fwd/bwd 内核
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True)
+class UnaryKernelSpec:
+    """一元算子内核声明。
+
+    fwd: C 表达式（x 为输入值；可引用 params 中的标量名）
+    bwd: C 表达式（x 为输入值，g 为上游梯度；∂L/∂x = bwd）
+    params: 以固定顺序追加在指针之后的 float 标量参数名（fwd/bwd 同序）
+    """
+    name: str
+    fwd: str
+    bwd: str
+    params: tuple = ()
+
+
+UNARY_SPECS = {
+    "relu6": UnaryKernelSpec(
+        "relu6",
+        "(x <= 0.0f ? 0.0f : (x >= 6.0f ? 6.0f : x))",
+        "((x > 0.0f && x < 6.0f) ? g : 0.0f)"),
+    "hardsigmoid": UnaryKernelSpec(
+        "hardsigmoid",
+        "(x <= -3.0f ? 0.0f : (x >= 3.0f ? 1.0f : ((x + 3.0f) * (1.0f / 6.0f))))",
+        "((x > -3.0f && x < 3.0f) ? (g * (1.0f / 6.0f)) : 0.0f)"),
+    "hardswish": UnaryKernelSpec(
+        "hardswish",
+        "(x <= -3.0f ? 0.0f : (x >= 3.0f ? x : (x * (x + 3.0f) * (1.0f / 6.0f))))",
+        "(x <= -3.0f ? 0.0f : (x >= 3.0f ? g : (g * (2.0f * x + 3.0f) * (1.0f / 6.0f))))"),
+    "softsign": UnaryKernelSpec(
+        "softsign",
+        "(x / (1.0f + fabsf(x)))",
+        "(g / ((1.0f + fabsf(x)) * (1.0f + fabsf(x))))"),
+    "reciprocal": UnaryKernelSpec(
+        "reciprocal",
+        "(1.0f / x)",
+        "(-g / (x * x))"),
+    "threshold": UnaryKernelSpec(
+        "threshold",
+        "((x > thr) ? x : value)",
+        "((x > thr) ? g : 0.0f)",
+        ("thr", "value")),
+    "hardtanh": UnaryKernelSpec(
+        "hardtanh",
+        "(x < lo ? lo : (x > hi ? hi : x))",
+        "((x > lo && x < hi) ? g : 0.0f)",
+        ("lo", "hi")),
+    "hardshrink": UnaryKernelSpec(
+        "hardshrink",
+        "(fabsf(x) > lambd ? x : 0.0f)",
+        "(fabsf(x) > lambd ? g : 0.0f)",
+        ("lambd",)),
+    "softshrink": UnaryKernelSpec(
+        "softshrink",
+        "(x > lambd ? (x - lambd) : (x < -lambd ? (x + lambd) : 0.0f))",
+        "((x > lambd || x < -lambd) ? g : 0.0f)",
+        ("lambd",)),
+    "celu": UnaryKernelSpec(
+        "celu",
+        "(x > 0.0f ? x : (alpha * (expf(x / alpha) - 1.0f)))",
+        "(x > 0.0f ? g : (g * expf(x / alpha)))",
+        ("alpha",)),
+    "logsigmoid": UnaryKernelSpec(
+        "logsigmoid",
+        "(x > 0.0f ? (-log1pf(expf(-x))) : (x - log1pf(expf(x))))",
+        "(g / (1.0f + expf(x)))"),
+    "tanhshrink": UnaryKernelSpec(
+        "tanhshrink",
+        "(x - tanhf(x))",
+        # d/dx (x - tanh x) = 1 - sech²x = tanh²x
+        "(g * tanhf(x) * tanhf(x))"),
+}
+
+_UNARY_HELPERS = r"""
+__device__ __forceinline__ float r233_absf(float x) { return fabsf(x); }
+"""
+
+
+def _gen_unary_source(spec):
+    """生成一个一元算子的 4 个内核（标量/vec4 × fwd/bwd）。
+
+    约定：
+      fwd(a, [params...], c, n)
+      bwd(a, g, [params...], c, n)
+      返回的 c 为新分配缓冲；a/g/c 均连续 f32。
+      vec4 版本用 float4 读写主体（n>>2 个向量），尾部 (n&3) 个元素由 block 0 前几个线程标量处理；
+      调用方只在 n%4==0 且指针 16B 对齐时发射 vec4 版本（否则标量版覆盖全部 n）。
+    """
+    name = spec.name
+    psig = "".join(", float %s" % p for p in spec.params)
+    fwd = spec.fwd
+    bwd = spec.bwd
+    out = []
+    # ---- fwd scalar ----
+    out.append(
+        'extern "C" __global__ void %sfwd_%s(const float* __restrict__ a%s, '
+        'float* __restrict__ c, int n) {\n'
+        '    int i = blockIdx.x * blockDim.x + threadIdx.x;\n'
+        '    if (i < n) { float x = a[i]; c[i] = (%s); }\n'
+        '}\n' % (_PREFIX, name, psig, fwd))
+    # ---- fwd vec4 ----
+    out.append(
+        'extern "C" __global__ void %sfwd_%s_v4(const float* __restrict__ a%s, '
+        'float* __restrict__ c, int n) {\n'
+        '    int i = blockIdx.x * blockDim.x + threadIdx.x;\n'
+        '    int n4 = n >> 2;\n'
+        '    const float4* __restrict__ a4 = reinterpret_cast<const float4*>(a);\n'
+        '    float4* __restrict__ c4 = reinterpret_cast<float4*>(c);\n'
+        '    if (i < n4) {\n'
+        '        float4 v = a4[i]; float4 r; float x;\n'
+        '        x = v.x; r.x = (%s);\n'
+        '        x = v.y; r.y = (%s);\n'
+        '        x = v.z; r.z = (%s);\n'
+        '        x = v.w; r.w = (%s);\n'
+        '        c4[i] = r;\n'
+        '    }\n'
+        '    if (blockIdx.x == 0 && threadIdx.x < (unsigned)(n & 3)) {\n'
+        '        int j = (n4 << 2) + (int)threadIdx.x;\n'
+        '        float x = a[j]; c[j] = (%s);\n'
+        '    }\n'
+        '}\n' % (_PREFIX, name, psig, fwd, fwd, fwd, fwd, fwd))
+    # ---- bwd scalar ----
+    out.append(
+        'extern "C" __global__ void %sbwd_%s(const float* __restrict__ a, '
+        'const float* __restrict__ gp%s, float* __restrict__ c, int n) {\n'
+        '    int i = blockIdx.x * blockDim.x + threadIdx.x;\n'
+        '    if (i < n) { float x = a[i]; float g = gp[i]; c[i] = (%s); }\n'
+        '}\n' % (_PREFIX, name, psig, bwd))
+    # 说明：bwd 表达式统一用 x / g；内核里从 gp[i] 读入局部变量 g，避免替换表达式。
+    # ---- bwd vec4 ----
+    out.append(
+        'extern "C" __global__ void %sbwd_%s_v4(const float* __restrict__ a, '
+        'const float* __restrict__ gp%s, float* __restrict__ c, int n) {\n'
+        '    int i = blockIdx.x * blockDim.x + threadIdx.x;\n'
+        '    int n4 = n >> 2;\n'
+        '    const float4* __restrict__ a4 = reinterpret_cast<const float4*>(a);\n'
+        '    const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gp);\n'
+        '    float4* __restrict__ c4 = reinterpret_cast<float4*>(c);\n'
+        '    if (i < n4) {\n'
+        '        float4 va = a4[i]; float4 vg = g4[i]; float4 r; float x; float g;\n'
+        '        x = va.x; g = vg.x; r.x = (%s);\n'
+        '        x = va.y; g = vg.y; r.y = (%s);\n'
+        '        x = va.z; g = vg.z; r.z = (%s);\n'
+        '        x = va.w; g = vg.w; r.w = (%s);\n'
+        '        c4[i] = r;\n'
+        '    }\n'
+        '    if (blockIdx.x == 0 && threadIdx.x < (unsigned)(n & 3)) {\n'
+        '        int j = (n4 << 2) + (int)threadIdx.x;\n'
+        '        float x = a[j]; float g = gp[j]; c[j] = (%s);\n'
+        '    }\n'
+        '}\n' % (_PREFIX, name, psig, bwd, bwd, bwd, bwd, bwd))
+    return "\n".join(out)
+
+
+def _generate_ewise_source():
+    parts = [
+        "/* R233 auto-generated unary kernels (see native_kernels.UNARY_SPECS) */\n",
+        _UNARY_HELPERS,
+    ]
+    for spec in UNARY_SPECS.values():
+        parts.append(_gen_unary_source(spec))
+    return "".join(parts)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 2. 池化原生内核（固定池化 2D/3D avg/max + adaptive 2D/3D avg/max）
+# ═══════════════════════════════════════════════════════════════════════════
+
+_POOL_SOURCE = r"""
+/* ── R233 pooling helpers ─────────────────────────────────────────────── */
+__device__ __forceinline__ int r233_axis_count(int o, int n, int k, int s, int p, int cip) {
+    int i0 = o * s - p;
+    int lim_lo = cip ? -p : 0;
+    int lim_hi = cip ? (n + p) : n;
+    int lo = i0 > lim_lo ? i0 : lim_lo;
+    int hi = i0 + k;
+    if (hi > lim_hi) hi = lim_hi;
+    int c = hi - lo;
+    return c < 0 ? 0 : c;
+}
+
+__device__ __forceinline__ float r233_avg_divisor(
+    int od, int oh, int ow, int D, int H, int W,
+    int kd, int kh, int kw, int sd, int sh, int sw,
+    int pd, int ph, int pw, int cip, float div_override) {
+    if (div_override > 0.0f) return div_override;
+    int cd = D > 0 ? r233_axis_count(od, D, kd, sd, pd, cip) : 1;
+    int ch = r233_axis_count(oh, H, kh, sh, ph, cip);
+    int cw = r233_axis_count(ow, W, kw, sw, pw, cip);
+    float cnt = (float)(cd * ch * cw);
+    return cnt < 1.0f ? 1.0f : cnt;
+}
+
+__device__ __forceinline__ void r233_win_range(int i, int n, int k, int s, int p, int out,
+                                               int* lo, int* hi) {
+    (void)n;
+    int a = i + p - k + 1;
+    int l = a > 0 ? (a + s - 1) / s : 0;
+    int h = (i + p) / s;
+    if (h > out - 1) h = out - 1;
+    *lo = l;
+    *hi = h;
+}
+
+__device__ __forceinline__ void r233_adapt_bounds(int o, int in, int out, int* lo, int* hi) {
+    *lo = (o * in) / out;
+    *hi = ((o + 1) * in + out - 1) / out;
+}
+
+__device__ __forceinline__ void r233_adapt_in_range(int i, int in, int out, int* lo, int* hi) {
+    int l = (i * out) / in;
+    int h = ((i + 1) * out + in - 1) / in - 1;
+    if (h > out - 1) h = out - 1;
+    *lo = l;
+    *hi = h;
+}
+
+/* ── fixed avg_pool2d ── */
+extern "C" __global__ void r233_avgpool2d_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int N, int C, int H, int W, int OH, int OW,
+    int kh, int kw, int sh, int sw, int ph, int pw,
+    int cip, float div_override) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int ih0 = oh * sh - ph, iw0 = ow * sw - pw;
+    int ih_lo = ih0 < 0 ? 0 : ih0;
+    int ih_hi = ih0 + kh; if (ih_hi > H) ih_hi = H;
+    int iw_lo = iw0 < 0 ? 0 : iw0;
+    int iw_hi = iw0 + kw; if (iw_hi > W) iw_hi = W;
+    float s = 0.0f;
+    const float* xp = x + ((long long)(n * C + c)) * H * W;
+    for (int ih = ih_lo; ih < ih_hi; ++ih) {
+        const float* row = xp + (long long)ih * W;
+        for (int iw = iw_lo; iw < iw_hi; ++iw) s += row[iw];
+    }
+    float cnt = r233_avg_divisor(0, oh, ow, 0, H, W, 1, kh, kw, 1, sh, sw, 0, ph, pw, cip, div_override);
+    y[idx] = s / cnt;
+}
+
+extern "C" __global__ void r233_avgpool2d_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int N, int C, int H, int W, int OH, int OW,
+    int kh, int kw, int sh, int sw, int ph, int pw,
+    int cip, float div_override) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_win_range(ih, H, kh, sh, ph, OH, &oh_lo, &oh_hi);
+    r233_win_range(iw, W, kw, sw, pw, OW, &ow_lo, &ow_hi);
+    float acc = 0.0f;
+    long long nc = (long long)(n * C + c);
+    for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+        for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+            float cnt = r233_avg_divisor(0, oh, ow, 0, H, W, 1, kh, kw, 1, sh, sw, 0, ph, pw, cip, div_override);
+            acc += g[(nc * OH + oh) * OW + ow] / cnt;
+        }
+    }
+    dx[idx] = acc;
+}
+
+/* ── fixed max_pool2d ── */
+extern "C" __global__ void r233_maxpool2d_fwd(
+    const float* __restrict__ x, float* __restrict__ y, int* __restrict__ arg,
+    int N, int C, int H, int W, int OH, int OW,
+    int kh, int kw, int sh, int sw, int ph, int pw) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int ih0 = oh * sh - ph, iw0 = ow * sw - pw;
+    int ih_lo = ih0 < 0 ? 0 : ih0;
+    int ih_hi = ih0 + kh; if (ih_hi > H) ih_hi = H;
+    int iw_lo = iw0 < 0 ? 0 : iw0;
+    int iw_hi = iw0 + kw; if (iw_hi > W) iw_hi = W;
+    const float* xp = x + ((long long)(n * C + c)) * H * W;
+    float best = __int_as_float(0xff800000u);
+    int bi = 0;
+    for (int ih = ih_lo; ih < ih_hi; ++ih) {
+        const float* row = xp + (long long)ih * W;
+        for (int iw = iw_lo; iw < iw_hi; ++iw) {
+            float v = row[iw];
+            if (v > best) { best = v; bi = ih * W + iw; }
+        }
+    }
+    y[idx] = best;
+    arg[idx] = bi;
+}
+
+extern "C" __global__ void r233_maxpool2d_bwd(
+    const float* __restrict__ g, const int* __restrict__ arg, float* __restrict__ dx,
+    int N, int C, int H, int W, int OH, int OW,
+    int kh, int kw, int sh, int sw, int ph, int pw) {
+    (void)N; (void)C;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int local = ih * W + iw;
+    int oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_win_range(ih, H, kh, sh, ph, OH, &oh_lo, &oh_hi);
+    r233_win_range(iw, W, kw, sw, pw, OW, &ow_lo, &ow_hi);
+    float acc = 0.0f;
+    long long nc = (long long)(n * C + c);
+    for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+        for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+            long long o = (nc * OH + oh) * OW + ow;
+            if (arg[o] == local) acc += g[o];
+        }
+    }
+    dx[idx] = acc;
+}
+
+/* ── fixed avg_pool3d ── */
+extern "C" __global__ void r233_avgpool3d_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW,
+    int kd, int kh, int kw, int sd, int sh, int sw,
+    int pd, int ph, int pw, int cip, float div_override) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OD * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int od = (int)(t % OD); t /= OD;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int id0 = od * sd - pd, ih0 = oh * sh - ph, iw0 = ow * sw - pw;
+    int id_lo = id0 < 0 ? 0 : id0;
+    int id_hi = id0 + kd; if (id_hi > D) id_hi = D;
+    int ih_lo = ih0 < 0 ? 0 : ih0;
+    int ih_hi = ih0 + kh; if (ih_hi > H) ih_hi = H;
+    int iw_lo = iw0 < 0 ? 0 : iw0;
+    int iw_hi = iw0 + kw; if (iw_hi > W) iw_hi = W;
+    const float* xp = x + ((long long)(n * C + c)) * D * H * W;
+    float s = 0.0f;
+    for (int id = id_lo; id < id_hi; ++id) {
+        const float* dp = xp + (long long)id * H * W;
+        for (int ih = ih_lo; ih < ih_hi; ++ih) {
+            const float* row = dp + (long long)ih * W;
+            for (int iw = iw_lo; iw < iw_hi; ++iw) s += row[iw];
+        }
+    }
+    float cnt = r233_avg_divisor(od, oh, ow, D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, cip, div_override);
+    y[idx] = s / cnt;
+}
+
+extern "C" __global__ void r233_avgpool3d_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW,
+    int kd, int kh, int kw, int sd, int sh, int sw,
+    int pd, int ph, int pw, int cip, float div_override) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * D * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int id = (int)(t % D); t /= D;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int od_lo, od_hi, oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_win_range(id, D, kd, sd, pd, OD, &od_lo, &od_hi);
+    r233_win_range(ih, H, kh, sh, ph, OH, &oh_lo, &oh_hi);
+    r233_win_range(iw, W, kw, sw, pw, OW, &ow_lo, &ow_hi);
+    float acc = 0.0f;
+    long long nc = (long long)(n * C + c);
+    for (int od = od_lo; od <= od_hi; ++od) {
+        for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+            for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+                float cnt = r233_avg_divisor(od, oh, ow, D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, cip, div_override);
+                acc += g[((nc * OD + od) * OH + oh) * OW + ow] / cnt;
+            }
+        }
+    }
+    dx[idx] = acc;
+}
+
+/* ── fixed max_pool3d ── */
+extern "C" __global__ void r233_maxpool3d_fwd(
+    const float* __restrict__ x, float* __restrict__ y, int* __restrict__ arg,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW,
+    int kd, int kh, int kw, int sd, int sh, int sw,
+    int pd, int ph, int pw) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OD * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int od = (int)(t % OD); t /= OD;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int id0 = od * sd - pd, ih0 = oh * sh - ph, iw0 = ow * sw - pw;
+    int id_lo = id0 < 0 ? 0 : id0;
+    int id_hi = id0 + kd; if (id_hi > D) id_hi = D;
+    int ih_lo = ih0 < 0 ? 0 : ih0;
+    int ih_hi = ih0 + kh; if (ih_hi > H) ih_hi = H;
+    int iw_lo = iw0 < 0 ? 0 : iw0;
+    int iw_hi = iw0 + kw; if (iw_hi > W) iw_hi = W;
+    const float* xp = x + ((long long)(n * C + c)) * D * H * W;
+    float best = __int_as_float(0xff800000u);
+    int bi = 0;
+    for (int id = id_lo; id < id_hi; ++id) {
+        const float* dp = xp + (long long)id * H * W;
+        for (int ih = ih_lo; ih < ih_hi; ++ih) {
+            const float* row = dp + (long long)ih * W;
+            for (int iw = iw_lo; iw < iw_hi; ++iw) {
+                float v = row[iw];
+                if (v > best) { best = v; bi = (id * H + ih) * W + iw; }
+            }
+        }
+    }
+    y[idx] = best;
+    arg[idx] = bi;
+}
+
+extern "C" __global__ void r233_maxpool3d_bwd(
+    const float* __restrict__ g, const int* __restrict__ arg, float* __restrict__ dx,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW,
+    int kd, int kh, int kw, int sd, int sh, int sw,
+    int pd, int ph, int pw) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * D * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int id = (int)(t % D); t /= D;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int local = (id * H + ih) * W + iw;
+    int od_lo, od_hi, oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_win_range(id, D, kd, sd, pd, OD, &od_lo, &od_hi);
+    r233_win_range(ih, H, kh, sh, ph, OH, &oh_lo, &oh_hi);
+    r233_win_range(iw, W, kw, sw, pw, OW, &ow_lo, &ow_hi);
+    float acc = 0.0f;
+    long long nc = (long long)(n * C + c);
+    for (int od = od_lo; od <= od_hi; ++od) {
+        for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+            for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+                long long o = ((nc * OD + od) * OH + oh) * OW + ow;
+                if (arg[o] == local) acc += g[o];
+            }
+        }
+    }
+    dx[idx] = acc;
+}
+
+/* ── adaptive avg_pool2d ── */
+extern "C" __global__ void r233_adaptavg2d_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int N, int C, int H, int W, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int ih0, ih1, iw0, iw1;
+    r233_adapt_bounds(oh, H, OH, &ih0, &ih1);
+    r233_adapt_bounds(ow, W, OW, &iw0, &iw1);
+    const float* xp = x + ((long long)(n * C + c)) * H * W;
+    float s = 0.0f;
+    for (int ih = ih0; ih < ih1; ++ih) {
+        const float* row = xp + (long long)ih * W;
+        for (int iw = iw0; iw < iw1; ++iw) s += row[iw];
+    }
+    y[idx] = s / (float)((ih1 - ih0) * (iw1 - iw0));
+}
+
+extern "C" __global__ void r233_adaptavg2d_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int N, int C, int H, int W, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_adapt_in_range(ih, H, OH, &oh_lo, &oh_hi);
+    r233_adapt_in_range(iw, W, OW, &ow_lo, &ow_hi);
+    long long nc = (long long)(n * C + c);
+    float acc = 0.0f;
+    for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+        int ih0, ih1;
+        r233_adapt_bounds(oh, H, OH, &ih0, &ih1);
+        for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+            int iw0, iw1;
+            r233_adapt_bounds(ow, W, OW, &iw0, &iw1);
+            float cnt = (float)((ih1 - ih0) * (iw1 - iw0));
+            acc += g[(nc * OH + oh) * OW + ow] / cnt;
+        }
+    }
+    dx[idx] = acc;
+}
+
+/* ── adaptive max_pool2d ── */
+extern "C" __global__ void r233_adaptmax2d_fwd(
+    const float* __restrict__ x, float* __restrict__ y, int* __restrict__ arg,
+    int N, int C, int H, int W, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int ih0, ih1, iw0, iw1;
+    r233_adapt_bounds(oh, H, OH, &ih0, &ih1);
+    r233_adapt_bounds(ow, W, OW, &iw0, &iw1);
+    const float* xp = x + ((long long)(n * C + c)) * H * W;
+    float best = __int_as_float(0xff800000u);
+    int bi = 0;
+    for (int ih = ih0; ih < ih1; ++ih) {
+        const float* row = xp + (long long)ih * W;
+        for (int iw = iw0; iw < iw1; ++iw) {
+            float v = row[iw];
+            if (v > best) { best = v; bi = ih * W + iw; }
+        }
+    }
+    y[idx] = best;
+    arg[idx] = bi;
+}
+
+extern "C" __global__ void r233_adaptmax2d_bwd(
+    const float* __restrict__ g, const int* __restrict__ arg, float* __restrict__ dx,
+    int N, int C, int H, int W, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int local = ih * W + iw;
+    int oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_adapt_in_range(ih, H, OH, &oh_lo, &oh_hi);
+    r233_adapt_in_range(iw, W, OW, &ow_lo, &ow_hi);
+    long long nc = (long long)(n * C + c);
+    float acc = 0.0f;
+    for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+        for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+            long long o = (nc * OH + oh) * OW + ow;
+            if (arg[o] == local) acc += g[o];
+        }
+    }
+    dx[idx] = acc;
+}
+
+/* ── adaptive avg_pool3d ── */
+extern "C" __global__ void r233_adaptavg3d_fwd(
+    const float* __restrict__ x, float* __restrict__ y,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OD * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int od = (int)(t % OD); t /= OD;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int id0, id1, ih0, ih1, iw0, iw1;
+    r233_adapt_bounds(od, D, OD, &id0, &id1);
+    r233_adapt_bounds(oh, H, OH, &ih0, &ih1);
+    r233_adapt_bounds(ow, W, OW, &iw0, &iw1);
+    const float* xp = x + ((long long)(n * C + c)) * D * H * W;
+    float s = 0.0f;
+    for (int id = id0; id < id1; ++id) {
+        const float* dp = xp + (long long)id * H * W;
+        for (int ih = ih0; ih < ih1; ++ih) {
+            const float* row = dp + (long long)ih * W;
+            for (int iw = iw0; iw < iw1; ++iw) s += row[iw];
+        }
+    }
+    y[idx] = s / (float)((id1 - id0) * (ih1 - ih0) * (iw1 - iw0));
+}
+
+extern "C" __global__ void r233_adaptavg3d_bwd(
+    const float* __restrict__ g, float* __restrict__ dx,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * D * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int id = (int)(t % D); t /= D;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int od_lo, od_hi, oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_adapt_in_range(id, D, OD, &od_lo, &od_hi);
+    r233_adapt_in_range(ih, H, OH, &oh_lo, &oh_hi);
+    r233_adapt_in_range(iw, W, OW, &ow_lo, &ow_hi);
+    long long nc = (long long)(n * C + c);
+    float acc = 0.0f;
+    for (int od = od_lo; od <= od_hi; ++od) {
+        int id0, id1;
+        r233_adapt_bounds(od, D, OD, &id0, &id1);
+        for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+            int ih0, ih1;
+            r233_adapt_bounds(oh, H, OH, &ih0, &ih1);
+            for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+                int iw0, iw1;
+                r233_adapt_bounds(ow, W, OW, &iw0, &iw1);
+                float cnt = (float)((id1 - id0) * (ih1 - ih0) * (iw1 - iw0));
+                acc += g[((nc * OD + od) * OH + oh) * OW + ow] / cnt;
+            }
+        }
+    }
+    dx[idx] = acc;
+}
+
+/* ── adaptive max_pool3d ── */
+extern "C" __global__ void r233_adaptmax3d_fwd(
+    const float* __restrict__ x, float* __restrict__ y, int* __restrict__ arg,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * OD * OH * OW;
+    if (idx >= total) return;
+    int ow = (int)(idx % OW); long long t = idx / OW;
+    int oh = (int)(t % OH); t /= OH;
+    int od = (int)(t % OD); t /= OD;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int id0, id1, ih0, ih1, iw0, iw1;
+    r233_adapt_bounds(od, D, OD, &id0, &id1);
+    r233_adapt_bounds(oh, H, OH, &ih0, &ih1);
+    r233_adapt_bounds(ow, W, OW, &iw0, &iw1);
+    const float* xp = x + ((long long)(n * C + c)) * D * H * W;
+    float best = __int_as_float(0xff800000u);
+    int bi = 0;
+    for (int id = id0; id < id1; ++id) {
+        const float* dp = xp + (long long)id * H * W;
+        for (int ih = ih0; ih < ih1; ++ih) {
+            const float* row = dp + (long long)ih * W;
+            for (int iw = iw0; iw < iw1; ++iw) {
+                float v = row[iw];
+                if (v > best) { best = v; bi = (id * H + ih) * W + iw; }
+            }
+        }
+    }
+    y[idx] = best;
+    arg[idx] = bi;
+}
+
+extern "C" __global__ void r233_adaptmax3d_bwd(
+    const float* __restrict__ g, const int* __restrict__ arg, float* __restrict__ dx,
+    int N, int C, int D, int H, int W, int OD, int OH, int OW) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * C * D * H * W;
+    if (idx >= total) return;
+    int iw = (int)(idx % W); long long t = idx / W;
+    int ih = (int)(t % H); t /= H;
+    int id = (int)(t % D); t /= D;
+    int c = (int)(t % C); int n = (int)(t / C);
+    int local = (id * H + ih) * W + iw;
+    int od_lo, od_hi, oh_lo, oh_hi, ow_lo, ow_hi;
+    r233_adapt_in_range(id, D, OD, &od_lo, &od_hi);
+    r233_adapt_in_range(ih, H, OH, &oh_lo, &oh_hi);
+    r233_adapt_in_range(iw, W, OW, &ow_lo, &ow_hi);
+    long long nc = (long long)(n * C + c);
+    float acc = 0.0f;
+    for (int od = od_lo; od <= od_hi; ++od) {
+        for (int oh = oh_lo; oh <= oh_hi; ++oh) {
+            for (int ow = ow_lo; ow <= ow_hi; ++ow) {
+                long long o = ((nc * OD + od) * OH + oh) * OW + ow;
+                if (arg[o] == local) acc += g[o];
+            }
+        }
+    }
+    dx[idx] = acc;
+}
+"""
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3. 极值归约原生内核（rowwise_min 与 rowwise_max 对称 + 任意轴 axis extreme）
+# ═══════════════════════════════════════════════════════════════════════════
+
+_REDUCE_SOURCE = r"""
+/* ── rowwise min / argmin（与主模块 rowwise_max 对称：并列取第一个） ── */
+extern "C" __global__ void r233_rowwise_min(const float* __restrict__ x, float* out, float* idx,
+                                            int rows, int k) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    int r = (int)blockIdx.x;
+    if (r >= rows || k <= 0) return;
+    const float* row = x + (long long)r * k;
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+    const int nw = (nt + 31) >> 5;
+    float bv = __int_as_float(0x7f800000u);
+    int bi = 0;
+    for (int j = tid; j < k; j += nt) {
+        float v = row[j];
+        if (v < bv) { bv = v; bi = j; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov < bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < nw) ? sv[tid] : __int_as_float(0x7f800000u);
+        int j = (tid < nw) ? si[tid] : 0;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, v, off);
+            int oi = __shfl_down_sync(0xffffffffu, j, off);
+            if (ov < v || (ov == v && oi < j)) { v = ov; j = oi; }
+        }
+        if (tid == 0) { out[r] = v; idx[r] = (float)j; }
+    }
+}
+
+extern "C" __global__ void r233_rowwise_min_bwd(const float* __restrict__ g, const float* __restrict__ idx,
+                                                float* dx, int rows, int k) {
+    int r = (int)blockIdx.x;
+    if (r >= rows || k <= 0) return;
+    float* row = dx + (long long)r * k;
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+    for (int j = tid; j < k; j += nt) row[j] = 0.f;
+    __syncthreads();
+    if (tid == 0) row[(int)idx[r]] = g[r];
+}
+
+/* ── 任意轴 extreme 归约：x 视为 [outer, R, inner]，输出 [outer, inner] ── */
+extern "C" __global__ void r233_axis_extreme_fwd(
+    const float* __restrict__ x, float* __restrict__ out, int* __restrict__ idx,
+    int outer, int R, int inner, int is_max) {
+    long long oi = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)outer * inner;
+    if (oi >= total) return;
+    int i = (int)(oi % inner); int o = (int)(oi / inner);
+    const float* base = x + ((long long)o * R) * inner + i;
+    float best = is_max ? __int_as_float(0xff800000u) : __int_as_float(0x7f800000u);
+    int bi = 0;
+    for (int r = 0; r < R; ++r) {
+        float v = base[(long long)r * inner];
+        if (is_max ? (v > best) : (v < best)) { best = v; bi = r; }
+    }
+    out[oi] = best;
+    idx[oi] = bi;
+}
+
+extern "C" __global__ void r233_axis_extreme_bwd(
+    const float* __restrict__ g, const int* __restrict__ idx, float* __restrict__ dx,
+    int outer, int R, int inner) {
+    long long ii = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)outer * R * inner;
+    if (ii >= total) return;
+    int i = (int)(ii % inner); long long t = ii / inner;
+    int r = (int)(t % R); int o = (int)(t / R);
+    long long oi = (long long)o * inner + i;
+    dx[ii] = (idx[oi] == r) ? g[oi] : 0.0f;
+}
+"""
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 4. 模块加载/发射抽象
+# ═══════════════════════════════════════════════════════════════════════════
+
+_GROUP_SOURCES = {}
+
+
+def _init_groups():
+    if _GROUP_SOURCES:
+        return
+    _GROUP_SOURCES["ewise"] = (_generate_ewise_source(), b"tgai_r233_ewise.cu")
+    _GROUP_SOURCES["pool"] = (_POOL_SOURCE, b"tgai_r233_pool.cu")
+    _GROUP_SOURCES["reduce"] = (_REDUCE_SOURCE, b"tgai_r233_reduce.cu")
+
+
+class NativeKernels:
+    """挂在 CudaRuntime 上的原生内核管理器（懒编译、模块/函数缓存、统一发射）。"""
+
+    def __init__(self, rt):
+        self.rt = rt
+        self._mods = {}          # group -> (module, keep)
+        self._failed = {}        # group -> str(error)
+        self._launched = set()   # kernel names actually launched
+        self._warned = set()
+
+    def _module(self, group):
+        hit = self._mods.get(group)
+        if hit is not None:
+            return hit[0]
+        if group in self._failed:
+            return None
+        src, cu_name = _GROUP_SOURCES[group]
+        try:
+            mod, keep = self.rt._load_optional_module(src, cu_name)
+        except Exception as ex:                       # noqa: BLE001
+            self._failed[group] = repr(ex)
+            if group not in self._warned:
+                self._warned.add(group)
+                sys.stderr.write("[native_kernels] 内核组 %r 编译/加载失败，回退旧实现：%r\n"
+                                 % (group, ex))
+                sys.stderr.flush()
+            return None
+        self._mods[group] = (mod, keep)
+        if not hasattr(self.rt, "_attn_fns"):
+            self.rt._attn_fns = {}
+        return mod
+
+    def launch(self, group, kernel, grid, block, args):
+        mod = self._module(group)
+        if mod is None:
+            return False
+        if not hasattr(self.rt, "_attn_fns"):
+            self.rt._attn_fns = {}
+        self.rt.launch(kernel, grid, block, args, module=mod)
+        self._launched.add(kernel)
+        return True
+
+    def status(self):
+        return {
+            "modules": sorted(self._mods.keys()),
+            "failed": dict(self._failed),
+            "launched": sorted(self._launched),
+        }
+
+
+def _native_disabled():
+    return os.environ.get(_NATIVE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def native_ready():
+    """本机 CUDA + 原生内核可用（不是「已加载」；按组懒加载）。"""
+    if _native_disabled():
+        return False
+    try:
+        rt = _cuda()
+        return bool(rt is not None and rt.free_device_bytes() is not None)
+    except Exception:                                 # noqa: BLE001
+        return False
+
+
+def _get_nk():
+    rt = _cuda()
+    nk = getattr(rt, "_r233_native", None)
+    if nk is None:
+        nk = NativeKernels(rt)
+        setattr(rt, "_r233_native", nk)
+    return rt, nk
+
+
+def native_status():
+    """查看原生内核状态（测试/运维用）：enabled, modules, failed, launched。"""
+    _init_groups()
+    try:
+        rt = _cuda()
+    except Exception as ex:                           # noqa: BLE001
+        return {"available": False, "enabled": not _native_disabled(), "error": repr(ex),
+                "modules": [], "failed": {}, "launched": []}
+    nk = getattr(rt, "_r233_native", None)
+    st = nk.status() if nk is not None else {"modules": [], "failed": {}, "launched": []}
+    st["available"] = bool(rt.free_device_bytes() is not None)
+    st["enabled"] = not _native_disabled()
+    return st
+
+
+def _is_cuda(x):
+    return getattr(x, "device", "cpu") == "cuda"
+
+
+def _c_int(v):
+    return (int(v), ctypes.c_int)
+
+
+def _c_float(v):
+    return (float(v), ctypes.c_float)
+
+
+def _ewise_grid(rt, n, *bufs):
+    """返回 (grid, block, kernel_suffix)：n%4==0 且缓冲 16B 对齐 → vec4，否则标量。"""
+    if rt._vec4_ok(n, *bufs):
+        n4 = n >> 2
+        grid = (max(1, (n4 + 255) // 256), 1, 1)
+        return grid, (256, 1, 1), "_v4"
+    grid = (max(1, (n + 255) // 256), 1, 1)
+    return grid, (256, 1, 1), ""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 5. 公共 Python API（供算子实现调用；返回 None 表示回退）
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def unary(name, input, **params):
+    """原生一元算子前向+autograd。CUDA + 原生可用时返回 Tensor；否则返回 None。"""
+    spec = UNARY_SPECS.get(name)
+    if spec is None:
+        raise KeyError("unknown native unary op %r" % (name,))
+    x = _as_tensor(input)
+    if not _is_cuda(x) or not native_ready():
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    for p in spec.params:
+        if p not in params:
+            raise ValueError("native unary %r 需要参数 %r" % (name, p))
+    pvals = [(float(params[p]), ctypes.c_float) for p in spec.params]
+    xb = x._gpu
+    n = int(xb.n)
+    out = rt.empty(xb.shape, dtype=np.float32)
+    if n > 0:
+        grid, block, sfx = _ewise_grid(rt, n, xb, out)
+        args = [rt._ptr(xb)] + pvals + [rt._ptr(out), _c_int(n)]
+        if not nk.launch("ewise", "%sfwd_%s%s" % (_PREFIX, name, sfx), grid, block, args):
+            return None
+    need = bool(x.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty(xb.shape, dtype=np.float32)
+            if n > 0:
+                grid, block, sfx = _ewise_grid(rt, n, xb, g, dx)
+                args_b = ([rt._ptr(xb), rt._ptr(g)] + pvals +
+                          [rt._ptr(dx), _c_int(n)])
+                if not nk.launch("ewise", "%sbwd_%s%s" % (_PREFIX, name, sfx),
+                                 grid, block, args_b):
+                    raise RuntimeError("native unary %r backward 模块不可用" % (name,))
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def _pool_common(x, mode, dims):
+    """校验并返回 (N, C, spatial_in, spatial_out, kernel, stride, padding) 元组。"""
+    return None
+
+
+def pool2d(x, mode, kernel, stride, padding, count_include_pad=True, divisor_override=None,
+           ceil_mode=False):
+    """固定 2D 池化原生内核（avg/max）。x: CUDA [N,C,H,W]。返回 Tensor 或 None。"""
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready() or len(tuple(x.shape)) != 4:
+        return None
+    if mode not in ("avg", "max"):
+        return None
+    N, C, H, W = (int(s) for s in x.shape)
+    kh, kw = (int(kernel[0]), int(kernel[1])) if isinstance(kernel, (tuple, list)) else (int(kernel), int(kernel))
+    st = kernel if stride is None else stride
+    sh, sw = (int(st[0]), int(st[1])) if isinstance(st, (tuple, list)) else (int(st), int(st))
+    ph, pw = (int(padding[0]), int(padding[1])) if isinstance(padding, (tuple, list)) else (int(padding), int(padding))
+    if kh <= 0 or kw <= 0 or sh <= 0 or sw <= 0:
+        return None
+    if ceil_mode:
+        oh = -((-(H + 2 * ph - kh)) // sh) + 1
+        ow = -((-(W + 2 * pw - kw)) // sw) + 1
+        if oh > 1 and (oh - 1) * sh >= H + ph:
+            oh -= 1
+        if ow > 1 and (ow - 1) * sw >= W + pw:
+            ow -= 1
+    else:
+        oh = (H + 2 * ph - kh) // sh + 1
+        ow = (W + 2 * pw - kw) // sw + 1
+    if oh <= 0 or ow <= 0:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    xi = x._gpu
+    out_shape = (N, C, oh, ow)
+    yb = rt.empty(out_shape, dtype=np.float32)
+    need = bool(x.requires_grad)
+    if mode == "avg":
+        div_ov = -1.0 if divisor_override is None else float(divisor_override)
+        cip = 1 if count_include_pad else 0
+        geom = [_c_int(N), _c_int(C), _c_int(H), _c_int(W), _c_int(oh), _c_int(ow),
+                _c_int(kh), _c_int(kw), _c_int(sh), _c_int(sw), _c_int(ph), _c_int(pw),
+                _c_int(cip), _c_float(div_ov)]
+        total = N * C * oh * ow
+        grid = (max(1, (total + 255) // 256), 1, 1)
+        if not nk.launch("pool", _PREFIX + "avgpool2d_fwd", grid, (256, 1, 1),
+                         [rt._ptr(xi), rt._ptr(yb)] + geom):
+            return None
+        out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+        if need:
+            def bw(g, grads):
+                dx = rt.empty((N, C, H, W), dtype=np.float32)
+                tin = N * C * H * W
+                nk.launch("pool", _PREFIX + "avgpool2d_bwd",
+                          (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(g), rt._ptr(dx)] + geom)
+                _acc(grads, x, dx)
+            out_t._backward = bw
+        return out_t
+    # max
+    argb = rt.empty(out_shape, dtype=np.int32)
+    geom = [_c_int(N), _c_int(C), _c_int(H), _c_int(W), _c_int(oh), _c_int(ow),
+            _c_int(kh), _c_int(kw), _c_int(sh), _c_int(sw), _c_int(ph), _c_int(pw)]
+    total = N * C * oh * ow
+    grid = (max(1, (total + 255) // 256), 1, 1)
+    if not nk.launch("pool", _PREFIX + "maxpool2d_fwd", grid, (256, 1, 1),
+                     [rt._ptr(xi), rt._ptr(yb), rt._ptr(argb)] + geom):
+        return None
+    out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty((N, C, H, W), dtype=np.float32)
+            tin = N * C * H * W
+            nk.launch("pool", _PREFIX + "maxpool2d_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(argb), rt._ptr(dx)] + geom)
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def pool3d(x, mode, kernel, stride, padding, count_include_pad=True, divisor_override=None,
+           ceil_mode=False):
+    """固定 3D 池化原生内核（avg/max）。x: CUDA [N,C,D,H,W]。返回 Tensor 或 None。"""
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready() or len(tuple(x.shape)) != 5:
+        return None
+    if mode not in ("avg", "max"):
+        return None
+    N, C, D, H, W = (int(s) for s in x.shape)
+    kd, kh, kw = _triple3(kernel)
+    st = kernel if stride is None else stride
+    sd, sh, sw = _triple3(st)
+    pd, ph, pw = _triple3(padding)
+    if kd <= 0 or kh <= 0 or kw <= 0 or sd <= 0 or sh <= 0 or sw <= 0:
+        return None
+
+    def _osz(n, k, s, p):
+        if ceil_mode:
+            o = -((-(n + 2 * p - k)) // s) + 1
+            if o > 1 and (o - 1) * s >= n + p:
+                o -= 1
+            return o
+        return (n + 2 * p - k) // s + 1
+    od, oh, ow = _osz(D, kd, sd, pd), _osz(H, kh, sh, ph), _osz(W, kw, sw, pw)
+    if od <= 0 or oh <= 0 or ow <= 0:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    xi = x._gpu
+    out_shape = (N, C, od, oh, ow)
+    yb = rt.empty(out_shape, dtype=np.float32)
+    need = bool(x.requires_grad)
+    if mode == "avg":
+        div_ov = -1.0 if divisor_override is None else float(divisor_override)
+        cip = 1 if count_include_pad else 0
+        geom = [_c_int(N), _c_int(C), _c_int(D), _c_int(H), _c_int(W),
+                _c_int(od), _c_int(oh), _c_int(ow),
+                _c_int(kd), _c_int(kh), _c_int(kw), _c_int(sd), _c_int(sh), _c_int(sw),
+                _c_int(pd), _c_int(ph), _c_int(pw), _c_int(cip), _c_float(div_ov)]
+        total = N * C * od * oh * ow
+        grid = (max(1, (total + 255) // 256), 1, 1)
+        if not nk.launch("pool", _PREFIX + "avgpool3d_fwd", grid, (256, 1, 1),
+                         [rt._ptr(xi), rt._ptr(yb)] + geom):
+            return None
+        out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+        if need:
+            def bw(g, grads):
+                dx = rt.empty((N, C, D, H, W), dtype=np.float32)
+                tin = N * C * D * H * W
+                nk.launch("pool", _PREFIX + "avgpool3d_bwd",
+                          (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(g), rt._ptr(dx)] + geom)
+                _acc(grads, x, dx)
+            out_t._backward = bw
+        return out_t
+    argb = rt.empty(out_shape, dtype=np.int32)
+    geom = [_c_int(N), _c_int(C), _c_int(D), _c_int(H), _c_int(W),
+            _c_int(od), _c_int(oh), _c_int(ow),
+            _c_int(kd), _c_int(kh), _c_int(kw), _c_int(sd), _c_int(sh), _c_int(sw),
+            _c_int(pd), _c_int(ph), _c_int(pw)]
+    total = N * C * od * oh * ow
+    grid = (max(1, (total + 255) // 256), 1, 1)
+    if not nk.launch("pool", _PREFIX + "maxpool3d_fwd", grid, (256, 1, 1),
+                     [rt._ptr(xi), rt._ptr(yb), rt._ptr(argb)] + geom):
+        return None
+    out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty((N, C, D, H, W), dtype=np.float32)
+            tin = N * C * D * H * W
+            nk.launch("pool", _PREFIX + "maxpool3d_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(argb), rt._ptr(dx)] + geom)
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def _triple3(v):
+    if isinstance(v, (tuple, list)):
+        return int(v[0]), int(v[1]), int(v[2])
+    return int(v), int(v), int(v)
+
+
+def adaptive_pool2d(x, out_h, out_w, mode):
+    """adaptive avg/max pool2d 原生内核。x: CUDA [N,C,H,W]。返回 Tensor 或 None。"""
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready() or len(tuple(x.shape)) != 4:
+        return None
+    if mode not in ("avg", "max"):
+        return None
+    N, C, H, W = (int(s) for s in x.shape)
+    OH, OW = int(out_h), int(out_w)
+    if OH <= 0 or OW <= 0:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    xi = x._gpu
+    out_shape = (N, C, OH, OW)
+    yb = rt.empty(out_shape, dtype=np.float32)
+    need = bool(x.requires_grad)
+    geom = [_c_int(N), _c_int(C), _c_int(H), _c_int(W), _c_int(OH), _c_int(OW)]
+    total = N * C * OH * OW
+    grid = (max(1, (total + 255) // 256), 1, 1)
+    if mode == "avg":
+        if not nk.launch("pool", _PREFIX + "adaptavg2d_fwd", grid, (256, 1, 1),
+                         [rt._ptr(xi), rt._ptr(yb)] + geom):
+            return None
+        out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+        if need:
+            def bw(g, grads):
+                dx = rt.empty((N, C, H, W), dtype=np.float32)
+                tin = N * C * H * W
+                nk.launch("pool", _PREFIX + "adaptavg2d_bwd",
+                          (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(g), rt._ptr(dx)] + geom)
+                _acc(grads, x, dx)
+            out_t._backward = bw
+        return out_t
+    argb = rt.empty(out_shape, dtype=np.int32)
+    if not nk.launch("pool", _PREFIX + "adaptmax2d_fwd", grid, (256, 1, 1),
+                     [rt._ptr(xi), rt._ptr(yb), rt._ptr(argb)] + geom):
+        return None
+    out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty((N, C, H, W), dtype=np.float32)
+            tin = N * C * H * W
+            nk.launch("pool", _PREFIX + "adaptmax2d_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(argb), rt._ptr(dx)] + geom)
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def adaptive_pool3d(x, out_d, out_h, out_w, mode):
+    """adaptive avg/max pool3d 原生内核。x: CUDA [N,C,D,H,W]。返回 Tensor 或 None。"""
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready() or len(tuple(x.shape)) != 5:
+        return None
+    if mode not in ("avg", "max"):
+        return None
+    N, C, D, H, W = (int(s) for s in x.shape)
+    OD, OH, OW = int(out_d), int(out_h), int(out_w)
+    if OD <= 0 or OH <= 0 or OW <= 0:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    xi = x._gpu
+    out_shape = (N, C, OD, OH, OW)
+    yb = rt.empty(out_shape, dtype=np.float32)
+    need = bool(x.requires_grad)
+    geom = [_c_int(N), _c_int(C), _c_int(D), _c_int(H), _c_int(W),
+            _c_int(OD), _c_int(OH), _c_int(OW)]
+    total = N * C * OD * OH * OW
+    grid = (max(1, (total + 255) // 256), 1, 1)
+    if mode == "avg":
+        if not nk.launch("pool", _PREFIX + "adaptavg3d_fwd", grid, (256, 1, 1),
+                         [rt._ptr(xi), rt._ptr(yb)] + geom):
+            return None
+        out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+        if need:
+            def bw(g, grads):
+                dx = rt.empty((N, C, D, H, W), dtype=np.float32)
+                tin = N * C * D * H * W
+                nk.launch("pool", _PREFIX + "adaptavg3d_bwd",
+                          (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                          [rt._ptr(g), rt._ptr(dx)] + geom)
+                _acc(grads, x, dx)
+            out_t._backward = bw
+        return out_t
+    argb = rt.empty(out_shape, dtype=np.int32)
+    if not nk.launch("pool", _PREFIX + "adaptmax3d_fwd", grid, (256, 1, 1),
+                     [rt._ptr(xi), rt._ptr(yb), rt._ptr(argb)] + geom):
+        return None
+    out_t = Tensor._from_gpu(yb, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty((N, C, D, H, W), dtype=np.float32)
+            tin = N * C * D * H * W
+            nk.launch("pool", _PREFIX + "adaptmax3d_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(argb), rt._ptr(dx)] + geom)
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def extreme(x, dim=None, keepdim=False, is_max=True):
+    """原生 amax/amin 归约（CUDA f32 连续）。返回 Tensor 或 None（回退）。"""
+    x = _as_tensor(x)
+    if not _is_cuda(x) or not native_ready():
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    shape = tuple(int(s) for s in x.shape)
+    if len(shape) == 0:
+        return None
+    xb = x._gpu
+    if getattr(xb, "dtype", None) != np.float32:
+        return None
+    ndim = len(shape)
+    d = None if dim is None else (int(dim) % ndim)
+    need = bool(x.requires_grad)
+    if d is None or d == ndim - 1:
+        if d is None:
+            n = int(xb.n)
+            if n <= 0:
+                return None
+            rows, k = 1, n
+            xbuf = rt.reshape(xb, (n,))
+        else:
+            k = shape[-1]
+            rows = int(xb.n) // k if k > 0 else 0
+            if rows <= 0 or k <= 0:
+                return None
+            xbuf = xb
+        val = rt.empty((rows,), dtype=np.float32)
+        idx = rt.empty((rows,), dtype=np.float32)
+        if is_max:
+            val, idx = rt.rowwise_max(xbuf)
+        else:
+            if not nk.launch("reduce", _PREFIX + "rowwise_min", (rows, 1, 1), (256, 1, 1),
+                             [rt._ptr(xbuf), rt._ptr(val), rt._ptr(idx),
+                              _c_int(rows), _c_int(k)]):
+                return None
+        if d is None:
+            out_shape = tuple(1 for _ in shape) if keepdim else ()
+        else:
+            out_shape = shape[:-1] + ((1,) if keepdim else ())
+        valb = rt.reshape(val, out_shape)
+        out_t = Tensor._from_gpu(valb, requires_grad=need, _parents=(x,) if need else ())
+        if need:
+            def bw(g, grads):
+                gflat = rt.reshape(g, (rows,))
+                if d is None:
+                    flat_shape = (k,)
+                else:
+                    flat_shape = shape
+                if is_max:
+                    dx = rt.rowwise_max_bwd(gflat, idx, flat_shape)
+                else:
+                    dx = rt.empty(flat_shape, dtype=np.float32)
+                    nk.launch("reduce", _PREFIX + "rowwise_min_bwd", (rows, 1, 1), (256, 1, 1),
+                              [rt._ptr(gflat), rt._ptr(idx), rt._ptr(dx),
+                               _c_int(rows), _c_int(k)])
+                if d is None:
+                    dx = rt.reshape(dx, shape)
+                _acc(grads, x, dx)
+            out_t._backward = bw
+        return out_t
+    # 任意非末维：x 视为 [outer, R, inner]
+    outer = 1
+    for s in shape[:d]:
+        outer *= s
+    R = shape[d]
+    inner = 1
+    for s in shape[d + 1:]:
+        inner *= s
+    if outer <= 0 or R <= 0 or inner <= 0:
+        return None
+    out_n = outer * inner
+    out_shape = shape[:d] + ((1,) if keepdim else ()) + shape[d + 1:]
+    outb = rt.empty((out_n,), dtype=np.float32)
+    idxb = rt.empty((out_n,), dtype=np.int32)
+    grid = (max(1, (out_n + 255) // 256), 1, 1)
+    if not nk.launch("reduce", _PREFIX + "axis_extreme_fwd", grid, (256, 1, 1),
+                     [rt._ptr(xb), rt._ptr(outb), rt._ptr(idxb),
+                      _c_int(outer), _c_int(R), _c_int(inner),
+                      _c_int(1 if is_max else 0)]):
+        return None
+    valb = rt.reshape(outb, out_shape)
+    out_t = Tensor._from_gpu(valb, requires_grad=need, _parents=(x,) if need else ())
+    if need:
+        def bw(g, grads):
+            gflat = rt.reshape(g, (out_n,))
+            dx = rt.empty(shape, dtype=np.float32)
+            tin = outer * R * inner
+            nk.launch("reduce", _PREFIX + "axis_extreme_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(gflat), rt._ptr(idxb), rt._ptr(dx),
+                       _c_int(outer), _c_int(R), _c_int(inner)])
+            _acc(grads, x, dx)
+        out_t._backward = bw
+    return out_t

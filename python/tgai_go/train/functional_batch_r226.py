@@ -29,14 +29,22 @@ def hardsigmoid(input):
     R230：改为 relu6(x+3)/6 —— 原生激活内核（CUDA 快 ~50×），relu6 在 0/6 边界梯度=0，
     值与边界梯度都和 torch 2.13 一致（R226 的 where 版要比较→D2H→h2d，1M 元素 21 ms）。
     """
-    from . import relu6 as _relu6
     x = _as_tensor(input)
+    from .native_kernels import unary as _native_unary
+    res = _native_unary("hardsigmoid", x)
+    if res is not None:
+        return res
+    from . import relu6 as _relu6
     return _relu6(x + 3.0) * (1.0 / 6.0)
 
 
 def hardswish(input):
     """F.hardswish: x * relu6(x+3) / 6（边界梯度同 torch 2.13：x=-3→0, x=+3→1）。"""
     x = _as_tensor(input)
+    from .native_kernels import unary as _native_unary
+    res = _native_unary("hardswish", x)
+    if res is not None:
+        return res
     from . import relu6 as _relu6
     return x * (_relu6(x + 3.0) * (1.0 / 6.0))
 
@@ -44,12 +52,20 @@ def hardswish(input):
 def softsign(input):
     """F.softsign: x / (1 + |x|)。"""
     x = _as_tensor(input)
+    from .native_kernels import unary as _native_unary
+    res = _native_unary("softsign", x)
+    if res is not None:
+        return res
     return x / (1.0 + x.abs())
 
 
 def reciprocal(input):
     """torch.reciprocal: 1/x（用 ones_like(x)/x，避免 float/Tensor 混用 CPU+CUDA 报错）。"""
     x = _as_tensor(input)
+    from .native_kernels import unary as _native_unary
+    res = _native_unary("reciprocal", x)
+    if res is not None:
+        return res
     from . import ones_like as _ones_like
     return _ones_like(x) / x
 
@@ -57,6 +73,10 @@ def reciprocal(input):
 def threshold(input, threshold, value):
     """F.threshold: x > threshold ? x : value（严格大于；边界点取 value）。"""
     x = _as_tensor(input)
+    from .native_kernels import unary as _native_unary
+    res = _native_unary("threshold", x, thr=float(threshold), value=float(value))
+    if res is not None:
+        return res
     return _where_scalar(x > float(threshold), x, float(value))
 
 

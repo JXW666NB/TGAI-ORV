@@ -129,6 +129,15 @@ def _pool2d(x, kernel, stride, padding, mode, count_include_pad=True, divisor_ov
     kh, kw = _pair(kernel)
     sh, sw = _pair(stride if stride is not None else kernel)
     ph, pw = _pair(padding)
+    if getattr(x, "device", "cpu") == "cuda":
+        # R233: 原生池化内核（fwd+bwd），避免主机 plan/gather/argmax 往返
+        from .native_kernels import pool2d as _native_pool2d
+        _res = _native_pool2d(x, mode, (kh, kw), (sh, sw), (ph, pw),
+                              count_include_pad=count_include_pad,
+                              divisor_override=divisor_override,
+                              ceil_mode=ceil_mode)
+        if _res is not None:
+            return _res
     oh, ow, idx, valid, inpad = _pool_plan(N, C, H, W, kh, kw, sh, sw, ph, pw, ceil_mode=ceil_mode)
     k = kh * kw
     P = N * C * oh * ow

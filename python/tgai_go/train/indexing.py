@@ -1212,6 +1212,11 @@ def _prod_cuda(t, dim, keepdim):
 
 def _extreme_cuda(t, dim, keepdim, is_max):
     """R158: CUDA amax/amin host-fallback（numpy 前向；grad 到第一个极值位置，同 CPU）。"""
+    # R233: 原生 amax/amin 归约内核（rowwise min/max + 任意轴 axis extreme）；不可用/非 f32 回退旧 host 路径
+    from . import native_kernels as _native233
+    _res = _native233.extreme(t, dim=dim, keepdim=keepdim, is_max=is_max)
+    if _res is not None:
+        return _res
     from . import _cuda as _cuda_fn, _acc
     rt = _cuda_fn()
     a = np.asarray(t.to_numpy(), np.float32)

@@ -133,6 +133,15 @@ def _pool3d(x, kernel, stride, padding, mode, count_include_pad=True,
         raise ValueError("pool3d 输出尺寸非正（D=%d H=%d W=%d k=%d,%d,%d s=%d,%d,%d p=%d,%d,%d → %d,%d,%d）"
                          % (D, H, W, kd, kh, kw, sd, sh, sw, pd, ph, pw, od, oh, ow))
     k = kd * kh * kw
+    if getattr(x, "device", "cpu") == "cuda":
+        # R233: 原生 3D 池化内核（fwd+bwd）
+        from .native_kernels import pool3d as _native_pool3d
+        _res = _native_pool3d(x, mode, (kd, kh, kw), (sd, sh, sw), (pd, ph, pw),
+                              count_include_pad=count_include_pad,
+                              divisor_override=divisor_override,
+                              ceil_mode=ceil_mode)
+        if _res is not None:
+            return _res
     if mode == "avg" and k <= 64:
         # R230: 切片+stack+sum 快路径（3×3×3=27 个切片，原生内核；比 884k 大 gather 快）
         return _avg_pool3d_slices(x, N, C, D, H, W, kd, kh, kw, sd, sh, sw,
@@ -330,6 +339,22 @@ def _adaptive_avg_pool_gather(x, out_shape):
     if any(o <= 0 for o in out_shape):
         raise ValueError("adaptive_avg_pool: 输出尺寸必须为正，收到 %r" % (out_shape,))
     N, C = shp[0], shp[1]
+    if getattr(x, "device", "cpu") == "cuda":
+        # R233: 原生 adaptive avg pool 内核（1D 经 H=1 视图复用 2D；3D 用 3D 内核）
+        from .native_kernels import (adaptive_pool2d as _nat_ap2,
+                                     adaptive_pool3d as _nat_ap3)
+        if nd == 1:
+            _y = _nat_ap2(x.reshape(N, C, 1, in_shape[0]), 1, out_shape[0], "avg")
+            if _y is not None:
+                return _y.reshape(N, C, out_shape[0])
+        elif nd == 2:
+            _y = _nat_ap2(x, out_shape[0], out_shape[1], "avg")
+            if _y is not None:
+                return _y
+        elif nd == 3:
+            _y = _nat_ap3(x, out_shape[0], out_shape[1], out_shape[2], "avg")
+            if _y is not None:
+                return _y
     key = (N, C, in_shape, out_shape)
     hit = _ADAPTIVE_PLAN_CACHE.get(key)
     if hit is None:
@@ -494,6 +519,22 @@ def _adaptive_max_pool_gather(x, out_shape, return_indices=False):
     if any(o <= 0 for o in out_shape):
         raise ValueError("adaptive_max_pool: 输出尺寸必须为正，收到 %r" % (out_shape,))
     N, C = shp[0], shp[1]
+    if (not return_indices) and getattr(x, "device", "cpu") == "cuda":
+        # R233: 原生 adaptive max pool 内核（return_indices=True 仍走旧 gather 路径以保证 indices 语义）
+        from .native_kernels import (adaptive_pool2d as _nat_ap2,
+                                     adaptive_pool3d as _nat_ap3)
+        if nd == 1:
+            _y = _nat_ap2(x.reshape(N, C, 1, in_shape[0]), 1, out_shape[0], "max")
+            if _y is not None:
+                return _y.reshape(N, C, out_shape[0])
+        elif nd == 2:
+            _y = _nat_ap2(x, out_shape[0], out_shape[1], "max")
+            if _y is not None:
+                return _y
+        elif nd == 3:
+            _y = _nat_ap3(x, out_shape[0], out_shape[1], out_shape[2], "max")
+            if _y is not None:
+                return _y
     idx_full, K, P, nc, plane, sentinel, idx_sp, valid, oshape = _adaptive_max_plan(
         N, C, in_shape, out_shape)
     # 尾哨兵 = -inf，无效槽从哨兵取；梯度不会流向被选中的无效槽（至少有一个有效元素）

@@ -35,6 +35,14 @@ def _cpu_data(t):
     return np.asarray(t.data, np.float32)
 
 
+def _try_native_unary(name, t, **params):
+    """R233: CUDA 原生一元内核（native_kernels）；CPU/不可用时返回 None 走旧实现。"""
+    if getattr(t, "device", "cpu") != "cuda":
+        return None
+    from .native_kernels import unary as _native_unary
+    return _native_unary(name, t, **params)
+
+
 def _unary_masked(t, fwd, bwd, name=""):
     """CPU numpy fwd/bwd with mask constants; autograd flows to t from masks only."""
     x = _cpu_data(t).astype(np.float64)
@@ -59,6 +67,9 @@ def _unary_masked(t, fwd, bwd, name=""):
 def relu6(input):
     """torch.nn.functional.relu6: min(max(x,0),6)；梯度 1 仅当 0<x<6（边界 0，同 torch）。"""
     t = _as_tensor(input)
+    res = _try_native_unary("relu6", t)
+    if res is not None:
+        return res
     if getattr(t, "device", "cpu") == "cuda":
         return _relu6_cuda(t)
     x = _cpu_data(t).astype(np.float64)
@@ -76,6 +87,9 @@ def relu6(input):
 def hardtanh(input, min_val=-1.0, max_val=1.0):
     """torch.nn.functional.hardtanh(x, min_val=-1, max_val=1)；边界梯度 0（torch）。"""
     t = _as_tensor(input)
+    res = _try_native_unary("hardtanh", t, lo=float(min_val), hi=float(max_val))
+    if res is not None:
+        return res
     if getattr(t, "device", "cpu") == "cuda":
         return _hardtanh_cuda(t, float(min_val), float(max_val))
     lo, hi = float(min_val), float(max_val)
@@ -98,6 +112,9 @@ def hardtanh(input, min_val=-1.0, max_val=1.0):
 def celu(input, alpha=1.0):
     """torch.nn.functional.celu: max(0,x) + min(0, alpha*(exp(x/alpha)-1))；x=0 导数 1（torch）。"""
     t = _as_tensor(input)
+    res = _try_native_unary("celu", t, alpha=float(alpha))
+    if res is not None:
+        return res
     if getattr(t, "device", "cpu") == "cuda":
         return _celu_cuda(t, float(alpha))
     a = float(alpha)
@@ -117,6 +134,9 @@ def celu(input, alpha=1.0):
 def tanhshrink(input):
     """torch.nn.functional.tanhshrink: x - tanh(x)（组合，可微）。"""
     t = _as_tensor(input)
+    res = _try_native_unary("tanhshrink", t)
+    if res is not None:
+        return res
     return t - t.tanh()
 
 
@@ -127,6 +147,9 @@ def tanhshrink(input):
 def hardshrink(input, lambd=0.5):
     """torch.nn.functional.hardshrink: x if |x|>lambd else 0；梯度 1 if |x|>lambd else 0."""
     t = _as_tensor(input)
+    res = _try_native_unary("hardshrink", t, lambd=float(lambd))
+    if res is not None:
+        return res
     if getattr(t, "device", "cpu") == "cuda":
         return _hardshrink_cuda(t, float(lambd))
     lam = float(lambd)
@@ -145,6 +168,9 @@ def hardshrink(input, lambd=0.5):
 def softshrink(input, lambd=0.5):
     """torch.nn.functional.softshrink: x-lambd if x>lambd; x+lambd if x<-lambd; else 0（梯度 1/1/0）."""
     t = _as_tensor(input)
+    res = _try_native_unary("softshrink", t, lambd=float(lambd))
+    if res is not None:
+        return res
     if getattr(t, "device", "cpu") == "cuda":
         return _softshrink_cuda(t, float(lambd))
     lam = float(lambd)
@@ -168,6 +194,9 @@ def softshrink(input, lambd=0.5):
 def logsigmoid(input):
     """torch.nn.functional.logsigmoid: log(sigmoid(x)) = -softplus(-x)；稳定实现，可微。"""
     t = _as_tensor(input)
+    res = _try_native_unary("logsigmoid", t)
+    if res is not None:
+        return res
     if getattr(t, "device", "cpu") == "cuda":
         return _logsigmoid_cuda(t)
     from .functional_extra import softplus as _sp
