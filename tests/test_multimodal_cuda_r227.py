@@ -137,19 +137,20 @@ def test_cuda_adamw_fused_table_handles_reallocated_gradients():
     rt = T._cuda()
     rng = np.random.default_rng(0)
     shapes = [(24,), (32, 24), (50, 24)]
+    p0 = [rng.normal(0, 0.1, s).astype(np.float32) for s in shapes]
+    grad_steps = [[rng.normal(0, 0.01, s).astype(np.float32) for s in shapes]
+                  for _ in range(4)]
 
     def run(fused):
         rt.fused_adamw = fused
-        ps = [T.tensor(rng.normal(0, 0.1, s).astype(np.float32),
-                       requires_grad=True).cuda() for s in shapes]
+        ps = [T.tensor(a.copy(), requires_grad=True).cuda() for a in p0]
         opt = T.optim.AdamW(ps, lr=1e-2, weight_decay=0.01)
         outs = []
-        for _ in range(4):
+        for gs in grad_steps:
             junk = T.tensor(np.zeros((1024, 1024), np.float32), device="cuda")
             del junk                                     # 扰动分配器，让下一步的 grad 换地址
-            gs = [rng.normal(0, 0.01, s).astype(np.float32) for s in shapes]
             for p, g in zip(ps, gs):
-                p.grad = T.tensor(g, device="cuda")      # 每步新建 grad buffer
+                p.grad = T.tensor(g.copy(), device="cuda")   # 每步新建 grad buffer
             opt.step()
             opt.zero_grad()
             outs.append(np.concatenate([p.to_numpy().ravel() for p in ps]))
