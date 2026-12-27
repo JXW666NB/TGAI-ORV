@@ -3399,7 +3399,8 @@ class _Functional:
 
     @staticmethod
     def scaled_dot_product_attention(q, k, v, causal=False, is_causal=None,
-                                   scale=None, lowmem=None, attn_mask=None):
+                                   scale=None, lowmem=None, attn_mask=None,
+                                   enable_gqa=False):
         """与 torch 的 `F.scaled_dot_product_attention` 兼容的入口。
 
         两种输入都可：
@@ -3407,8 +3408,20 @@ class _Functional:
           * `[B, H, S, Dh]` —— **torch 的写法**，自动展平并在返回时还原
 
         其它参数与 `_sdpa_impl` 完全一致。`attn_mask` 为加性掩码（0 / -inf）。
+        `enable_gqa=True`（torch 2.5+）：k/v 的 head 数 Hkv 整除 Hq，每个 kv head
+        连续重复 Hq/Hkv 次（torch 的 repeat_interleave 语义）；只支持 4D 输入。
         """
         rank = len(tuple(q.shape))
+        if enable_gqa:
+            if rank != 4:
+                raise ValueError("enable_gqa 需要 4D [B,H,S,D] 输入（3D 展平形式推断不出 head 数）")
+            hq, hkv = int(q.shape[1]), int(k.shape[1])
+            if hkv != hq:
+                if hq % hkv:
+                    raise ValueError("enable_gqa: Hq=%d 不能被 Hkv=%d 整除" % (hq, hkv))
+                rep = hq // hkv
+                k = repeat_interleave(k, rep, dim=1)
+                v = repeat_interleave(v, rep, dim=1)
         if rank != 4:
             return _Functional._sdpa_impl(q, k, v, causal=causal,
                                           is_causal=is_causal,
@@ -3426,6 +3439,49 @@ class _Functional:
                                      scale=scale, lowmem=lowmem,
                                      attn_mask=attn_mask)
         return out.reshape(B, H, S, Dh)
+
+    @staticmethod
+    def varlen_attention(q, k, v, cu_seqlens, *, causal=True, scale=None,
+                         enable_gqa=False):
+        """Packed 序列的块对角注意力（**不物化 S×S 掩码**）。
+
+        q: [T, Hq, Dh]；k/v: [T, Hkv, Dh]；cu_seqlens: [B+1]（0 起、T 止、单调）。
+        等价于「每段各做一次 SDPA（causal=段内下三角，段间互不可见）」；空段可跳过。
+        返回 [T, Hq, Dh]。`enable_gqa=True` 同 scaled_dot_product_attention。
+
+        为什么：packed 训练用 [S,S] 加性 mask 要 O(S²) 内存（S=32k fp32 → 4GB）；
+        这里按段切片算 Σ n_i²，不需要任何 mask 张量（每段仍可走 CUDA 融合核）。
+        """
+        Tlen = int(q.shape[0])
+        Hq = int(q.shape[1])
+        cu = np.asarray(cu_seqlens, dtype=np.int64).reshape(-1)
+        if cu.size < 2 or int(cu[0]) != 0 or int(cu[-1]) != Tlen:
+            raise ValueError("varlen_attention: cu_seqlens 必须从 0 到 T=%d，收到 %r"
+                             % (Tlen, cu[:6].tolist()))
+        if np.any(np.diff(cu) < 0):
+            raise ValueError("varlen_attention: cu_seqlens 必须单调不减")
+        if enable_gqa and int(k.shape[1]) != Hq:
+            hkv = int(k.shape[1])
+            if Hq % hkv:
+                raise ValueError("varlen_attention: Hq=%d 不能被 Hkv=%d 整除" % (Hq, hkv))
+            k = repeat_interleave(k, Hq // hkv, dim=1)
+            v = repeat_interleave(v, Hq // hkv, dim=1)
+        outs = []
+        for i in range(int(cu.size) - 1):
+            s, e = int(cu[i]), int(cu[i + 1])
+            if e <= s:
+                continue
+            qi = q[s:e].permute(1, 0, 2)       # [Hq, n, Dh]
+            ki = k[s:e].permute(1, 0, 2)
+            vi = v[s:e].permute(1, 0, 2)
+            oi = _Functional._sdpa_impl(qi, ki, vi, causal=causal,
+                                        scale=scale, lowmem=None)
+            outs.append(oi.permute(1, 0, 2))   # [n, Hq, Dh]
+        if not outs:
+            return q * 0.0
+        if len(outs) == 1:
+            return outs[0]
+        return cat(outs, dim=0)
 
     @staticmethod
     def _sdpa_impl(q: Tensor, k: Tensor, v: Tensor, causal=False, is_causal=None,
@@ -3549,6 +3605,7 @@ class _Functional:
 
 
 functional = _Functional()
+varlen_attention = _Functional.varlen_attention
 
 
 # ─────────────────── 梯度检查点（activation recompute） ───────────────────
