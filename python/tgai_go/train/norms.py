@@ -18,10 +18,16 @@ from . import Tensor, _as_tensor, nn
 __all__ = ["LayerNorm", "group_norm", "GroupNorm", "AdaLNZero", "apply_adaln_gate"]
 
 
-class LayerNorm(object):
-    """归一化最后一维（torch 语义：eps 加在方差上，含可学习的 gamma/beta）。"""
+class LayerNorm(nn.Module):
+    """归一化最后一维（torch 语义：eps 加在方差上，含可学习的 gamma/beta）。
+
+    R227：改成 `nn.Module` 子类（之前是普通 object）——否则挂在 Module 里时
+    weight/bias **不会被注册**：`parameters()` 缺它们（训练时永远停在 gamma=1/beta=0），
+    `state_dict()` 也不含它们、checkpoint 加载不回去。
+    """
 
     def __init__(self, normalized_shape, eps=1e-5, elementwise_affine=True):
+        super().__init__()
         dim = int(normalized_shape) if not isinstance(normalized_shape, (tuple, list)) \
             else int(np.prod(normalized_shape))
         self.normalized_shape = (dim,)
@@ -34,10 +40,7 @@ class LayerNorm(object):
             self.weight = None
             self.bias = None
 
-    def parameters(self):
-        return [p for p in (self.weight, self.bias) if p is not None]
-
-    def __call__(self, x):
+    def forward(self, x):
         x = _as_tensor(x)
         if not len(x.shape):
             raise ValueError("LayerNorm 需要至少 1 维输入。修法：传 [..., dim] 形状的张量")
@@ -48,8 +51,9 @@ class LayerNorm(object):
         mu = x.mean(axis=-1, keepdims=True)
         xc = x - mu
         var = (xc * xc).mean(axis=-1, keepdims=True)
-        inv = 1.0 / (var + self.eps).sqrt()
-        y = xc * inv
+        # R227: 不用 `1.0 / tensor`（CUDA 上 __rtruediv__ 会把标量放 CPU → 混设备报错）；
+        # 直接 xc / sqrt(var+eps)（Tensor/Tensor，CPU/CUDA 都安全，与 group_norm 一致）。
+        y = xc / (var + float(self.eps)).sqrt()
         if self.elementwise_affine:
             y = y * self.weight + self.bias
         return y
