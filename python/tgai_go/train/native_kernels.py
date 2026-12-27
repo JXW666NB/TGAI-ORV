@@ -63,6 +63,7 @@ __all__ = [
     "native_status", "unary", "pool1d", "pool2d", "pool3d", "adaptive_pool2d",
     "adaptive_pool3d", "extreme", "conv2d", "instance_norm",
     "pad", "unfold", "glu", "bicubic2d", "conv_transpose1d", "overlap_add",
+    "fft_real", "ifft_packed", "spectrum_power", "mel_project",
 ]
 
 _NATIVE_ENV = "TG_NO_NATIVE"
@@ -1690,6 +1691,223 @@ extern "C" __global__ void r233_bicubic_h_bwd(
 }
 """
 
+_FFT_SOURCE = r"""
+/* ── R239: native radix-2 FFT（power-of-2 N ≤ 4096；一块处理一行，动态 shared 8*N 字节）──
+ * 约定：dir=+1 → 正变换 e^{-i 2πkt/N}（未归一化）；dir=-1 → 逆变换 e^{+i 2πkt/N}（未归一化）。
+ * r233_fft_inplace：自然序输入 → 位反转置换 → 迭代 DIT 蝶形（每级 __syncthreads）。
+ */
+__device__ __forceinline__ void r233_fft_inplace(float* sm, int N, int tid, int nt, int dir) {
+    int bits = 0;
+    while ((1 << bits) < N) ++bits;
+    for (int i = tid; i < N; i += nt) {
+        int r = 0, v = i;
+        for (int b = 0; b < bits; ++b) { r = (r << 1) | (v & 1); v >>= 1; }
+        if (i < r) {
+            float tr = sm[2 * i], ti = sm[2 * i + 1];
+            sm[2 * i] = sm[2 * r]; sm[2 * i + 1] = sm[2 * r + 1];
+            sm[2 * r] = tr; sm[2 * r + 1] = ti;
+        }
+    }
+    __syncthreads();
+    for (int len = 2; len <= N; len <<= 1) {
+        int half = len >> 1;
+        float ang = (float)dir * (-6.2831853071795864769f / (float)len);
+        for (int j = tid; j < (N >> 1); j += nt) {
+            int blk = j / half;
+            int k = j - blk * half;
+            int base = blk * len;
+            float s, c;
+            sincosf(ang * (float)k, &s, &c);
+            int a = base + k;
+            int b = a + half;
+            float ar = sm[2 * a], ai = sm[2 * a + 1];
+            float br = sm[2 * b], bi = sm[2 * b + 1];
+            float tr = br * c - bi * s;
+            float ti = br * s + bi * c;
+            sm[2 * a] = ar + tr; sm[2 * a + 1] = ai + ti;
+            sm[2 * b] = ar - tr; sm[2 * b + 1] = ai - ti;
+        }
+        __syncthreads();
+    }
+}
+
+/* 实数输入 → 打包输出 [M,F,2]（onesided: F=N/2+1，否则 F=N）；输出乘 scale。 */
+extern "C" __global__ void r233_fft_fwd(
+    const float* __restrict__ x_re, const float* __restrict__ x_im,
+    float* __restrict__ out, int M, int N, int onesided, float scale, int has_im) {
+    extern __shared__ float sm[];
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* xr = x_re + (long long)m * N;
+    const float* xi = x_im + (long long)m * N;
+    for (int i = tid; i < N; i += nt) {
+        sm[2 * i] = xr[i];
+        sm[2 * i + 1] = has_im ? xi[i] : 0.0f;
+    }
+    __syncthreads();
+    r233_fft_inplace(sm, N, tid, nt, 1);
+    int F = onesided ? (N / 2 + 1) : N;
+    float* o = out + (long long)m * F * 2;
+    for (int k = tid; k < F; k += nt) {
+        o[2 * k] = sm[2 * k] * scale;
+        o[2 * k + 1] = sm[2 * k + 1] * scale;
+    }
+}
+
+/* 正变换的伴随（rfft/fft 反向）：输入打包梯度 [M,F_in,2]，零填充到 N，
+ * 做未归一化逆变换（e^{+iθ}），输出实部 * scale；out_packed=1 时输出完整实/虚部 [M,N,2]。 */
+extern "C" __global__ void r233_fft_adjoint(
+    const float* __restrict__ g, float* __restrict__ out,
+    int M, int N, int F_in, float scale, int out_packed) {
+    extern __shared__ float sm[];
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* gm = g + (long long)m * F_in * 2;
+    for (int k = tid; k < N; k += nt) {
+        if (k < F_in) { sm[2 * k] = gm[2 * k]; sm[2 * k + 1] = gm[2 * k + 1]; }
+        else { sm[2 * k] = 0.0f; sm[2 * k + 1] = 0.0f; }
+    }
+    __syncthreads();
+    r233_fft_inplace(sm, N, tid, nt, -1);
+    if (out_packed) {
+        float* o = out + (long long)m * N * 2;
+        for (int t = tid; t < N; t += nt) {
+            o[2 * t] = sm[2 * t] * scale;
+            o[2 * t + 1] = sm[2 * t + 1] * scale;
+        }
+    } else {
+        float* o = out + (long long)m * N;
+        for (int t = tid; t < N; t += nt) o[t] = sm[2 * t] * scale;
+    }
+}
+
+/* 逆变换（irfft/ifft 前向）：打包输入 [M,F_in,2]；
+ * onesided=1：Hermitian 扩展到 N 点（偶数 N 的 Nyquist 不重复）；onesided=0：要求 F_in==N。
+ * 输出实数 [M,N] = Re(IFFT_unscaled) * base_scale。 */
+extern "C" __global__ void r233_ifft_fwd(
+    const float* __restrict__ in, float* __restrict__ out,
+    int M, int N, int F_in, int onesided, float base_scale) {
+    extern __shared__ float sm[];
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* im = in + (long long)m * F_in * 2;
+    for (int k = tid; k < N; k += nt) {
+        if (k < F_in) { sm[2 * k] = im[2 * k]; sm[2 * k + 1] = im[2 * k + 1]; }
+        else { sm[2 * k] = 0.0f; sm[2 * k + 1] = 0.0f; }
+    }
+    __syncthreads();
+    if (onesided) {
+        int kmax = (N % 2 == 0) ? (F_in - 2) : (F_in - 1);
+        for (int k = 1 + tid; k <= kmax; k += nt) {
+            sm[2 * (N - k)] = sm[2 * k];
+            sm[2 * (N - k) + 1] = -sm[2 * k + 1];
+        }
+        __syncthreads();
+    }
+    r233_fft_inplace(sm, N, tid, nt, -1);
+    float* o = out + (long long)m * N;
+    for (int t = tid; t < N; t += nt) o[t] = sm[2 * t] * base_scale;
+}
+
+/* 逆变换的伴随（irfft/ifft 反向）：实数梯度 g [M,N] → 打包梯度 [M,F_out,2]；
+ * onesided=1：FFT_unscaled(g) 前 F 项乘 base*s_k（s_k：DC/Nyquist 为 1，其余 2）；
+ * onesided=0（ifft，F_out=N）：全部乘 base。 */
+extern "C" __global__ void r233_ifft_adjoint(
+    const float* __restrict__ g, float* __restrict__ out,
+    int M, int N, int F_out, int onesided, float base_scale) {
+    extern __shared__ float sm[];
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const float* gm = g + (long long)m * N;
+    for (int t = tid; t < N; t += nt) {
+        sm[2 * t] = gm[t];
+        sm[2 * t + 1] = 0.0f;
+    }
+    __syncthreads();
+    r233_fft_inplace(sm, N, tid, nt, 1);
+    float* o = out + (long long)m * F_out * 2;
+    for (int k = tid; k < F_out; k += nt) {
+        float sc = base_scale;
+        if (onesided && k >= 1 && !((N % 2 == 0) && k == F_out - 1)) sc = 2.0f * base_scale;
+        o[2 * k] = sm[2 * k] * sc;
+        o[2 * k + 1] = sm[2 * k + 1] * sc;
+    }
+}
+
+/* ── R239: STFT 功率/幅值后处理（打包频谱 [...,F,T,2] → [...,F,T]） ──
+ * is_mag=1：y=sqrt(re²+im²)，bwd=(g/mag)*(re,im)（mag=0 处梯度置 0 防 NaN）；
+ * is_mag=0：y=re²+im²，bwd=2g*(re,im)。单内核替代 unpack+乘+加/开方多步编排。 */
+extern "C" __global__ void r233_spec_power_fwd(
+    const float* __restrict__ s, float* __restrict__ y, int n, int is_mag) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float re = s[2 * i], im = s[2 * i + 1];
+    float p = re * re + im * im;
+    y[i] = is_mag ? sqrtf(p) : p;
+}
+
+extern "C" __global__ void r233_spec_power_bwd(
+    const float* __restrict__ s, const float* __restrict__ g, float* __restrict__ ds,
+    int n, int is_mag) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float re = s[2 * i], im = s[2 * i + 1];
+    float gg = g[i];
+    if (is_mag) {
+        float mag = sqrtf(re * re + im * im);
+        float inv = (mag > 0.0f) ? (gg / mag) : 0.0f;
+        ds[2 * i] = re * inv;
+        ds[2 * i + 1] = im * inv;
+    } else {
+        ds[2 * i] = 2.0f * gg * re;
+        ds[2 * i + 1] = 2.0f * gg * im;
+    }
+}
+"""
+
+_AUDIO_SOURCE = r"""
+/* ── R239: native Mel 滤波器组投影 ──
+ * spec [B,F,T]（f32 连续）× fb [F,M]（常量）→ mel [B,M,T]；
+ * fwd：每线程一个 (b,m,t) 线程循环 f 累加；bwd：每线程一个 (b,f,t) 循环 m 累加。
+ * fb 视为常量（melscale_fbanks 本身不可微），与现有 mel_spectrogram 语义一致。
+ */
+extern "C" __global__ void r233_mel_fwd(
+    const float* __restrict__ spec, const float* __restrict__ fb,
+    float* __restrict__ mel, int B, int F, int T, int M) {
+    long long total = (long long)B * M * T;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int t = (int)(idx % T);
+    long long q = idx / T;
+    int m = (int)(q % M);
+    int b = (int)(q / M);
+    const float* sb = spec + (long long)b * F * T;
+    float acc = 0.0f;
+    for (int f = 0; f < F; ++f) acc += sb[(long long)f * T + t] * fb[(long long)f * M + m];
+    mel[idx] = acc;
+}
+
+extern "C" __global__ void r233_mel_bwd(
+    const float* __restrict__ g, const float* __restrict__ fb,
+    float* __restrict__ dspec, int B, int F, int T, int M) {
+    long long total = (long long)B * F * T;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int t = (int)(idx % T);
+    long long q = idx / T;
+    int f = (int)(q % F);
+    int b = (int)(q / F);
+    const float* gb = g + (long long)b * M * T;
+    float acc = 0.0f;
+    for (int m = 0; m < M; ++m) acc += gb[(long long)m * T + t] * fb[(long long)f * M + m];
+    dspec[idx] = acc;
+}
+"""
+
 _GROUP_SOURCES = {}
 
 
@@ -1704,6 +1922,8 @@ def _init_groups():
     _GROUP_SOURCES["pad"] = (_PAD_SOURCE, b"tgai_r233_pad.cu")
     _GROUP_SOURCES["window"] = (_WINDOW_SOURCE, b"tgai_r233_window.cu")
     _GROUP_SOURCES["resample"] = (_BICUBIC_SOURCE, b"tgai_r233_bicubic.cu")
+    _GROUP_SOURCES["fft"] = (_FFT_SOURCE, b"tgai_r233_fft.cu")
+    _GROUP_SOURCES["audio"] = (_AUDIO_SOURCE, b"tgai_r233_audio.cu")
 
 
 class NativeKernels:
@@ -1738,13 +1958,13 @@ class NativeKernels:
             self.rt._attn_fns = {}
         return mod
 
-    def launch(self, group, kernel, grid, block, args):
+    def launch(self, group, kernel, grid, block, args, shared=0):
         mod = self._module(group)
         if mod is None:
             return False
         if not hasattr(self.rt, "_attn_fns"):
             self.rt._attn_fns = {}
-        self.rt.launch(kernel, grid, block, args, module=mod)
+        self.rt.launch(kernel, grid, block, args, module=mod, shared=shared)
         self._launched.add(kernel)
         return True
 
@@ -2877,5 +3097,186 @@ def conv_transpose1d(x, weight, bias=None, stride=1, padding=0, output_padding=0
                           (max(1, (Cout + 255) // 256), 1, 1), (256, 1, 1),
                           [rt._ptr(gg), rt._ptr(db), _c_int(N), _c_int(Cout), _c_int(Lout)])
                 _acc(grads, bt, db)
+        out_t._backward = bw
+    return out_t
+
+
+def _fft_power2_ok(n):
+    return 1 < int(n) <= 4096 and (int(n) & (int(n) - 1)) == 0
+
+
+def fft_real(x2d, onesided, scale):
+    """原生 radix-2 FFT（实数输入）：2D 连续 CUDA f32 [M,N] → 打包 [M,F,2]。
+
+    onesided=True → F=N//2+1（rfft）；False → F=N（fft 双侧）。前向乘 scale；
+    反向为伴随（IFFT_unscaled(零填充梯度) 实部 × scale）。N 须为 2 的幂且 ≤4096。
+    返回 Tensor 或 None（不适用回退旧 DFT 基 matmul 实现）。
+    """
+    x2d = _as_tensor(x2d)
+    if not _is_cuda(x2d) or not native_ready():
+        return None
+    if getattr(x2d._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in x2d.shape)
+    if len(shape) != 2:
+        return None
+    M, N = shape
+    if M <= 0 or not _fft_power2_ok(N):
+        return None
+    F = N // 2 + 1 if onesided else N
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty((M, F, 2), dtype=np.float32)
+    xi = x2d._gpu
+    shared = 8 * N
+    block = (min(256, max(32, N // 2)), 1, 1)
+    grid = (M, 1, 1)
+    if not nk.launch("fft", _PREFIX + "fft_fwd", grid, block,
+                     [rt._ptr(xi), rt._ptr(xi), rt._ptr(out),
+                      _c_int(M), _c_int(N), _c_int(1 if onesided else 0),
+                      _c_float(float(scale)), _c_int(0)], shared=shared):
+        return None
+    need = bool(x2d.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(x2d,) if need else ())
+    if need:
+        def bw(g, grads):
+            dx = rt.empty((M, N), dtype=np.float32)
+            nk.launch("fft", _PREFIX + "fft_adjoint", grid, block,
+                      [rt._ptr(g), rt._ptr(dx), _c_int(M), _c_int(N),
+                       _c_int(F), _c_float(float(scale)), _c_int(0)], shared=shared)
+            _acc(grads, x2d, dx)
+        out_t._backward = bw
+    return out_t
+
+
+def ifft_packed(packed2d, n, onesided, base_scale):
+    """原生 radix-2 逆 FFT：打包 [M,F,2] → 实数 [M,N]。
+
+    onesided=True（irfft）：F=N//2+1，Hermitian 扩展到 N 点；False（ifft）：F=N。
+    前向 = Re(IFFT_unscaled)*base；反向 = FFT_unscaled(g) 前 F 项 × base×s_k
+    （s_k：DC 与偶数 N 的 Nyquist 为 1，其余 2；full 模式全部 1）。
+    """
+    packed2d = _as_tensor(packed2d)
+    if not _is_cuda(packed2d) or not native_ready():
+        return None
+    if getattr(packed2d._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in packed2d.shape)
+    if len(shape) != 3 or shape[2] != 2:
+        return None
+    M, F_in, _ = shape
+    N = int(n)
+    if M <= 0 or not _fft_power2_ok(N):
+        return None
+    want = (N // 2 + 1) if onesided else N
+    if F_in != want:
+        return None
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty((M, N), dtype=np.float32)
+    xi = packed2d._gpu
+    shared = 8 * N
+    block = (min(256, max(32, N // 2)), 1, 1)
+    grid = (M, 1, 1)
+    if not nk.launch("fft", _PREFIX + "ifft_fwd", grid, block,
+                     [rt._ptr(xi), rt._ptr(out), _c_int(M), _c_int(N),
+                      _c_int(F_in), _c_int(1 if onesided else 0),
+                      _c_float(float(base_scale))], shared=shared):
+        return None
+    need = bool(packed2d.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need,
+                             _parents=(packed2d,) if need else ())
+    if need:
+        def bw(g, grads):
+            dp = rt.empty((M, F_in, 2), dtype=np.float32)
+            nk.launch("fft", _PREFIX + "ifft_adjoint", grid, block,
+                      [rt._ptr(g), rt._ptr(dp), _c_int(M), _c_int(N),
+                       _c_int(F_in), _c_int(1 if onesided else 0),
+                       _c_float(float(base_scale))], shared=shared)
+            _acc(grads, packed2d, dp)
+        out_t._backward = bw
+    return out_t
+
+
+def spectrum_power(spec, is_mag):
+    """原生 STFT 功率/幅值后处理：打包频谱 [...,F,T,2] → [...,F,T]。
+
+    is_mag=True → sqrt(re²+im²)；False → re²+im²。反向单内核（幅值 0 处梯度置 0）。
+    返回 Tensor 或 None（不适用回退组合实现）。
+    """
+    spec = _as_tensor(spec)
+    if not _is_cuda(spec) or not native_ready():
+        return None
+    if getattr(spec._gpu, "dtype", None) != np.float32:
+        return None
+    shape = tuple(int(s) for s in spec.shape)
+    if len(shape) < 3 or shape[-1] != 2:
+        return None
+    n = int(spec._gpu.n) // 2
+    if n <= 0:
+        return None
+    out_shape = shape[:-1]
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty(out_shape, dtype=np.float32)
+    grid = (max(1, (n + 255) // 256), 1, 1)
+    flag = 1 if is_mag else 0
+    if not nk.launch("fft", _PREFIX + "spec_power_fwd", grid, (256, 1, 1),
+                     [rt._ptr(spec._gpu), rt._ptr(out), _c_int(n), _c_int(flag)]):
+        return None
+    need = bool(spec.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(spec,) if need else ())
+    if need:
+        def bw(g, grads):
+            ds = rt.empty(shape, dtype=np.float32)
+            nk.launch("fft", _PREFIX + "spec_power_bwd", grid, (256, 1, 1),
+                      [rt._ptr(spec._gpu), rt._ptr(g), rt._ptr(ds),
+                       _c_int(n), _c_int(flag)])
+            _acc(grads, spec, ds)
+        out_t._backward = bw
+    return out_t
+
+
+def mel_project(spec, fb):
+    """原生 Mel 滤波器组投影：spec CUDA f32 [B,F,T] × fb [F,M] → [B,M,T]。
+
+    fb 视为常量（与 mel_spectrogram 语义一致）；若 fb 需要梯度则返回 None 回退 matmul。
+    """
+    spec = _as_tensor(spec)
+    fb = _as_tensor(fb)
+    if not (_is_cuda(spec) and _is_cuda(fb)) or not native_ready():
+        return None
+    if getattr(spec._gpu, "dtype", None) != np.float32 or \
+            getattr(fb._gpu, "dtype", None) != np.float32:
+        return None
+    if getattr(fb, "requires_grad", False):
+        return None
+    shape = tuple(int(s) for s in spec.shape)
+    fshape = tuple(int(s) for s in fb.shape)
+    if len(shape) != 3 or len(fshape) != 2:
+        return None
+    B, F, Tn = shape
+    if fshape[0] != F or B <= 0 or F <= 0 or Tn <= 0 or fshape[1] <= 0:
+        return None
+    M = fshape[1]
+    _init_groups()
+    rt, nk = _get_nk()
+    out = rt.empty((B, M, Tn), dtype=np.float32)
+    total = B * M * Tn
+    grid = (max(1, (total + 255) // 256), 1, 1)
+    geom = [_c_int(B), _c_int(F), _c_int(Tn), _c_int(M)]
+    if not nk.launch("audio", _PREFIX + "mel_fwd", grid, (256, 1, 1),
+                     [rt._ptr(spec._gpu), rt._ptr(fb._gpu), rt._ptr(out)] + geom):
+        return None
+    need = bool(spec.requires_grad)
+    out_t = Tensor._from_gpu(out, requires_grad=need, _parents=(spec,) if need else ())
+    if need:
+        def bw(g, grads):
+            ds = rt.empty((B, F, Tn), dtype=np.float32)
+            tin = B * F * Tn
+            nk.launch("audio", _PREFIX + "mel_bwd",
+                      (max(1, (tin + 255) // 256), 1, 1), (256, 1, 1),
+                      [rt._ptr(g), rt._ptr(fb._gpu), rt._ptr(ds)] + geom)
+            _acc(grads, spec, ds)
         out_t._backward = bw
     return out_t

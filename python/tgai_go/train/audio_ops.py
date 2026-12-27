@@ -292,9 +292,15 @@ def rfft(input, n=None, dim=-1, norm="backward"):
     F = N // 2 + 1
     lead = tuple(int(s) for s in xp.shape[:-1])
     M = _prod(lead)
+    sf = _forward_scale(norm, N)
+    if getattr(xp, "device", "cpu") == "cuda" and M > 0:
+        # R239: 原生 radix-2 FFT（N 为 2 的幂且 ≤4096）；否则回退 DFT 基 matmul
+        from .native_kernels import fft_real as _native_fft_real
+        _res = _native_fft_real(xp.reshape(M, N), True, sf)
+        if _res is not None:
+            return _restore_axes(_res.reshape(*(lead + (F, 2))), nd, target, order, pair=True)
     X2 = xp.reshape(M, N)
     cos_m, sin_m = _get_forward_basis(N, F, xp.device)
-    sf = _forward_scale(norm, N)
     re = X2 @ cos_m
     im = X2 @ sin_m
     if sf != 1.0:
@@ -334,6 +340,15 @@ def irfft(input, n=None, dim=-1, norm="backward"):
         if F != N // 2 + 1:
             raise ValueError("irfft: F=%d 与 n=%d 不匹配（应为 n//2+1=%d）" % (F, N, N // 2 + 1))
     base = _inverse_base_scale(norm, N)
+    if getattr(spec, "device", "cpu") == "cuda" and M > 0:
+        # R239: 原生 radix-2 逆 FFT（Hermitian 扩展 + IFFT）；否则回退逆 DFT 基 matmul
+        from .native_kernels import ifft_packed as _native_ifft_packed
+        _nd = len(tuple(spec.shape)) - 1
+        _perm = [i for i in range(nd) if i != target] + [target, _nd]
+        _sp = spec.permute(*_perm).reshape(M, F, 2)
+        _res = _native_ifft_packed(_sp, N, True, base)
+        if _res is not None:
+            return _restore_axes(_res.reshape(*(lead + (N,))), nd, target, order, pair=False)
     cos_i, sin_i = _get_inverse_basis(N, F, True, base, spec.device)
     re2 = re_p.reshape(M, F)
     im2 = im_p.reshape(M, F)
@@ -354,9 +369,15 @@ def fft(input, n=None, dim=-1, norm="backward"):
     xp, N = _pad_truncate_last(xp, n, "fft")
     lead = tuple(int(s) for s in xp.shape[:-1])
     M = _prod(lead)
+    sf = _forward_scale(norm, N)
+    if getattr(xp, "device", "cpu") == "cuda" and M > 0:
+        # R239: 原生 radix-2 FFT（双侧）；否则回退 DFT 基 matmul
+        from .native_kernels import fft_real as _native_fft_real
+        _res = _native_fft_real(xp.reshape(M, N), False, sf)
+        if _res is not None:
+            return _restore_axes(_res.reshape(*(lead + (N, 2))), nd, target, order, pair=True)
     X2 = xp.reshape(M, N)
     cos_m, sin_m = _get_forward_basis(N, N, xp.device)
-    sf = _forward_scale(norm, N)
     re = X2 @ cos_m
     im = X2 @ sin_m
     if sf != 1.0:
@@ -388,6 +409,15 @@ def ifft(input, n=None, dim=-1, norm="backward"):
     if F != N:
         raise ValueError("ifft: 频谱长度 F=%d 与 n=%d 不一致" % (F, N))
     base = _inverse_base_scale(norm, N)
+    if getattr(spec, "device", "cpu") == "cuda" and M > 0:
+        # R239: 原生 radix-2 逆 FFT（full，取实部）；否则回退逆 DFT 基 matmul
+        from .native_kernels import ifft_packed as _native_ifft_packed
+        _nd = len(tuple(spec.shape)) - 1
+        _perm = order + [_nd]
+        _sp = spec.permute(*_perm).reshape(M, F, 2)
+        _res = _native_ifft_packed(_sp, N, False, base)
+        if _res is not None:
+            return _restore_axes(_res.reshape(*(lead + (N,))), nd, target, order, pair=False)
     cos_i, sin_i = _get_inverse_basis(N, N, False, base, spec.device)
     y = re_p.reshape(M, F) @ cos_i - im_p.reshape(M, F) @ sin_i
     y = y.reshape(*(lead + (N,)))
@@ -414,6 +444,12 @@ def _window_np(window, wl, name):
     return w_np
 
 
+_WINDOW_PAD_CACHE = {}
+_MEL_HANN_CACHE = {}
+_MEL_FB_CACHE = {}
+_ISTFT_DEN_CACHE = {}
+
+
 def _window_padded(window, win_length, n_fft, device, name):
     """按 torch 语义把窗居中零填充到 n_fft：left=(n_fft-win_length)//2，right=剩余。"""
     nf = int(n_fft)
@@ -425,7 +461,17 @@ def _window_padded(window, win_length, n_fft, device, name):
         left = (nf - wl) // 2
         right = nf - wl - left
         w_np = np.pad(w_np, (left, right))
-    return _const(w_np, device)
+    if isinstance(window, Tensor) and getattr(window, "requires_grad", False):
+        return _const(w_np, device)
+    # R239: 常量窗（None/无梯度）按内容缓存设备张量，避免每次调用重复 H2D
+    key = (int(nf), int(wl), str(device), w_np.tobytes())
+    hit = _WINDOW_PAD_CACHE.get(key)
+    if hit is not None:
+        return hit
+    t = _const(w_np, device)
+    if len(_WINDOW_PAD_CACHE) < 32:
+        _WINDOW_PAD_CACHE[key] = t
+    return t
 
 
 def stft(input, n_fft=400, hop_length=None, win_length=None, window=None,
@@ -490,6 +536,12 @@ def stft_mag(input, n_fft=400, hop_length=None, win_length=None, window=None,
     s = stft(input, n_fft=n_fft, hop_length=hop_length, win_length=win_length,
              window=window, center=center, pad_mode=pad_mode,
              normalized=normalized, onesided=onesided)
+    if getattr(s, "device", "cpu") == "cuda":
+        # R239: 原生功率/幅值后处理（单内核 fwd/bwd，替代 unpack+乘+加/开方编排）
+        from .native_kernels import spectrum_power as _native_spec_power
+        _res = _native_spec_power(s, True)
+        if _res is not None:
+            return _res
     re, im = _unpack_pair(s, "stft_mag")
     return (re * re + im * im).sqrt()
 
@@ -500,6 +552,11 @@ def stft_power(input, n_fft=400, hop_length=None, win_length=None, window=None,
     s = stft(input, n_fft=n_fft, hop_length=hop_length, win_length=win_length,
              window=window, center=center, pad_mode=pad_mode,
              normalized=normalized, onesided=onesided)
+    if getattr(s, "device", "cpu") == "cuda":
+        from .native_kernels import spectrum_power as _native_spec_power
+        _res = _native_spec_power(s, False)
+        if _res is not None:
+            return _res
     re, im = _unpack_pair(s, "stft_power")
     return re * re + im * im
 
@@ -598,9 +655,28 @@ def istft(input, n_fft=400, hop_length=None, win_length=None, window=None,
     w2 = wp * wp
     # 分子：ifft 帧 × window 做重叠相加；分母：window² 重叠相加（NOLA 归一化）
     num = _overlap_add(frames_time * wp.reshape(1, 1, nf), hl)
-    from . import zeros as _zeros, ones as _ones
-    ones_frames = _ones(1, Tn, nf, device=spec.device) * w2.reshape(1, 1, nf)
-    den = _overlap_add(ones_frames, hl)
+    # R239: 分母只依赖常量窗/形状（与 spec 无关），按窗内容+形状缓存设备端分母与 numpy 值，
+    # 避免每次重复造 ones_frames + overlap_add + D2H NOLA 校验；窗需要梯度时不缓存。
+    den = None
+    den_np = None
+    den_key = None
+    if not (isinstance(window, Tensor) and getattr(window, "requires_grad", False)):
+        _w_np = _window_np(window, wl, "istft")
+        if wl < nf:
+            _left = (nf - wl) // 2
+            _w_np = np.pad(_w_np, (_left, nf - wl - _left))
+        den_key = (int(Tn), int(nf), int(hl), str(spec.device), _w_np.tobytes())
+        hit = _ISTFT_DEN_CACHE.get(den_key)
+        if hit is not None:
+            den, den_np = hit
+    if den is None:
+        from . import zeros as _zeros, ones as _ones
+        ones_frames = _ones(1, Tn, nf, device=spec.device) * w2.reshape(1, 1, nf)
+        den = _overlap_add(ones_frames, hl)
+        if den_key is not None:
+            den_np = np.asarray(den.to_numpy())
+            if len(_ISTFT_DEN_CACHE) < 16:
+                _ISTFT_DEN_CACHE[den_key] = (den, den_np)
     pad = nf // 2 if center else 0
     full = int(num.shape[1])
     if length is not None:
@@ -617,9 +693,12 @@ def istft(input, n_fft=400, hop_length=None, win_length=None, window=None,
         else:
             num_c = num[:, start:full]
             den_c = den[:, start:full]
-        if den_c.shape[1] > 0 and float(den_c.to_numpy().min()) <= 0.0:
-            raise ValueError("istft: 窗重叠相加后有 0 值（NOLA 条件不满足）。修法：检查 window / "
-                             "hop_length / center")
+        if den_c.shape[1] > 0:
+            _dmin = float(den_np[:, start:min(end, full)].min()) if den_np is not None \
+                else float(den_c.to_numpy().min())
+            if _dmin <= 0.0:
+                raise ValueError("istft: 窗重叠相加后有 0 值（NOLA 条件不满足）。修法：检查 window / "
+                                 "hop_length / center")
         out = num_c / den_c if den_c.shape[1] > 0 else num_c
         if end > full:
             from . import pad as _pad
@@ -631,7 +710,10 @@ def istft(input, n_fft=400, hop_length=None, win_length=None, window=None,
                                  % (full, 2 * pad))
             num = num[:, pad:full - pad]
             den = den[:, pad:full - pad]
-        if float(den.to_numpy().min()) <= 0.0:
+        _l = pad if pad > 0 else 0
+        _r = (full - pad) if pad > 0 else full
+        _dmin = float(den_np[:, _l:_r].min()) if den_np is not None else float(den.to_numpy().min())
+        if _dmin <= 0.0:
             raise ValueError("istft: 窗重叠相加后有 0 值（NOLA 条件不满足）。修法：检查 window / "
                              "hop_length / center（例如 center=False + hann 窗在端点=0 无重叠）")
         out = num / den                                 # [B, L]，广播除
@@ -734,10 +816,20 @@ def mel_spectrogram(waveform, sample_rate=16000, n_fft=400, win_length=None,
     wl = nf if win_length is None else int(win_length)
     hl = (wl // 2) if hop_length is None else int(hop_length)
     if window is None:
-        w_np = np.asarray(hann_window(wl, periodic=True).to_numpy(), np.float32)
+        _wkey = (int(wl), str(x.device))
+        _whit = _MEL_HANN_CACHE.get(_wkey)
+        if _whit is None:
+            w_np = np.asarray(hann_window(wl, periodic=True).to_numpy(), np.float32)
+            wnorm = float(np.sqrt(np.sum(np.asarray(w_np, np.float64) ** 2)))
+            w = _const(w_np, x.device)
+            if len(_MEL_HANN_CACHE) < 32:
+                _MEL_HANN_CACHE[_wkey] = (w, wnorm)
+        else:
+            w, wnorm = _whit
     else:
         w_np = _window_np(window, wl, "mel_spectrogram")
-    w = _const(w_np, x.device)
+        w = _const(w_np, x.device)
+        wnorm = float(np.sqrt(np.sum(np.asarray(w_np, np.float64) ** 2)))
     # torchaudio 的 normalized 语义：True/"window" → 按窗能量归一；"frame_length" → 1/sqrt(n_fft)
     if normalized is True or normalized == "window":
         frame_norm, window_norm = False, True
@@ -753,11 +845,15 @@ def mel_spectrogram(waveform, sample_rate=16000, n_fft=400, win_length=None,
     else:
         n_freqs = nf
     fm = float(sample_rate // 2) if f_max is None else float(f_max)
-    fb = melscale_fbanks(n_freqs, float(f_min), fm, int(n_mels), sr,
-                         norm=norm, mel_scale=mel_scale)
-    if getattr(fb, "device", "cpu") != str(x.device):
-        fb = fb.to(x.device)
-    wnorm = float(np.sqrt(np.sum(np.asarray(w_np, np.float64) ** 2)))
+    _fbkey = (int(n_freqs), float(f_min), fm, int(n_mels), sr, norm, mel_scale, str(x.device))
+    fb = _MEL_FB_CACHE.get(_fbkey)
+    if fb is None:
+        fb = melscale_fbanks(n_freqs, float(f_min), fm, int(n_mels), sr,
+                             norm=norm, mel_scale=mel_scale)
+        if getattr(fb, "device", "cpu") != str(x.device):
+            fb = fb.to(x.device)
+        if len(_MEL_FB_CACHE) < 32:
+            _MEL_FB_CACHE[_fbkey] = fb
     pw = float(power)
     if pw == 2.0:
         spec = stft_power(x, n_fft=nf, hop_length=hl, win_length=wl, window=w,
@@ -782,6 +878,12 @@ def mel_spectrogram(waveform, sample_rate=16000, n_fft=400, win_length=None,
     Tn = int(spec.shape[-1])
     lead = tuple(int(s) for s in spec.shape[:-2])
     M = _prod(lead)
+    if getattr(spec, "device", "cpu") == "cuda" and M > 0:
+        # R239: 原生 Mel 投影（单内核 fwd/bwd，替代 permute/reshape + matmul 编排）
+        from .native_kernels import mel_project as _native_mel_project
+        _mel = _native_mel_project(spec.reshape(M, F, Tn), fb)
+        if _mel is not None:
+            return _mel.reshape(*(lead + (int(n_mels), Tn)))
     s2 = spec.reshape(M, F, Tn).permute(0, 2, 1).reshape(M * Tn, F)
     mel = (s2 @ fb).reshape(M, Tn, int(n_mels)).permute(0, 2, 1)   # [M, n_mels, T]
     return mel.reshape(*(lead + (int(n_mels), Tn)))
