@@ -42,11 +42,33 @@
 - 远程重启、冷重启、PnP 禁用/启用 V100 设备均无法让纯 torch `fill_ 1M` / `matmul` 恢复。
 - 结论：**驱动已正确重装（580.88），但 V100 在纯 PyTorch 最小 kernel 上就非法访存，问题在卡/GPU 执行状态（或该卡与当前驱动/固件的底层兼容），不是 ORV 代码或 AMP 5e6 逻辑 bug。** ECC volatile 0 不能排除硬件故障；`fill` 分块对照排除了“坏地址/容量不足”。
 
+### 3.1 不是 V100 架构不支持（2026-12-28 追加核对）
+
+- 官方 Release Notes（[580.65.06 Linux / 580.88 Windows](https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-580-65-06/index.html)）：
+  - 「API Support」写明 R580 支持 CUDA 13.x for **Maxwell, Pascal, Volta, Turing, Hopper, Ampere, Ada**；
+  - 支持的操作系统含 **Windows 10 22H2**（本机 19045）；
+  - Volta/V100 在 R580 的 passthrough 支持列表内；R580 是最后一个支持 Volta 的 LTS 分支。
+- 本地 PyTorch：`torch 2.6.0+cu124`，`torch.cuda.get_arch_list()` = `['sm_50','sm_60','sm_61','sm_70','sm_75','sm_80','sm_86','sm_90']`（**含 sm_70**）；`get_device_capability(0)=(7,0)`。
+- 历史实测：同一张 V100、同驱动 580.88、同 torch 2.6.0+cu124 在 12/26–12/27 跑过 PyTorch fp32/amp16 10 步对照（R184/R192/R194）和 R230 的 torch 算子对照，说明不是静态的架构/版本不兼容；本会话还能运行小规模 torch/Triton kernel。
+- 独立 Triton 3.2.0（不经过 PyTorch elementwise 内核）对照：
+  | 用例 | 结果 |
+  |---|---|
+  | Triton fill 10k / 50k 元素（10/49 个 block） | OK |
+  | Triton fill 1M / 4M 元素（977/3907 个 block） | FAIL illegal memory access |
+  | Triton `grid=53` × 1024 元素/block | OK |
+  | Triton `grid=54` × 1024 元素/block | FAIL |
+  | Triton `grid=100` × 1 元素/block | OK |
+  | Triton `grid=1000` × 1 元素/block | FAIL |
+  | Triton `grid=1` 单 block 循环写 1M 元素 | OK |
+  → 小规模 kernel 可执行、单 block 写 1M 也可执行；“并发 block/工作量大”时才非法访存，不符合“架构不被支持”（那会在加载/编译阶段报 no kernel image / sm_70 not compatible）。
+- **ECC 计数**：`nvidia-smi -q -d ECC` 在冷启动后仍显示 `Aggregate → Double Bit → Register File = 2`（volatile 为 0）；R223 早先 compute-sanitizer 也抓到过 ECC uncorrectable。按 NVIDIA/云厂商 V100 ECC 处理判据，Register File/L1/L2 double-bit >0 属于硬件错误、应联系技术支持或换卡。
+- 保留：网上有 580 系列驱动在 V100 上出现非法访存的报告（如 Ubuntu 570 回退可解），**完全排除 580.88 驱动回归还需要换驱动/换卡对比**；但 Register File double-bit=2 + 同驱动历史可跑 + 跨框架并发失败三点，硬件故障是首要解释。
+
 ## 4. 处置建议
 
 1. **停止在这块 V100 上继续跑 R243 AMP 10 步/任何训练**（结果不可信，且可能反复触发故障）。
-2. 优先：更换 V100 卡或送修；或换一台可用机器继续 AMP 5e6 10 步闭环。
-3. 若必须用此卡：运行 NVIDIA 官方诊断/厂商硬件诊断（DCGM diag / `nvidia-smi -q` 全量 + 宕机日志），或尝试另一版与 V100 兼容的驱动/固件（不是重复装 580.88）。
+2. 优先：更换 V100 卡或送修（Register File double-bit 属不可纠正类）；或换一台可用机器继续 AMP 5e6 10 步闭环。
+3. 若想最后确认是否 580.88 驱动回归：在换卡前可试一版 570/575 LTS 数据中心驱动（V100 最后支持分支是 580；580.159.04 亦有报告称 CUDA 13 不适用于 V100，但 CUDA 12 软件应可用）；这只能作为排除项，不能再把 580.88 重装当修复手段。
 4. 保留软件侧已有成果：R243 前 7 步 5e6 数据、acc1 10 步通过、默认 amp 1 步通过（证明 5e6 质量方向更好，但 10 步仍待稳定 GPU 复跑）；R243 文档与后端能力契约已提交。
 
 ## 5. 证据/脚本
