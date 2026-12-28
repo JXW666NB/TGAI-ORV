@@ -68,7 +68,7 @@
 |---|---|---|
 | V3 1.5B 满配置 fp32（R180） | ORV **96.83s** vs PyT **95.69s**（mean 1.012×；median 1.077×；3 步） | 同精度端到端基本打平（3 步噪声内） |
 | V3 AMP（R181/R195） | ORV `--amp gemm` **70.96s** vs PyT amp16 **57.21s**（**1.24× 慢**） | 速度未对齐；默认 `min_out=262144` 10 步 loss gap 累积到 1.44e-2（PyT ≤6e-4），质量未过 |
-| AMP 调参（R203） | `min_out=5e6` 单步：总 gnorm 比 1.0068、median 0.27%（≈PyT amp16），比 ORV fp32 快 ~1.12× | 10 步质量 / 稳定性未闭环（R204/R221–224 崩；后定位为非 blocking 与 580.88 驱动/卡异步执行异常，blocking 可过但慢 ~40%） |
+| AMP 调参（R203/R243） | `min_out=5e6` 单步：总 gnorm 比 1.0068、median 0.27%；R243 blocking 前 7 步 loss 差 +5e-5→+1.27e-3（默认 262144 同步 +7.3e-3） | **10 步仍未闭环**：R243 step7 崩（`ewise_add_v4` rc=700，ECC=0）；acc1 10 步通过但 acc2 两次 step0 `cublasSgemm_v2 rc=13`；当前 V100/580.88 不稳定，5e6 未设为默认 |
 | R230 30 项算子体检（R241） | median **1.49×**；8/30 ≤1.1×；13/30 >1.5×；6 项快于 torch | 不是“算子级全面对齐” |
 | 快项 | stft_mag **0.63×**、stft_power **0.55×**、istft **0.62×**、avg_pool3d 0.91×、unfold 0.83×、interpolate area 0.96×；rfft/fft 1.3×、mel 1.1× | R238–R241 原生 FFT/STFT/快切片收益 |
 | 慢项 | pixel_shuffle/pixel_unshuffle 2.9×、conv_transpose1d 2.77×、threshold/reciprocal/hardswish/hardsigmoid 2.5–2.7×、hypot 2.1×；conv2d 1.9–3.1×（R234）；音频 CNN 2.08×（R234） | 一元固定开销、conv 非 cuDNN 级、视觉/音频端到端仍有差距 |
@@ -85,7 +85,7 @@
 | 梯度累积/裁剪/续训 | ✅：accum=48 已验证；R52 修了 checkpoint 内 MoE aux/z-loss 未按 1/accum 缩放的 bug；checkpoint/resume 轨迹一致 | `CHANGELOG.md` R52、`test_accum.py`、`test_resume.py`、`test_v3_grad_ckpt_aux.py`；改过 accum 需重验 |
 | 优化器/调度 | ✅ AdamW/LAMB/Muon/Lion/SGD/Adafactor 等；state_dict 往返、与 torch AdamW 对拍 | `test_optimizer_parity.py`、`test_optim_state_dict_r132.py` |
 | 确定性 | ✅ `TG_DETERMINISTIC=1` 下 v3_pretrain 两次独立进程 20 步 loss/gnorm 逐位相同（同机同驱动） | `DETERMINISM.md`；MoE `moe_permute`/CUDA Graph 路径与 cuBLAS 极端形状未保证 |
-| GradScaler / AMP | ⚠ 部分：`GradScaler` API/状态机/overflow skip 可用；AMP 仅 GEMM 输入 fp16（参数/激活/梯度全 fp32），默认门槛下 10 步质量漂移；无激活低精存储/不省显存；bf16 CUDA 未做 | `amp_api.py`（docstring 明说非 torch.autocast）、`ROUND195`、`ROUND203`、`ROUND224`；不能称“真 AMP 已补齐” |
+| GradScaler / AMP | ⚠ 部分：`GradScaler` API/状态机/overflow skip 可用；AMP 仅 GEMM 输入 fp16（参数/激活/梯度全 fp32），默认门槛下 10 步质量漂移；5e6 前 7 步明显更贴 fp32 但 10 步被 V100 不稳定打断；无激活低精存储/不省显存；bf16 CUDA 未做 | `amp_api.py`（docstring 明说非 torch.autocast）、`ROUND195`、`ROUND203`、`ROUND224`、`ROUND243`；不能称“真 AMP 已补齐” |
 | 数据并行 | ⚠ 部分：2×5090 NCCL/host overlap 实测 seq512 1.10×、seq2048 1.25×（不线性）；2-rank 正确性/逐位一致；更早 2×3090 1.99× 数字已撤回 | `DP_OVERLAP_2026-11-21.md`、`DIST_CORRECTION_2026_11_18.md`；单卡不需要 |
 | FSDP/ZeRO/TP/PP/CP/EP | ⚠ 参考/CPU 多进程 same-math 通过（`fsdp.py`/`zero1.py`/`parallel_linear.py`/`pp_schedule.py`/`context_parallel.py`/`expert_parallel.py`）；**未接生产训练、无 GPU/NCCL 实测** | `PROCESS_GROUP_PROTOCOL_20261222.md`、`ROADMAP_PRODUCTION_PARITY_20261222.md` |
 | 多卡现状 | 单卡 V100 是当前主战场；5090 已失效 | AGENTS.md 环境事实 |
@@ -128,6 +128,8 @@
   `backends/` 只有 36/54 core 的 `numpy_ref.py` 模板；ROCm/Vulkan 无训练后端实现/注册。
 - 新算子 R226–R242 与新原生内核：直接经 `tgai_go.train._cuda()` → `CudaRuntime` / NVRTC / cuBLAS；
   `native_kernels.py` 中 176 处 `_cuda()`/`rt.*` 引用，11 组 `r233_*.cu` 源码；**没有 `backend.get()` 分派**。
+- **R243 起**：`backend.py` 增加 `EXTENSION_CAPABILITIES`/`capabilities()/supports()/require_capability()`，
+  `native_ready()` 先过 `native_kernels` 能力闸门。这是**能力契约的第一步**，R226–R242 算子尚未全部改为按后端分派。
 - `TG_NO_NATIVE=1` / 编译失败/非 f32 时回退到旧 Python 组合实现或通用 `index_gather`/host fallback——是**同后端回退**，不是另一后端执行。
 - Vulkan：只有插件级 elementwise（`ops_vk_ops`/`VulkanCompute`，预编译 SPIR-V / GLSL）与推理引擎 Vulkan 内核；**训练后端 0 个内核**（`ROADMAP_CUDA_TO_VULKAN.md`、`VULKAN_BACKEND.md`）；旧 `VULKAN_BACKEND.md` 里核显 elementwise 比 numpy 慢 20–150×，只证明 compute 通路正确。
 - ROCm：只有 `BACKEND_PORTING.md` 的移植指南与设想；无实现、未验证。

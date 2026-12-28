@@ -2277,6 +2277,12 @@ def native_ready():
         rt = _cuda()
         if rt is None:
             return False
+        # R243: 原生内核依赖 CUDA/NVRTC 扩展能力（_load_optional_module/launch/empty）。
+        # 非 CUDA 后端（如 TG_BACKEND=numpy_ref）没有这些方法，必须显式判为不可用并
+        # 走调用方的组合回退；不能靠「碰巧缺 free_device_bytes 抛 AttributeError」。
+        from . import backend as _backend
+        if not _backend.supports(rt, "native_kernels"):
+            return False
         # 运行时就绪后直接返回 True（避免每次调 cuMemGetInfo 的驱动开销；
         # 未就绪时仍按旧逻辑探测设备可用性）
         if getattr(rt, "ready", False):
@@ -2303,10 +2309,15 @@ def native_status():
     except Exception as ex:                           # noqa: BLE001
         return {"available": False, "enabled": not _native_disabled(), "error": repr(ex),
                 "modules": [], "failed": {}, "launched": []}
+    from . import backend as _backend
+    cap = _backend.supports(rt, "native_kernels")
     nk = getattr(rt, "_r233_native", None)
     st = nk.status() if nk is not None else {"modules": [], "failed": {}, "launched": []}
-    st["available"] = bool(rt.free_device_bytes() is not None)
+    st["available"] = bool(cap and (getattr(rt, "ready", False)
+                                    or rt.free_device_bytes() is not None))
     st["enabled"] = not _native_disabled()
+    st["backend"] = getattr(rt, "name", type(rt).__name__)
+    st["capability"] = bool(cap)
     return st
 
 

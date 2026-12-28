@@ -14,6 +14,31 @@
 实测（2026-10-30）：`python tools/backend_port.py numpy_ref` → 核心 **36/54**
 （剩下的都是计算密集项：rmsnorm/attention/embedding/ce/adamw）。
 
+## 1.1 扩展能力（R243 起，不在 79 个旧方法内）
+
+79 个方法只覆盖旧 dense/MoE 主干。R226 起新增的算子/原生内核（elementwise、pool、conv、
+fft/stft、多模态/音频/视觉辅助算子）不在其中，过去直接经 `_cuda()` 调具体 CUDA 运行时。
+现在 `backend.py` 增加**显式能力表**，接入新后端时先看这张表：
+
+| 能力名 | 探测方法（实例上须全部可调用） | 未支持时的约定 |
+| --- | --- | --- |
+| `fp16_gemm` | `_fp16_state`、`_sgemm_f16` | `T.amp` 相关扩展不可用；应回退 fp32（闸门待接入） |
+| `native_kernels` | `_load_optional_module`、`launch`、`empty` | **已接入**：`native_kernels.native_ready()` 返回 False，调用方走组合回退 |
+| `native_attention` | `ensure_attn_nop` | 融合 attention 不可用/回退通用路径（闸门待接入） |
+| `moe_ops` | `moe_topk`、`grouped_nn`、`grouped_nt`、`grouped_tn` | MoE 相关算子不可用（闸门待接入） |
+
+```python
+from tgai_go.train import backend
+r = backend.report(inst)             # 含 r["capabilities"] 能力表
+backend.supports(inst, "native_kernels")
+backend.require_capability(inst, "native_kernels", what="native_kernels.unary")  # 不支持 → 清晰 RuntimeError
+```
+
+`native_kernels.native_ready()` 已接入该闸门（例如 `TG_BACKEND=numpy_ref` 下为 False，不会假装 CUDA 内核可用）；
+其余能力键目前只是登记/探测，尚未逐个接到算子路由层。
+**边界**：这是能力契约/门禁，不代表 R226–R242 的所有算子已经完成按后端分派；CUDA 仍是唯一实现，
+迁移按 `ALIGNMENT_STATUS_20261228.md` 的清单继续。
+
 ## 2. 最小接入步骤
 
 ```python

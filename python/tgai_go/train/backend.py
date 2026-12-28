@@ -101,6 +101,66 @@ FALLBACK_GROUPS = ("融合核（可回退）",)
 CORE_GROUPS = tuple(g for g in GROUPS
                     if g not in OPTIONAL_GROUPS and g not in FALLBACK_GROUPS)
 
+# ---- 扩展能力（P0 后端抽象补课，R243） -------------------------------------
+#
+# 上面的 79 个方法只覆盖旧 dense/MoE 主干。R226 起新增的算子/原生内核
+# （elementwise、pool、conv、fft/stft、多模态/音频/视觉辅助算子）**不在**
+# 这 79 个方法里：它们之前直接调用 `_cuda()` 并假设拿到的一定是 CudaRuntime。
+# 这里有两点必须说清：
+#   1. 能力是**显式声明**的；未声明的后端调用扩展算子时必须明确报「不支持/回退」，
+#      不能静默把 `_cuda()` 当成 CUDA 运行时用（TG_BACKEND=numpy_ref 时它是
+#      NumpyBackend，并没有 native 内核方法）。
+#   2. 这层只是**能力契约与探测**，不等于 R226–R242 的每个算子都已经改成
+#      按后端分派；目前只有 native_kernels 接入了能力闸门，其余算子仍待逐个迁移。
+EXTENSION_CAPABILITIES = {
+    "fp16_gemm": "fp16 输入 + fp32 累加的 GEMM 路径（_fp16_state/_sgemm_f16）",
+    "native_kernels": "R233+ 原生 NVRTC 内核协议（_load_optional_module/launch/empty）",
+    "native_attention": "融合 attention 原生路径（ensure_attn_nop）",
+    "moe_ops": "MoE 路由/分组 GEMM（moe_topk/grouped_nn/grouped_nt/grouped_tn）",
+}
+
+#: 能力 -> 实例上必须具备的可调用方法。全部具备才算支持。
+CAPABILITY_PROBES = {
+    "fp16_gemm": ("_fp16_state", "_sgemm_f16"),
+    "native_kernels": ("_load_optional_module", "launch", "empty"),
+    "native_attention": ("ensure_attn_nop",),
+    "moe_ops": ("moe_topk", "grouped_nn", "grouped_nt", "grouped_tn"),
+}
+
+
+def capabilities(inst):
+    """返回实例的扩展能力表 {能力名: bool}；只做属性探测，不初始化设备/不编译内核。"""
+    out = {}
+    for name, attrs in CAPABILITY_PROBES.items():
+        out[name] = all(callable(getattr(inst, a, None)) for a in attrs)
+    return out
+
+
+def supports(inst, capability):
+    """实例是否声明支持某项扩展能力；未知能力名返回 False（不猜）。"""
+    name = str(capability)
+    if name not in CAPABILITY_PROBES:
+        return False
+    return bool(capabilities(inst).get(name, False))
+
+
+def require_capability(inst, capability, what=None):
+    """扩展算子入口的能力闸门：不支持就抛清晰错误，不静默走 CUDA/CPU。
+
+    `what` 是调用方算子名（例如 "native_kernels.unary"），只用于错误信息。
+    """
+    name = str(capability)
+    if supports(inst, name):
+        return True
+    bname = getattr(inst, "name", type(inst).__name__)
+    desc = EXTENSION_CAPABILITIES.get(name, "未知扩展能力")
+    raise RuntimeError(
+        "后端 %r 不支持扩展能力 %r（%s）%s。\n"
+        "修法：该算子属于 R226+ 扩展层，当前只在声明了该能力的后端上可用；"
+        "请换用 CUDA 后端，或为新后端实现对应方法（见 backend.EXTENSION_CAPABILITIES "
+        "与 docs/BACKEND_PORTING.md 的扩展能力一节）。"
+        % (bname, name, desc, ("；调用点: %s" % what) if what else ""))
+
 
 def core_methods():
     """新后端的最小必做集合（dense 模型训练）。"""
@@ -137,6 +197,7 @@ def report(inst):
         "missing_fallback": miss_fb,
         "missing_optional": miss_opt,
         "trainable_dense": not miss_core,
+        "capabilities": capabilities(inst),
     }
 
 
