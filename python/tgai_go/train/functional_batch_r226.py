@@ -9,6 +9,9 @@ adaptive_avg_pool2d。
 全部用已有 Tensor 算子组合（reshape/permute/split/narrow/where/mean/clamp/pad…），
 因此 CPU 与 CUDA 都有前向 + 梯度（autograd 现有语义）。
 对照：torch 2.13 CPU（torch.nn.functional / torch.*）。
+
+R249：原生快路径改为经 `ops_provider`（`native.*` cuda provider）解析；
+当前后端没有对应 provider 时返回 None 走本文件的组合实现。CPU 路径不变。
 """
 import numpy as np
 
@@ -22,6 +25,19 @@ __all__ = [
 ]
 
 
+def _native_provider_call(op_name, *args, **kwargs):
+    """R249: 扩展算子 → provider（如 ``native.unary``）；无 provider 返回 None。
+
+    原生内核不可用/不适用时 provider 自身也返回 None；两条路径都由调用方
+    继续走下面的组合实现，因此 CPU/非 CUDA 行为与迁移前一致。
+    """
+    from . import ops_provider as _ops_provider
+    fn = _ops_provider.resolve(op_name)
+    if fn is None:
+        return None
+    return fn(*args, **kwargs)
+
+
 def hardsigmoid(input):
     """F.hardsigmoid: -3<x<3 → x/6+0.5；x<=-3 → 0；x>=3 → 1。
 
@@ -30,10 +46,10 @@ def hardsigmoid(input):
     值与边界梯度都和 torch 2.13 一致（R226 的 where 版要比较→D2H→h2d，1M 元素 21 ms）。
     """
     x = _as_tensor(input)
-    from .native_kernels import unary as _native_unary
-    res = _native_unary("hardsigmoid", x)
-    if res is not None:
-        return res
+    if getattr(x, "device", "cpu") == "cuda":
+        res = _native_provider_call("native.unary", "hardsigmoid", x)
+        if res is not None:
+            return res
     from . import relu6 as _relu6
     return _relu6(x + 3.0) * (1.0 / 6.0)
 
@@ -41,10 +57,10 @@ def hardsigmoid(input):
 def hardswish(input):
     """F.hardswish: x * relu6(x+3) / 6（边界梯度同 torch 2.13：x=-3→0, x=+3→1）。"""
     x = _as_tensor(input)
-    from .native_kernels import unary as _native_unary
-    res = _native_unary("hardswish", x)
-    if res is not None:
-        return res
+    if getattr(x, "device", "cpu") == "cuda":
+        res = _native_provider_call("native.unary", "hardswish", x)
+        if res is not None:
+            return res
     from . import relu6 as _relu6
     return x * (_relu6(x + 3.0) * (1.0 / 6.0))
 
@@ -52,20 +68,20 @@ def hardswish(input):
 def softsign(input):
     """F.softsign: x / (1 + |x|)。"""
     x = _as_tensor(input)
-    from .native_kernels import unary as _native_unary
-    res = _native_unary("softsign", x)
-    if res is not None:
-        return res
+    if getattr(x, "device", "cpu") == "cuda":
+        res = _native_provider_call("native.unary", "softsign", x)
+        if res is not None:
+            return res
     return x / (1.0 + x.abs())
 
 
 def reciprocal(input):
     """torch.reciprocal: 1/x（用 ones_like(x)/x，避免 float/Tensor 混用 CPU+CUDA 报错）。"""
     x = _as_tensor(input)
-    from .native_kernels import unary as _native_unary
-    res = _native_unary("reciprocal", x)
-    if res is not None:
-        return res
+    if getattr(x, "device", "cpu") == "cuda":
+        res = _native_provider_call("native.unary", "reciprocal", x)
+        if res is not None:
+            return res
     from . import ones_like as _ones_like
     return _ones_like(x) / x
 
@@ -73,10 +89,11 @@ def reciprocal(input):
 def threshold(input, threshold, value):
     """F.threshold: x > threshold ? x : value（严格大于；边界点取 value）。"""
     x = _as_tensor(input)
-    from .native_kernels import unary as _native_unary
-    res = _native_unary("threshold", x, thr=float(threshold), value=float(value))
-    if res is not None:
-        return res
+    if getattr(x, "device", "cpu") == "cuda":
+        res = _native_provider_call("native.unary", "threshold", x,
+                                    thr=float(threshold), value=float(value))
+        if res is not None:
+            return res
     return _where_scalar(x > float(threshold), x, float(value))
 
 
@@ -100,8 +117,7 @@ def glu(input, dim=-1):
         raise ValueError("glu: dim %d 大小 %d 必须为偶数" % (d, size))
     if getattr(x, "device", "cpu") == "cuda":
         # R235: 原生 glu 内核（fwd+bwd 各一次发射）
-        from .native_kernels import glu as _native_glu
-        _res = _native_glu(x, d)
+        _res = _native_provider_call("native.glu", x, d)
         if _res is not None:
             return _res
     half = size // 2
@@ -232,8 +248,7 @@ def _pad(x, padding, mode):
     if getattr(x, "device", "cpu") == "cuda" and mode in ("reflect", "replicate") \
             and k in (1, 2):
         # R235: 原生 pad 内核（1D 经 H=1 视图复用 2D；非法参数/高阶返回 None 回退旧路径）
-        from .native_kernels import pad as _native_pad
-        _res = _native_pad(x, tuple(p), mode)
+        _res = _native_provider_call("native.pad", x, tuple(p), mode)
         if _res is not None:
             return _res
     for dim, (l, r) in by_dim.items():

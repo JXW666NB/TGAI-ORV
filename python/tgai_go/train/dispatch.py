@@ -213,6 +213,44 @@ def snapshot():
     return {("%s@%s" % k): len(v) for k, v in sorted(_IMPLS.items())}
 
 
+def registrations(op_name=None, backend=None):
+    """返回已登记实现的结构化明细（供 `ops_provider` 诊断/错误解释）。
+
+    返回的是**只读视图**（每次调用新建 list/dict，修改它不会影响登记表）；
+    `fn` 字段保留可调用对象本身，调用方若要 JSON 序列化请自行剔除。
+    `op_name`/`backend` 为 None 表示不过滤；`backend="*"` 只取通配实现。
+    """
+    want_op = None if op_name is None else str(op_name)
+    want_be = None if backend is None else str(backend)
+    out = []
+    for (op, be), items in sorted(_IMPLS.items()):
+        if want_op is not None and op != want_op:
+            continue
+        if want_be is not None and be != want_be:
+            continue
+        for it in items:
+            out.append({
+                "op": op,
+                "backend": be,
+                "fn": it["fn"],
+                "caps": dict(it["caps"]),
+                "min_cc": it["min_cc"],
+                "max_cc": it["max_cc"],
+                "dtype": it["dtype"],
+                "prio": it["prio"],
+            })
+    return out
+
+
+def implementations(op_name, backend):
+    """快速只读取某个 ``(op, backend)`` 的已登记实现元组（不排序、全表扫描；自检/热路径用）。
+
+    返回元组里的元素是登记表内部 dict 的浅拷贝视图（只读约定），
+    供 ``ops_provider`` 之类的薄封装做 O(1) 自检；诊断请用 ``registrations()``。
+    """
+    return tuple(_IMPLS.get((str(op_name), str(backend)), ()))
+
+
 def benchmark_overhead(reps=200000):
     """实测分派开销：`resolve()` 命中缓存 vs 直接调用一个空函数。
 

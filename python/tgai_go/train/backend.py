@@ -270,6 +270,15 @@ def _want_name(name=None):
     return _ACTIVE_NAME or "cuda"
 
 
+def selected_name(name=None):
+    """返回 ``get()`` 将要使用的后端名（不构造实例）。
+
+    语义与 ``get()`` 完全一致：``TG_BACKEND`` > 当前已激活后端 > ``"cuda"``。
+    供 ``ops_provider`` 等需要“当前活动后端名”的调用方复用，避免规则分叉。
+    """
+    return _want_name(name)
+
+
 def get(name=None, *, check=True):
     """取后端实例（带缓存）。name 为空时按 TG_BACKEND → 当前 → cuda。"""
     global _ACTIVE, _ACTIVE_NAME
@@ -314,3 +323,19 @@ def reset(name=None):
 
 
 register("cuda", _cuda_factory)
+
+# ---- 扩展算子 provider 分派层（R249）-------------------------------------
+#
+# `ops_provider` 复用 `dispatch` 的登记表/缓存，把 R226+ 扩展算子对原生内核的
+# 直接依赖改成 (op, backend, dtype, caps) 分派。这里只做导出/别名，导入本模块
+# **不会** eager 导入或编译 `native_kernels`（23 个 provider 都是懒包装）。
+from . import ops_provider as ops_provider                    # noqa: E402
+from .ops_provider import (                                  # noqa: E402
+    ProviderError,
+    register_provider,
+    resolve_provider,
+    require_provider,
+    list_ops,
+    providers,
+    provider_report,
+)
