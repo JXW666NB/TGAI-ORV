@@ -1,5 +1,11 @@
 # `.pt` 拆解 → `.TG` 对齐表（R217，2026-12-27）
 
+> **R249/R250 更新**：本文是 R217 时点的对齐表；后续 R218–R219（file-like/mmap/callable/0-d/真 `.pt` 验收）、
+> R248（checkpoint 解包路径穿越修复）、R249（section CRC32、优化器互转、单文件完整恢复、bf16 limitations、
+> numpy 标量无损、auto-PKL 非静默、HF tokenizer、MoE 写盘前拒绝）已补上文中多项待办。
+> 最新状态以 [`PROGRESS_REVIEW_R250_20261229.md`](PROGRESS_REVIEW_R250_20261229.md) §3 为准；
+> R217 的 §3/§5 保留为历史记录。
+
 > 目标：`.TG ≈ .pt`，用户换 API 后语义无感。本文从**实测**的一个 V2.7 `.pt` 文件出发，
 > 列出 `.pt` 的用途、`.TG` 的对应能力与差距。
 
@@ -87,7 +93,7 @@ zip entries: 272
 - `tg_load(..., mmap=True)`：新增 `_decode_safe_view` / `_dec_value(view=True)` → 数组是 mmap 上的只读视图（不 copy；writeable is False），共享 ref 仍保持 identity；默认仍 copy（可写 ndarray）。
 - 测试 `tests/test_tg_filelike_mmap_r218.py` 3 passed。
 
-## 5. 还差的（按重要性）
+## 5. R217 时点的待办（历史；R249 后状态见 R250 复审 §3）
 
 1. **file-like 对象**（`with open(p,'rb') as f: tg_load(f)`）与 `mmap=True` 开关。
 2. **原子写**（`.tmp` + `os.replace`）——`tg_save`/single-tg 目前直接写目标路径。
