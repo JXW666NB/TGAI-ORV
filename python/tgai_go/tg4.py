@@ -15,6 +15,7 @@ import json
 import mmap
 import os
 import struct
+import zlib
 
 import numpy as np
 
@@ -33,6 +34,9 @@ SEC_PICKLE = 9   # arbitrary Python object graph: pickle bytes; only read with a
 SECNAME.update({SEC_OBJ: "OBJ", SEC_PICKLE: "PKL"})
 _BASE_SECTIONS = frozenset(range(1, 8))
 ALIGN = 64
+#: 段表 32B：type/flags/off/len/align/crc32。crc32 为 0 表示旧文件/未签（跳过校验），
+#: 新写出文件一律写 `zlib.crc32(section_bytes) & 0xffffffff`。
+_CRC_UNSIGNED = 0
 _HDR = struct.Struct("<16I4I6Q4I")     # 64 + 16 + 48 + 16 = 144? -> 见 _pack_header 校验
 _SEC = struct.Struct("<IIQQII")        # type/flags/off/len/align/crc32 = 32B
 _NAM = struct.Struct("<I H B B Q 4I")  # name_off/len/ndim/dtype/data_off/shape[4] = 32B
@@ -218,7 +222,8 @@ def write_tg4(path, tensors, cfg, tok=None, arc=None, train=None, per_tensor_has
     entries = []
     for typ, data in payloads:
         _pad_to(out)
-        entries.append((typ, 0, len(out), len(data), ALIGN, 0))
+        entries.append((typ, 0, len(out), len(data), ALIGN,
+                        zlib.crc32(data) & 0xffffffff))
         out += data
 
     h = dict(cfg)
@@ -242,19 +247,67 @@ class TG4(object):
         self.path = path
         self._f = open(path, "rb")
         self._m = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        self._size = len(self._m)
         self.header = _unpack_header(self._m[:HEADER_BYTES])
         cnt = self.header["sect_cnt"]
         base = self.header["sect_off"]
+        if base < HEADER_BYTES or base + cnt * _SEC.size > self._size:
+            self._f.close()
+            raise ValueError("TG4 section table out of bounds（表偏移/数量非法或文件截断）。"
+                             "修法：用本仓库 write_tg4 重新写出，或检查文件是否被截断")
         self.sections = {}
+        self.section_crc = {}
+        self._crc_ok = set()
         for i in range(cnt):
             typ, flags, off, ln, al, crc = _SEC.unpack_from(self._m, base + i * _SEC.size)
+            if off < 0 or ln < 0 or off + ln > self._size:
+                self._f.close()
+                raise ValueError("TG4 section %s out of bounds（offset=%d len=%d file=%d）。"
+                                 "修法：检查/重新生成归档（section 偏移越界）"
+                                 % (SECNAME.get(typ, typ), off, ln, self._size))
             self.sections[typ] = (off, ln)
+            self.section_crc[typ] = int(crc)
+        # 对小元数据段在打开时立即校验 CRC；WGT 等大段按需/显式校验
+        for typ in (SEC_NAM, SEC_ARC, SEC_TRAIN, SEC_OPT, SEC_TOK):
+            if typ in self.sections:
+                self.verify_section(typ)
         self._names, self._ent, self._pool = self._parse_nam()
+
+    def verify_section(self, sec):
+        """校验单个 section 的 CRC32（crc==0 视为旧文件/未签，跳过）。返回 True。"""
+        if sec not in self.sections:
+            raise KeyError("TG4 没有 section %r。修法：先用 r.has_section(sec) 判断或重写归档" % (sec,))
+        stored = int(self.section_crc.get(sec, 0))
+        if stored == _CRC_UNSIGNED or sec in self._crc_ok:
+            return True
+        off, ln = self.sections[sec]
+        mv = memoryview(self._m)
+        try:
+            calc = zlib.crc32(mv[off:off + ln]) & 0xffffffff
+        finally:
+            mv.release()
+        if calc != stored:
+            raise ValueError(
+                "TG4 section %s CRC32 mismatch: stored=0x%08x computed=0x%08x "
+                "（文件被篡改或损坏；拒绝使用）。修法：从可信副本恢复或重新生成该文件"
+                % (SECNAME.get(sec, "SEC%d" % sec), stored, calc))
+        self._crc_ok.add(sec)
+        return True
+
+    def verify_all_crc(self, include_weights=True):
+        """校验所有带 CRC 的 section。默认含 WGT（大模型首次校验会扫描权重段）。"""
+        for sec in list(self.sections):
+            if sec == SEC_WGT and not include_weights:
+                continue
+            if int(self.section_crc.get(sec, 0)) != _CRC_UNSIGNED:
+                self.verify_section(sec)
+        return True
 
     def _parse_nam(self):
         if SEC_NAM not in self.sections:
             raise ValueError("TG4 缺 NAM 名字表。修法：用本仓库 write_tg4 重写；"
                              "没有名字表就无法按名取张量")
+        self.verify_section(SEC_NAM)
         off, ln = self.sections[SEC_NAM]
         rows = _unpack_nam(self._m[off:off + ln])
         names, ent = [], {}
@@ -278,6 +331,7 @@ class TG4(object):
     def json_section(self, sec):
         if sec not in self.sections:
             return None
+        self.verify_section(sec)
         off, ln = self.sections[sec]
         return json.loads(self._m[off:off + ln].decode("utf-8"))
 
@@ -288,6 +342,7 @@ class TG4(object):
         """Return raw bytes of an optional section (None if absent). No parsing/unpickling."""
         if sec not in self.sections:
             return None
+        self.verify_section(sec)
         off, ln = self.sections[sec]
         return self._m[off:off + ln]
 
@@ -300,6 +355,7 @@ class TG4(object):
         """
         if SEC_TOK not in self.sections:
             return [], [], []
+        self.verify_section(SEC_TOK)
         off, ln = self.sections[SEC_TOK]
         if ln < 8:
             return [], [], []
@@ -352,14 +408,18 @@ def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=Fal
     with _ctx as f:
         f.write(b"\x00" * HEADER_BYTES)
         pos = HEADER_BYTES
+        wgt_crc = 0
         for name, arr in items:
             a = np.ascontiguousarray(arr, dtype=np.float32)
             pad = (-pos) % ALIGN
             if pad:
-                f.write(b"\x00" * pad)
+                zeros = b"\x00" * pad
+                f.write(zeros)
+                wgt_crc = zlib.crc32(zeros, wgt_crc)
                 pos += pad
             blob = _enc(a, cfg.get("weight_dtype", DT_BF16))
             f.write(blob)
+            wgt_crc = zlib.crc32(blob, wgt_crc)
             meta.append({"name": name, "off": pos - WGT_START,
                          "dtype": cfg.get("weight_dtype", DT_BF16),
                          "shape": list(a.shape)})
@@ -389,14 +449,15 @@ def write_tg4_stream(path, items, cfg, arc=None, train=None, per_tensor_hash=Fal
                     raise ValueError("extra_sections 类型 %r 重复" % (typ,))
                 seen.add(typ)
                 payloads.append((int(typ), bytes(data)))
-        entries = [(SEC_WGT, 0, WGT_START, wgt_len, ALIGN, 0)]
+        entries = [(SEC_WGT, 0, WGT_START, wgt_len, ALIGN, wgt_crc & 0xffffffff)]
         pos = HEADER_BYTES + wgt_len
         for typ, data in payloads:
             pad = (-pos) % ALIGN
             if pad:
                 f.write(b"\x00" * pad)
                 pos += pad
-            entries.append((typ, 0, pos, len(data), ALIGN, 0))
+            entries.append((typ, 0, pos, len(data), ALIGN,
+                            zlib.crc32(data) & 0xffffffff))
             f.write(data)
             pos += len(data)
         pad = (-pos) % ALIGN

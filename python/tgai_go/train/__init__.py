@@ -6779,7 +6779,10 @@ from . import process_group as _pg_impl                              # noqa: E40
 ProcessGroup = _pg_impl.ProcessGroup
 ThreadedProcessGroup = _pg_impl.ThreadedProcessGroup
 MultiProcessGroup = _pg_impl.MultiProcessGroup
+GlooProcessGroup = _pg_impl.GlooProcessGroup
 run_multiprocess_selftest = _pg_impl.run_multiprocess_selftest
+run_multiprocess_gloo_selftest = _pg_impl.run_multiprocess_gloo_selftest
+torch_distributed_status = _pg_impl.torch_distributed_status
 from . import parallel_linear as _tp_impl                            # noqa: E402
 column_parallel_linear = _tp_impl.column_parallel_linear
 column_parallel_backward = _tp_impl.column_parallel_backward
@@ -6832,6 +6835,10 @@ state_dict_from_torch = _interop_impl.state_dict_from_torch
 state_dict_to_torch = _interop_impl.state_dict_to_torch
 OrvSequential = _interop_impl.OrvSequential
 InteropError = _interop_impl.InteropError
+# R249: torch.optim <-> ORV optimizer state_dict interoperability
+from . import optim_interop as _optim_interop_impl                    # noqa: E402
+optim_state_to_torch = _optim_interop_impl.optim_state_to_torch
+optim_state_from_torch = _optim_interop_impl.optim_state_from_torch
 from . import norms as _norms_impl                                    # noqa: E402
 LayerNorm = _norms_impl.LayerNorm
 _NNModule.LayerNorm = _norms_impl.LayerNorm

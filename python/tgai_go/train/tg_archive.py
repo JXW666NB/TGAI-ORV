@@ -15,7 +15,8 @@ sections:
 
 Public API (also exported from ``tgai_go.train``):
 
-    tg_save(path, obj, *, allow_objects=None, metadata=None)
+    tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None,
+            strict=False, extra_limitations=None)
     tg_load(path, *, weights_only=True, allow_objects=False, map_location=None)
     tg_inspect(path)
 
@@ -30,6 +31,8 @@ import pickle
 import struct
 import sys
 import time
+import warnings
+import zlib
 
 import numpy as np
 
@@ -70,18 +73,45 @@ def _is_tensor_like(x):
         return False
     if hasattr(x, "to_numpy") and hasattr(x, "requires_grad"):
         return True
-    if cls.__name__ == "Tensor" and hasattr(x, "detach") and hasattr(x, "cpu"):
-        return True
+    # torch.Tensor and subclasses (nn.Parameter, buffers, ...)
+    for c in cls.__mro__:
+        if getattr(c, "__module__", "").startswith("torch") and \
+                c.__name__ in ("Tensor", "Parameter"):
+            return hasattr(x, "detach") and hasattr(x, "cpu")
     return False
+
+
+def _is_bf16_tensor(x):
+    """torch.bfloat16 has no numpy dtype; detect by dtype string (no torch import)."""
+    return str(getattr(x, "dtype", "")) == "torch.bfloat16"
+
+
+def _dtype_downgrade_note(path, frm="torch.bfloat16", to="float32"):
+    """Structured limitation recorded in ARC.limitations for lossy conversions.
+
+    bfloat16 -> float32 is **value-exact** (every bf16 value is representable in
+    fp32) but loses the dtype tag / 16-bit storage identity because numpy has
+    no bfloat16 dtype.  Recorded + warned, never silent.
+    """
+    return {"kind": "dtype_downgrade", "from": frm, "to": to, "path": path,
+            "lossless": False,
+            "note": "numpy 无 bfloat16 dtype；数值可精确表示为 float32，但 dtype 标签丢失"}
 
 
 def _to_numpy(x):
     if hasattr(x, "to_numpy"):
         return np.array(x.to_numpy(), copy=True)
-    return np.array(x.detach().cpu().numpy(), copy=True)
+    t = x.detach().cpu()
+    if _is_bf16_tensor(t):
+        t = t.float()          # bf16 values are exactly representable in fp32
+    return np.array(t.numpy(), copy=True)
 
 
-def _enc_value(x, active, depth=0, counter=None, memo=None):
+def _child_key_path(path, key):
+    return ("%s.%s" % (path, key)) if isinstance(key, str) else ("%s[%r]" % (path, key))
+
+
+def _enc_value(x, active, depth=0, counter=None, memo=None, limitations=None, path="$"):
     """Encode one safe object.  Raises TypeError for unsupported/cyclic input.
 
     ``memo`` (id(obj) -> node id) makes **shared references** (and reference
@@ -89,6 +119,11 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
     ``{"t": "ref", "id": n}`` instead of a duplicated copy — matching
     torch.save, which keeps object identity/storage sharing
     (e.g. a tied weight referenced from two state_dict keys).
+
+    ``limitations`` (optional list): receives structured dtype-downgrade notes
+    (e.g. torch.bfloat16 -> float32) with the dotted ``path`` of the value.
+    numpy scalars (np.float32/np.int64/np.bool_/...) are stored losslessly as
+    ``{"t": "npscalar", ...}`` instead of falling back to pickle.
     """
     if depth > _MAX_DEPTH:
         raise ValueError("safe TG object 嵌套深度超过上限 %d（请改用 PKL/allow_objects=True）"
@@ -107,6 +142,14 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
             # JSON has no NaN/Inf: keep IEEE bits
             return {"t": "float", "v": struct.pack("<d", x).hex()}
         return {"t": "scalar", "v": x}
+    if isinstance(x, np.generic):
+        # numpy scalars (complex128/float16/int64/bool_/str_/...): keep exact
+        # dtype + bits in safe mode (previously TypeError -> silent PKL fallback).
+        arr = np.asarray(x)
+        if arr.dtype.hasobject:
+            raise TypeError("object dtype numpy scalar not allowed in safe mode。"
+                            "修法：改存基础标量/ndarray，或用 allow_objects=True 走 PKL")
+        return {"t": "npscalar", "dtype": arr.dtype.str, "raw": arr.tobytes().hex()}
     oid = id(x)
     if memo is not None and oid in memo:
         return {"t": "ref", "id": memo[oid]}
@@ -120,6 +163,8 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
         return node
 
     if t is np.ndarray or _is_tensor_like(x):
+        if limitations is not None and t is not np.ndarray and _is_bf16_tensor(x):
+            limitations.append(_dtype_downgrade_note(path))
         arr = x if t is np.ndarray else _to_numpy(x)
         if arr.dtype.hasobject:
             raise TypeError("object dtype ndarray not allowed in safe mode")
@@ -140,8 +185,11 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
         try:
             node = _nid({"t": "dict", "items": []})
             for k, v in x.items():
-                node["items"].append([_enc_value(k, active, depth + 1, counter, memo),
-                                      _enc_value(v, active, depth + 1, counter, memo)])
+                kp = _child_key_path(path, k)
+                node["items"].append([_enc_value(k, active, depth + 1, counter, memo,
+                                                  limitations, kp),
+                                      _enc_value(v, active, depth + 1, counter, memo,
+                                                 limitations, kp)])
             return node
         finally:
             active.discard(oid)
@@ -149,8 +197,9 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
         active.add(oid)
         try:
             node = _nid({"t": "list", "items": []})
-            for v in x:
-                node["items"].append(_enc_value(v, active, depth + 1, counter, memo))
+            for i, v in enumerate(x):
+                node["items"].append(_enc_value(v, active, depth + 1, counter, memo,
+                                                limitations, "%s[%d]" % (path, i)))
             return node
         finally:
             active.discard(oid)
@@ -158,8 +207,9 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
         active.add(oid)
         try:
             node = _nid({"t": "tuple", "items": []})
-            for v in x:
-                node["items"].append(_enc_value(v, active, depth + 1, counter, memo))
+            for i, v in enumerate(x):
+                node["items"].append(_enc_value(v, active, depth + 1, counter, memo,
+                                                limitations, "%s[%d]" % (path, i)))
             return node
         finally:
             active.discard(oid)
@@ -170,8 +220,11 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
             try:
                 node = _nid({"t": "odict", "items": []})
                 for k, v in x.items():
-                    node["items"].append([_enc_value(k, active, depth + 1, counter, memo),
-                                          _enc_value(v, active, depth + 1, counter, memo)])
+                    kp = _child_key_path(path, k)
+                    node["items"].append([_enc_value(k, active, depth + 1, counter, memo,
+                                                      limitations, kp),
+                                          _enc_value(v, active, depth + 1, counter, memo,
+                                                     limitations, kp)])
                 return node
             finally:
                 active.discard(oid)
@@ -181,9 +234,9 @@ def _enc_value(x, active, depth=0, counter=None, memo=None):
                     % (getattr(t, "__module__", "?"), getattr(t, "__name__", "?")))
 
 
-def _encode_safe(obj):
+def _encode_safe(obj, limitations=None, path="$"):
     """Return (manifest_dict, blob_bytes).  No pickle is used."""
-    tree = _enc_value(obj, set(), 0, [0], {})
+    tree = _enc_value(obj, set(), 0, [0], {}, limitations, path)
     blob = bytearray()
 
     def freeze(node):
@@ -231,6 +284,15 @@ def _dec_value(node, blob, memo, depth=0, counter=None, view=False):
         return struct.unpack("<d", bytes.fromhex(node["v"]))[0]
     if typ == "bytes":
         return bytes.fromhex(node["b64"])
+    if typ == "npscalar":
+        try:
+            dt = np.dtype(node["dtype"])
+            raw = bytes.fromhex(node["raw"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TGArchiveError("malformed npscalar node: %s。修法：重新生成归档（OBJ 数据损坏）" % (exc,))
+        if dt.hasobject or len(raw) != dt.itemsize:
+            raise TGArchiveError("OBJ npscalar dtype/byte length invalid。修法：重新生成归档（OBJ 数据损坏）")
+        return np.frombuffer(raw, dtype=dt, count=1)[0]
     if typ == "array":
         off, nb = int(node["off"]), int(node["nbytes"])
         shape = tuple(int(s) for s in node["shape"])
@@ -310,6 +372,7 @@ def _decode_safe(payload):
 
 def _decode_safe_view(r):
     """mmap=True 解码：数组是 mmap 上的**只读视图**（不 copy；由调用方持有返回值保活）。"""
+    r.verify_section(tg4.SEC_OBJ)
     off, ln = r.sections[tg4.SEC_OBJ]
     sec = memoryview(r._m)[off:off + ln]
     if bytes(sec[:len(_OBJ_MAGIC)]) != _OBJ_MAGIC:
@@ -353,15 +416,41 @@ def _archive_section(path):
     return r
 
 
-def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None):
+def _fmt_limitations(lims, n=4):
+    parts = []
+    for x in lims[:n]:
+        if isinstance(x, dict):
+            parts.append("%s:%s->%s" % (x.get("path", "?"), x.get("from", "?"),
+                                        x.get("to", "?")))
+        else:
+            parts.append(str(x))
+    if len(lims) > n:
+        parts.append("...")
+    return ", ".join(parts)
+
+
+def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None,
+            strict=False, extra_limitations=None):
     """Save an object into a `.TG` TG4 container (dual-mode general serialization).
 
     * ``allow_objects=None`` (default): pure tensor/primitive object trees go to
       the safe ``OBJ`` section; anything else automatically uses ``PKL`` and is
-      marked ``requires_objects=True``.
+      marked ``requires_objects=True`` **with a UserWarning + ARC.auto_pickle
+      marker** (never silent).
     * ``allow_objects=False``: refuse objects that cannot be encoded safely.
     * ``allow_objects=True``: force the arbitrary-pickle path (same trust model
       as ``torch.save``; do not load with default settings).
+    * ``strict=True``: refuse lossy dtype downgrades (torch.bfloat16 -> fp32)
+      and refuse automatic PKL fallback; raises TypeError before writing.
+      Explicit ``allow_objects=True`` is still honoured (caller asked for it).
+    * ``extra_limitations``: optional list of caller-known limitation dicts to
+      record in ARC.limitations (used by ``tg_pt.pt_to_tg`` for bf16 tensors
+      converted before reaching tg_save).
+
+    numpy scalars (np.float32/np.int64/np.bool_/...) and 0-d arrays are encoded
+    losslessly in safe mode; torch.bfloat16 tensors are converted to float32
+    (values exact) and recorded in ``ARC["limitations"]`` + a UserWarning.
+    Read them back with ``tg_inspect(path)["limitations"]``.
 
     The resulting file is still a TG4 container: old TG4 readers ignore the new
     sections; TGAI GO model loading must only use ``weights_only=True`` paths.
@@ -373,6 +462,11 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None):
     if allow_objects is not None and not isinstance(allow_objects, bool):
         raise TypeError("allow_objects must be True/False/None")
     meta = {} if metadata is None else dict(metadata)
+    limitations = list(extra_limitations or [])
+    if strict and limitations:
+        raise TypeError("tg_save(strict=True): 调用方已声明 %d 处 limitations（%s）；"
+                        "拒绝写出不完全保真的归档。修法：改用可无损表示的 dtype，或关闭 strict 并读取 ARC.limitations"
+                        % (len(limitations), _fmt_limitations(limitations)))
     if allow_objects is True:
         mode, pkl = "pickle", pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
         arc = {"kind": "tg_archive", "schema": 1, "mode": mode,
@@ -380,17 +474,41 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None):
                "python": sys.version.split()[0], "pickle_protocol": pickle.HIGHEST_PROTOCOL}
         extras = [(tg4.SEC_PICKLE, pkl)]
     else:
+        own_lims = []
         try:
-            manifest, blob = _encode_safe(obj)
-        except TypeError:
+            manifest, blob = _encode_safe(obj, limitations=own_lims)
+        except TypeError as exc:
             if allow_objects is False:
                 raise
+            if strict:
+                raise TypeError(
+                    "tg_save(strict=True): 对象无法经 safe OBJ 编码（%s）；拒绝自动降级为 PKL。"
+                    "修法：改用 tensor/ndarray/基础容器/标量，或显式传 allow_objects=True"
+                    % (exc,)) from exc
+            warnings.warn(
+                "tg_save: 对象含 safe OBJ 不支持的类型（%s），已自动降级为 PKL"
+                "（requires_objects=True，需 tg_load(..., allow_objects=True) 才能读取）。"
+                "传 strict=True 可禁止自动降级，传 allow_objects=False 可显式报错"
+                % (exc,), UserWarning, stacklevel=2)
             pkl = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
             arc = {"kind": "tg_archive", "schema": 1, "mode": "pickle",
                    "requires_objects": True, "kind_hint": _kind_of(obj), "metadata": meta,
-                   "python": sys.version.split()[0], "pickle_protocol": pickle.HIGHEST_PROTOCOL}
+                   "python": sys.version.split()[0], "pickle_protocol": pickle.HIGHEST_PROTOCOL,
+                   "auto_pickle": True, "fallback_reason": str(exc)[:300]}
             extras = [(tg4.SEC_PICKLE, pkl)]
         else:
+            if own_lims:
+                if strict:
+                    raise TypeError(
+                        "tg_save(strict=True): 检测到 %d 处 dtype 降级（%s）；拒绝静默丢失 "
+                        "dtype 标签。修法：改用可无损表示的 dtype，或 strict=False 并读取 "
+                        "ARC.limitations" % (len(own_lims), _fmt_limitations(own_lims)))
+                warnings.warn(
+                    "tg_save: %d 处 dtype 降级（torch.bfloat16 -> float32；数值精确但 dtype "
+                    "标签丢失）：%s。已写入 ARC.limitations；strict=True 可拒绝"
+                    % (len(own_lims), _fmt_limitations(own_lims)),
+                    UserWarning, stacklevel=2)
+                limitations.extend(own_lims)
             js_bytes = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
             if len(js_bytes) > _MAX_MANIFEST_BYTES:
                 raise ValueError("safe TG manifest 过大：%d > 上限 %d"
@@ -401,17 +519,32 @@ def tg_save(path, obj, *, allow_objects=None, metadata=None, optimizer=None):
             extras = [(tg4.SEC_OBJ, payload)]
     opt_payload = None
     if optimizer is not None:
+        opt_lims = []
         try:
-            _m2, _b2 = _encode_safe(optimizer)
+            _m2, _b2 = _encode_safe(optimizer, limitations=opt_lims, path="$.optimizer")
         except TypeError as exc:
             raise TypeError("tg_save(optimizer=...) 需为 safe 可编码对象"
                             "（dict/ndarray/标量…）：%s" % (exc,))
+        if opt_lims:
+            if strict:
+                raise TypeError(
+                    "tg_save(strict=True): optimizer 含 %d 处 dtype 降级（%s）；拒绝写出。"
+                    "修法：改用可无损 dtype，或关闭 strict 并读取 ARC.limitations"
+                    % (len(opt_lims), _fmt_limitations(opt_lims)))
+            warnings.warn(
+                "tg_save: optimizer 含 %d 处 dtype 降级（torch.bfloat16 -> float32）：%s。"
+                "已写入 ARC.limitations；strict=True 可拒绝"
+                % (len(opt_lims), _fmt_limitations(opt_lims)),
+                UserWarning, stacklevel=2)
+            limitations.extend(opt_lims)
         _js2 = json.dumps(_m2, ensure_ascii=False).encode("utf-8")
         if len(_js2) > _MAX_MANIFEST_BYTES:
             raise ValueError("optimizer manifest 过大：%d > 上限 %d"
                              % (len(_js2), _MAX_MANIFEST_BYTES))
         opt_payload = _OBJ_MAGIC + _HDR.pack(len(_js2)) + _js2 + _b2
         arc["has_optimizer"] = True
+    if limitations:
+        arc["limitations"] = limitations
     if hasattr(path, "write") and hasattr(path, "seek"):
         # torch.save(obj, f) 风格：file-like 直接写（不能 .tmp 原子替换）
         tg4.write_tg4_stream(path, iter(()), _PLACEHOLDER_CFG, arc=arc,
@@ -453,6 +586,10 @@ def tg_inspect(path):
             "has_optimizer": bool(r.has_section(tg4.SEC_OPT)),
             "kind_hint": arc.get("kind_hint") or arc.get("kind"),
             "metadata": arc.get("metadata", {}),
+            "limitations": list(arc.get("limitations") or [])
+                           if isinstance(arc.get("limitations"), list) else [],
+            "auto_pickle": bool(arc.get("auto_pickle", False)),
+            "fallback_reason": arc.get("fallback_reason"),
             "n_tensors": len(r.names()),
             "sections": secs,
         }
@@ -853,7 +990,8 @@ def _write_tg4_obj_stream(path, manifest, arc, plan):
             if pad:
                 f.write(b"\x00" * pad)
                 pos += pad
-            entries.append((typ, 0, pos, len(data), tg4.ALIGN, 0))
+            entries.append((typ, 0, pos, len(data), tg4.ALIGN,
+                            zlib.crc32(data) & 0xffffffff))
             f.write(data)
             pos += len(data)
         pad = (-pos) % tg4.ALIGN
@@ -861,9 +999,13 @@ def _write_tg4_obj_stream(path, manifest, arc, plan):
             f.write(b"\x00" * pad)
             pos += pad
         obj_off = pos
+        obj_crc = 0
         f.write(_OBJ_MAGIC)
+        obj_crc = zlib.crc32(_OBJ_MAGIC, obj_crc)
         f.write(_HDR.pack(len(js)))
+        obj_crc = zlib.crc32(_HDR.pack(len(js)), obj_crc)
         f.write(js)
+        obj_crc = zlib.crc32(js, obj_crc)
         pos += len(_OBJ_MAGIC) + _HDR.size + len(js)
         for _kind, p, data_off, nb in plan:
             if nb == 0:
@@ -876,9 +1018,11 @@ def _write_tg4_obj_stream(path, manifest, arc, plan):
                     if not chunk:
                         raise TGArchiveError("streaming pack: 源文件提前结束 %r" % (p,))
                     f.write(chunk)
+                    obj_crc = zlib.crc32(chunk, obj_crc)
                     left -= len(chunk)
             pos += nb
-        entries.append((tg4.SEC_OBJ, 0, obj_off, pos - obj_off, tg4.ALIGN, 0))
+        entries.append((tg4.SEC_OBJ, 0, obj_off, pos - obj_off, tg4.ALIGN,
+                        obj_crc & 0xffffffff))
         pad = (-pos) % tg4.ALIGN
         if pad:
             f.write(b"\x00" * pad)
@@ -910,6 +1054,7 @@ def tg_unpack_checkpoint_stream(path, out_dir):
     try:
         if not r.has_section(tg4.SEC_OBJ):
             raise TGArchiveError("不是 streamed checkpoint archive（缺 OBJ 段）")
+        r.verify_section(tg4.SEC_OBJ)
         off, ln = r.sections[tg4.SEC_OBJ]
         mv = memoryview(r._m)
         sec = mv[off:off + ln]

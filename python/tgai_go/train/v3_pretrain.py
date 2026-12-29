@@ -1637,12 +1637,12 @@ def eval_val_batches(P, cfg, kinds, cos, sin, batches,
 # 存档 / 续训
 # ═════════════════════════════════════════════════════════════════════════
 def save_run(out_root, step, corpus, P, opt, sched, state_extra=None, extra_meta=None,
-             single_tg=False):
+             single_tg=False, optimizer_half=True):
     """写一个完整 checkpoint（`params/` + `opt/` + `train_state.json` + `meta.json`）。"""
     d = ckpt.checkpoint_dir(out_root, step)
     os.makedirs(d, exist_ok=True)
     npar = save_params(os.path.join(d, "params"), P)
-    save_optimizer(os.path.join(d, "opt"), opt)
+    save_optimizer(os.path.join(d, "opt"), opt, half=bool(optimizer_half))
     st = {
         "schema": SCHEMA,
         "step": int(step),
