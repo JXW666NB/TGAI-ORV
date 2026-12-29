@@ -641,6 +641,35 @@ def tg_load_model(path, *, model=None, strict=True, map_location=None):
 _CKPT_FORMAT = "orv_checkpoint_dir/1"
 
 
+def _safe_out_path(root, rel):
+    """Validate an archive-relative path and return an absolute path under root.
+
+    Rejects absolute paths (POSIX/Windows), drive/UNC prefixes, NUL bytes,
+    empty/'.'/'..' segments, and both '/' and '\\' separators so a malicious
+    checkpoint archive cannot write outside ``out_dir`` (path traversal).
+    """
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+    norm = rel.replace("\\", "/")
+    if os.path.isabs(rel) or os.path.isabs(norm):
+        raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+    # Windows drive-relative ("C:foo") or UNC/POSIX rooted paths
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+    root_abs = os.path.abspath(str(root))
+    p = os.path.abspath(os.path.join(root_abs, *parts))
+    try:
+        common = os.path.commonpath([root_abs, p])
+    except ValueError:
+        raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+    if common != root_abs:
+        raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+    return p
+
+
 def tg_pack_checkpoint(path, ckpt_dir, *, metadata=None):
     """Pack a V3-style checkpoint directory into ONE `.TG` (safe OBJ, no pickle).
 
@@ -693,18 +722,16 @@ def tg_load_checkpoint(path, out_dir=None):
         root = os.path.abspath(out_dir)
         os.makedirs(root, exist_ok=True)
         for rel, arr in obj["arrays"].items():
-            p = os.path.join(root, rel)
-            if os.path.isabs(rel) or ".." in rel.split("/"):
-                raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+            p = _safe_out_path(root, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             np.save(p, arr)
         for rel, v in obj["json"].items():
-            p = os.path.join(root, rel)
+            p = _safe_out_path(root, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w", encoding="utf-8") as f:
                 json.dump(v, f, ensure_ascii=False)
         for rel, b in obj["blobs"].items():
-            p = os.path.join(root, rel)
+            p = _safe_out_path(root, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "wb") as f:
                 f.write(b)
@@ -904,8 +931,7 @@ def tg_unpack_checkpoint_stream(path, out_dir):
         n_arr = 0
         for k_node, v_node in fields["arrays"]["items"]:
             rel = _dec_value(k_node, b"", {}, 0, None)
-            if os.path.isabs(rel) or ".." in rel.split("/"):
-                raise TGArchiveError("checkpoint archive 里有非法路径 %r" % (rel,))
+            p = _safe_out_path(root, rel)
             aoff = int(v_node["off"])
             nb = int(v_node["nbytes"])
             dt = np.dtype(v_node["dtype"])
@@ -914,14 +940,13 @@ def tg_unpack_checkpoint_stream(path, out_dir):
                 raise TGArchiveError("OBJ array out of bounds")
             arr = np.frombuffer(blob, dtype=dt, count=nb // dt.itemsize,
                                 offset=aoff).reshape(shape).copy()
-            p = os.path.join(root, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             np.save(p, arr)
             n_arr += 1
         for k_node, v_node in fields["json"]["items"]:
             rel = _dec_value(k_node, b"", {}, 0, None)
             v = _dec_value(v_node, b"", {}, 0, None)
-            p = os.path.join(root, rel)
+            p = _safe_out_path(root, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w", encoding="utf-8") as f:
                 json.dump(v, f, ensure_ascii=False)
@@ -929,7 +954,7 @@ def tg_unpack_checkpoint_stream(path, out_dir):
         for k_node, v_node in fields["blobs"]["items"]:
             rel = _dec_value(k_node, b"", {}, 0, None)
             bs = _dec_value(v_node, b"", {}, 0, None)
-            p = os.path.join(root, rel)
+            p = _safe_out_path(root, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "wb") as f:
                 f.write(bs)
