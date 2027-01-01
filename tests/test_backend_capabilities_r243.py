@@ -82,7 +82,9 @@ def test_report_exposes_capabilities():
     r = backend.report(numpy_ref.make())
     assert "capabilities" in r
     assert r["capabilities"]["native_kernels"] is False
-    assert r["trainable_dense"] is False
+    # R252: numpy_ref 已补齐 core 54/54 + fallback 8/8 → dense 可训练为 True（此前为 False）。
+    # 注意能力键仍全是 False：core 里有 ensure_attn_nop 不等于有设备融合核（CAPABILITIES 显式收紧）。
+    assert r["trainable_dense"] is True
 
 
 def test_native_ready_gated_by_capability(monkeypatch):

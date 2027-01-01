@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-"""后端接口与工厂（P0 后端抽象）。
+"""训练后端：接口契约、登记表与探测（P0 后端抽象，唯一权威入口）。
+
+本文件是「后端」这件事的唯一定义处，分三段（不设第二入口 / 过渡层）：
+
+1. **契约**：`GROUPS`（按组列出的方法名）、能力位 `EXTENSION_CAPABILITIES` /
+   `CAPABILITY_PROBES`、`report()` / `missing()` / `capabilities()`；
+2. **登记表与实例发现**：内置工厂表 `BUILTIN_BACKENDS`、登记表 `_REGISTRY`、
+   实例缓存、活动后端、`register / available / selected_name / get / resolve / reset`；
+3. **探测**：`probe()` 按 `PREFERRED` 顺序试构造 + 体检，不抛异常、不改活动后端。
 
 ## 为什么要这一层
 
@@ -10,8 +18,10 @@
 
 ```python
 from tgai_go.train import backend
-rt = backend.get()          # 默认按 TG_BACKEND / 自动选择
-backend.register("vulkan", make_vulkan)   # 新后端从这里登记
+rt = backend.get()                        # 默认按 TG_BACKEND / 自动选择
+backend.register("rocm", make_rocm)       # 新后端从这里登记
+backend.probe(["rocm", "numpy_ref"])      # 探测：不抛异常、不改活动后端
+print(backend.report(rt))                 # 体检：缺哪些方法 / 能力表
 ```
 
 `tgai_go.train._cuda()` 也走这里，所以**现有 79 个调用点一个都不用改**。
@@ -19,9 +29,15 @@ backend.register("vulkan", make_vulkan)   # 新后端从这里登记
 ## 接口到底有多少？
 
 不是 179 个。实测（从 `__init__.py` 里 `rt.xxx(` 的全部调用点提取）训练路径只用到 **79 个**，
-其中 11 个是 MoE 专用。做最小可用后端（dense 模型、不用 MoE/融合核）只需 **45 个**。
+其中 17 个是 MoE 专用（可选）。分组见 `GROUPS`；`core_methods()` 是 dense 模型训练的
+最小必做集合（54 个），`fallback_methods()`（8 个）是融合核、可回退。
 
-分组见下面的 `GROUPS`。新后端按组实现，`missing(inst)` 会告诉你还差哪些。
+## 新增内置后端
+
+在 `BUILTIN_BACKENDS` 加一行「名字 → 工厂」。工厂**懒构造**，自己抛出的异常就是
+「该后端在当前环境不可用」的真相（`get()` / `probe()` 都原样利用它）。
+设备后端（ROCm / MUSA / 昇腾 / 寒武纪 / 沐曦）的真实驱动初始化、内核编译与可用性
+一律属于 [NEEDS_HARDWARE_CHECK]：没有真机验证前，代码与文档都不得声称可用。
 
 ## 语义契约（每条都必须一致，否则数值对不上）
 
@@ -34,10 +50,11 @@ backend.register("vulkan", make_vulkan)   # 新后端从这里登记
 """
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 
-# ---- 接口清单（按组，便于新后端逐组实现）------------------------------------
+# ---- 1. 契约：接口清单 / 能力位 / 体检 --------------------------------------
 
 GROUPS = {
     "内存/拷贝": [
@@ -93,7 +110,7 @@ GROUPS = {
 
 OPTIONAL_GROUPS = ("MoE（可选）",)
 
-#: 「融合核」这组是**可选**的：新后端可以先不实现，由 Python 组合的等价路径顶上。
+#: 「融合核」这组是**可回退**的：新后端可以先不实现，由 Python 组合的等价路径顶上。
 #: 这样接 Vulkan/ROCm 的门槛从 79 个方法降到「核心组」那些。
 FALLBACK_GROUPS = ("融合核（可回退）",)
 
@@ -129,10 +146,19 @@ CAPABILITY_PROBES = {
 
 
 def capabilities(inst):
-    """返回实例的扩展能力表 {能力名: bool}；只做属性探测，不初始化设备/不编译内核。"""
+    """返回实例的扩展能力表 {能力名: bool}；只做属性探测，不初始化设备/不编译内核。
+
+    若实例提供 ``CAPABILITIES`` 字典（如参考后端的 ``{"native_attention": False}``），
+    其中的 ``False`` 可把属性探测到的能力**收紧**为 False —— 仅用于「方法存在但只是参考/
+    无操作实现，不是设备融合核」的诚实声明；不能把属性探测不到的能力谎报为 True。
+    """
+    declared = getattr(inst, "CAPABILITIES", None) or {}
     out = {}
     for name, attrs in CAPABILITY_PROBES.items():
-        out[name] = all(callable(getattr(inst, a, None)) for a in attrs)
+        ok = all(callable(getattr(inst, a, None)) for a in attrs)
+        if ok and isinstance(declared, dict) and declared.get(name) is False:
+            ok = False
+        out[name] = ok
     return out
 
 
@@ -216,27 +242,40 @@ def missing(inst, include_optional: bool = False):
     return [m for m in required_methods(include_optional) if not callable(getattr(inst, m, None))]
 
 
-# ---- 工厂 ---------------------------------------------------------------
+# ---- 2. 登记表与实例发现 ----------------------------------------------------
+#
+# 状态就这三份，都在本模块：_REGISTRY（登记表）/ _CACHE（实例缓存）/ _ACTIVE（活动后端）。
 
 _REGISTRY = {}          # name -> factory() -> 实例
 _CACHE = {}             # name -> 实例
 _ACTIVE = None          # 当前实例
 _ACTIVE_NAME = None
-_TOKEN = 0              # 每次 register/reset 自增，供热路径做廉价失效判断
+_TOKEN = 0              # register/reset 自增，供热路径做廉价失效判断
 
-#: 推荐实现顺序（覆盖面优先）
-PREFERRED = ("cuda", "rocm", "vulkan", "cpu")
+#: 推荐实现顺序（覆盖面优先）。`probe()` 默认按此顺序。
+PREFERRED = ("cuda", "rocm", "vulkan", "numpy_ref", "cpu")
 
 
 def _cuda_factory():
-    """默认后端：延迟导入 cuda.py，避开包属性名冲突。"""
-    import importlib
+    """NVIDIA 后端：懒导入 `tgai_go.train.cuda`（避开包属性名冲突）。"""
     pkg = sys.modules["tgai_go.train"]
     saved = pkg.__dict__.get("cuda")
     mod = importlib.import_module("tgai_go.train.cuda")
     if saved is not None and saved is not mod:
         pkg.__dict__["cuda"] = saved
     return mod.runtime()
+
+
+def _numpy_ref_factory():
+    """参考后端（CPU / NumPy）。无设备依赖，也是新后端的对照模板。"""
+    return importlib.import_module("tgai_go.train.backends.numpy_ref").make()
+
+
+#: 内置后端名 → 工厂。新增内置后端改这张表；外部接入用 register(name, factory)。
+BUILTIN_BACKENDS = {
+    "cuda": _cuda_factory,
+    "numpy_ref": _numpy_ref_factory,
+}
 
 
 def cache_token():
@@ -261,7 +300,11 @@ def available():
     return sorted(_REGISTRY)
 
 
-def _want_name(name=None):
+def selected_name(name=None):
+    """返回 ``get()`` 将要使用的后端名（不构造实例）。
+
+    语义：``TG_BACKEND`` > 当前已激活后端 > ``"cuda"``。
+    """
     if name:
         return str(name).strip().lower()
     env = os.environ.get("TG_BACKEND", "").strip().lower()
@@ -270,35 +313,56 @@ def _want_name(name=None):
     return _ACTIVE_NAME or "cuda"
 
 
-def selected_name(name=None):
-    """返回 ``get()`` 将要使用的后端名（不构造实例）。
+def active_name():
+    return _ACTIVE_NAME
 
-    语义与 ``get()`` 完全一致：``TG_BACKEND`` > 当前已激活后端 > ``"cuda"``。
-    供 ``ops_provider`` 等需要“当前活动后端名”的调用方复用，避免规则分叉。
+
+def factory_for(name):
+    """登记表或内置表里的工厂；都没有返回 None。"""
+    nm = str(name).strip().lower()
+    return _REGISTRY.get(nm) or BUILTIN_BACKENDS.get(nm)
+
+
+def instantiate(name):
+    """取实例（缓存优先，否则用工厂构造并缓存）。**不改变活动后端**。
+
+    未登记且不在内置表 → KeyError；工厂抛的异常原样抛出（就是「不可用」的真相）。
     """
-    return _want_name(name)
+    nm = str(name).strip().lower()
+    inst = _CACHE.get(nm)
+    if inst is not None:
+        return inst
+    fac = factory_for(nm)
+    if fac is None:
+        raise KeyError(nm)
+    inst = fac()
+    _CACHE[nm] = inst
+    return inst
 
 
-def get(name=None, *, check=True):
-    """取后端实例（带缓存）。name 为空时按 TG_BACKEND → 当前 → cuda。"""
+def resolve(name):
+    """取实例并设为活动后端；内置后端在未登记时于此处懒注册。"""
     global _ACTIVE, _ACTIVE_NAME
-    want = _want_name(name)
-    if want in _CACHE:
-        _ACTIVE, _ACTIVE_NAME = _CACHE[want], want
-        return _ACTIVE
+    want = str(name).strip().lower()
     if want not in _REGISTRY:
-        if want == "cuda":
-            register("cuda", _cuda_factory)
-        else:
+        fac = BUILTIN_BACKENDS.get(want)
+        if fac is None:
             raise NotImplementedError(
                 "后端 %r 尚未登记。已登记：%s。\n"
                 "修法："
                 "要接新后端：tgai_go.train.backend.register(%r, factory)，"
                 "接口清单见 backend.required_methods()。" % (
                     want, ", ".join(available()) or "(空)", want))
-    inst = _REGISTRY[want]()          # 这里的异常就是"后端不可用"的真相
-    _CACHE[want] = inst
+        register(want, fac)
+    inst = instantiate(want)
     _ACTIVE, _ACTIVE_NAME = inst, want
+    return inst
+
+
+def get(name=None, *, check=True):
+    """取后端实例（带缓存）。name 为空时按 TG_BACKEND → 当前 → cuda。"""
+    want = selected_name(name)
+    inst = resolve(want)
     if check:
         lack = missing(inst)
         if lack:
@@ -309,20 +373,44 @@ def get(name=None, *, check=True):
     return inst
 
 
-def active_name():
-    return _ACTIVE_NAME
-
-
 def reset(name=None):
     """清缓存（测试用；也用于切换后端后强制重建实例）。"""
-    global _ACTIVE, _ACTIVE_NAME
-    global _TOKEN
+    global _ACTIVE, _ACTIVE_NAME, _TOKEN
     _CACHE.clear()
     _ACTIVE, _ACTIVE_NAME = None, (str(name).strip().lower() if name else None)
     _TOKEN += 1
 
 
-register("cuda", _cuda_factory)
+# ---- 3. 探测 ----------------------------------------------------------------
+
+
+def probe(names=None):
+    """按 ``PREFERRED`` 顺序探测后端；返回 ``[{"name","ok","trainable_dense","missing_core","error"}]``。
+
+    * 不抛异常：工厂抛出的异常就是「后端不可用」的真相，进该项的 ``error``；
+    * 不改变活动后端：只构造/缓存实例，不写 ``_ACTIVE``；
+    * 只做构造 + ``report()`` 体检，不调用任何算子 —— 数值与性能须在目标设备另验，
+      设备相关路径一律 ``[NEEDS_HARDWARE_CHECK]``。
+    """
+    order = list(PREFERRED) if names is None else [str(n).strip().lower() for n in names]
+    out = []
+    for nm in order:
+        if factory_for(nm) is None:
+            out.append({"name": nm, "ok": False, "trainable_dense": False,
+                        "missing_core": [], "error": "后端未登记（不在 _REGISTRY 也不在内置后端表）"})
+            continue
+        try:
+            rep = report(instantiate(nm))
+            out.append({"name": nm, "ok": True, "trainable_dense": bool(rep["trainable_dense"]),
+                        "missing_core": list(rep["missing_core"]), "error": None})
+        except Exception as exc:      # noqa: BLE001 —— 探测把不可用原因收进结果
+            out.append({"name": nm, "ok": False, "trainable_dense": False,
+                        "missing_core": [], "error": "%s: %s" % (type(exc).__name__, exc)})
+    return out
+
+
+for _name, _factory in BUILTIN_BACKENDS.items():
+    register(_name, _factory)
 
 # ---- 扩展算子 provider 分派层（R249）-------------------------------------
 #
