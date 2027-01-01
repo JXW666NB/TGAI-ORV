@@ -11,8 +11,12 @@
 | **可回退 fallback** | 8 | 融合核（silu_mul / fused_rope / attn_mask_softmax）。可先不实现，走组合路径，会慢一些 |
 | **可选 optional** | 17 | MoE 专用。不做 MoE 可以完全不理会 |
 
-实测（2026-10-30）：`python tools/backend_port.py numpy_ref` → 核心 **36/54**
-（剩下的都是计算密集项：rmsnorm/attention/embedding/ce/adamw）。
+实测（R252）：`backend.report(numpy_ref.make())` → 核心 **54/54**、fallback **8/8**、可选 MoE **0/17**、
+`trainable_dense=True`（R252 前是 36/54；optional 留给 MoE 后端）。
+
+`python/tgai_go/train/backend.py` 是后端这件事的唯一出处，一段文件三件事：契约（`GROUPS` /
+能力位 / `report` / `missing`）、登记与发现（内置工厂表 `BUILTIN_BACKENDS` / 登记表 / 缓存 /
+活动后端）、探测（`backend.probe([...])`：不抛异常、不改活动后端，只做构造 + 体检）。
 
 ## 1.1 扩展能力（R243 起，不在 79 个旧方法内）
 
@@ -33,6 +37,11 @@ r = backend.report(inst)             # 含 r["capabilities"] 能力表
 backend.supports(inst, "native_kernels")
 backend.require_capability(inst, "native_kernels", what="native_kernels.unary")  # 不支持 → 清晰 RuntimeError
 ```
+
+R252：参考后端 `numpy_ref` 因为 core 54/54 需要 `ensure_attn_nop` 可调用，但它**没有设备内核**，
+所以用类属性 `CAPABILITIES = {"native_attention": False, ...}` 把能力显式收紧为 False
+（`backend.capabilities()` 只允许把属性探测到的能力**收紧**为 False，不能把没有的能力谎报为 True）。
+新后端同理：设备路径没真机验证前，不得声明能力为 True。
 
 `native_kernels.native_ready()` 已接入该闸门（例如 `TG_BACKEND=numpy_ref` 下为 False，不会假装 CUDA 内核可用）。
 R249 起 `native_kernels` 的 23 个公开入口已登记为 cuda 后端的 provider，扩展算子经 `ops_provider` 按
@@ -233,7 +242,7 @@ backend.register("vulkan", make)
 然后：
 
 ```bash
-python tools/backend_port.py my_backend:make --verbose   # 看还差什么
+python -c "from tgai_go.train import backend; print(backend.probe(['numpy_ref']))"  # 内置后端可直接探测；新后端先 register 再 probe
 TG_BACKEND=vulkan python -m tgai_go.train.doctor         # 算子级自检
 TG_BACKEND=vulkan python tools/accept.py --quick         # 端到端验收
 ```
@@ -247,8 +256,8 @@ TG_BACKEND=vulkan python tools/accept.py --quick         # 端到端验收
 * `read_scalar` 只能读 size==1 的缓冲；
 * 反向算子的梯度布局与前向输出一致。
 
-**参考实现**：`python/tgai_go/train/backends/numpy_ref.py`
-（36/54 核心方法，纯 numpy，语义已用测试对齐 —— 照抄结构换掉底层调用即可）。
+**参考实现**：`python/tgai_go/train/backends/numpy_ref/`（包，按组一模块）
+（R252：core 54/54 + fallback 8/8，纯 numpy，语义已用测试对齐 —— 照抄结构换掉底层调用即可）。
 
 ## 4. 各后端的具体差异
 
@@ -280,13 +289,13 @@ Vulkan 没有 cuBLAS/NVRTC，**一切都要自己来**：
 | 现状 | 仓库里 `shaders/` 只有矩阵乘的骨架 ⇒ **从核心 54 个方法起步，先跑通 dense 前向，再谈融合核** |
 
 **建议顺序**：Vulkan 先只做「核心里的 GEMM + 逐元素 + 归约 + softmax」，
-用 `TG_BACKEND=vulkan python tools/backend_port.py` 看进度，能把 `accept.py` 的形状矩阵跑绿再往下做。
+用 `backend.probe(["vulkan"])` / `backend.report(inst)` 看进度，能把 `accept.py` 的形状矩阵跑绿再往下做。
 
 ## 5. 验收标准（新后端要过这几关）
 
 | 关卡 | 命令 | 判据 |
 | --- | --- | --- |
-| 接口齐 | `python tools/backend_port.py <spec>` | 核心方法 54/54 |
+| 接口齐 | `backend.report(inst)` / `backend.probe([name])` | 核心方法 54/54（`trainable_dense=True`）|
 | 算子数值 | `TG_BACKEND=x python -m tgai_go.train.doctor` | 12/12 PASS |
 | 端到端 | `TG_BACKEND=x python tools/accept.py --quick` | 6/6 PASS |
 | 与 CUDA 对比 | 同输入跑 `tools/profile_step.py --gpu` | 每步 relerr ≤1e-5 |
@@ -300,33 +309,28 @@ Vulkan 没有 cuBLAS/NVRTC，**一切都要自己来**：
 
 ---
 
-## 参考后端（`backends/numpy_ref.py`）到底实现了多少
+## 参考后端（`backends/numpy_ref/`）的覆盖度（R252 实测）
 
-实测（2026-10-31，`python -m pytest tests/test_backend_coverage.py`）：
+`python -c "from tgai_go.train import backend; from tgai_go.train.backends import numpy_ref; r = backend.report(numpy_ref.make()); print(r['core'], r['fallback'], r['optional'], r['trainable_dense'])"`
+→ `(54, 54) (8, 8) (0, 17) True`
 
-| 组 | 已实现/总数 | 说明 |
+| 组 | 已实现/总数 | 模块 |
 | --- | --- | --- |
-| 形状/布局 | **5/5** | 完整示范 |
-| 归约 | **4/4** | 完整示范 |
-| GEMM | **9/9** | 完整示范 |
-| 逐元素 | **10/10** | 完整示范 |
-| 归一化 | 0/2 | 模板未实现（CUDA 侧有） |
-| 注意力 | 1/7 | 只有 softmax 前向 |
-| 融合核（可回退） | 0/8 | 模板未实现 |
-| 嵌入/损失 | 0/6 | 模板未实现 |
-| 优化器 | 0/2 | 模板未实现 |
-| MoE（可选） | 0/17 | 模板未实现 |
-| 内部/调试 | 0/2 | — |
-| **合计** | **36/79** | 与本文开头的「核心 36/54」一致 |
+| 内存/拷贝 | 7/7 | `memory.py` |
+| 形状/布局 | 5/5 | `memory.py` |
+| 归约 | 4/4 | `memory.py` |
+| GEMM | 9/9 | `linalg.py` |
+| 逐元素 | 10/10 | `elementwise.py` |
+| 归一化 | 2/2 | `norm.py` |
+| 注意力 | 7/7 | `attention.py` |
+| 融合核（可回退） | 8/8 | `fusion.py` |
+| 嵌入/损失 | 6/6 | `embed_loss.py` |
+| 优化器 | 2/2 | `optim.py` |
+| 内部/调试 | 2/2 | `introspect.py` |
+| MoE（可选） | 0/17 | 未做（本 PR 不碰 MoE） |
+| **合计** | **62/79**（core 54/54 + fallback 8/8） | 守护测试 `tests/test_backend_numpy_ref_dense_r252.py` |
 
-**怎么读这张表**：`numpy_ref` 是**接口模板**，不是产品后端 ——
-它把"接口长什么样、数值该怎么算"用 numpy 写清楚，方便接新后端时对照。
-所以上表缺的部分是**预期行为**，不是 bug；真正要在 CPU 上训练，需要把缺失的组补齐。
-
-`tests/test_backend_coverage.py` 守的是**不倒退**：
-* 已实现的算子数不得少于文档里的数字；
-* 四个 100% 的组（形状/归约/GEMM/逐元素）掉一个就红；
-* 基础组里出现新缺失会被点名。
-
-> 这条测试**故意不写成"必须 79/79"** —— 那只会逼人写一堆没人用的模板，
-> 或者干脆改测试数字蒙过去。
+**怎么读这张表**：`numpy_ref` 是接口模板，不是产品后端 —— 它用 numpy 把「接口长什么样、数值该怎么算」
+写清楚；参考实现用 float64 中间量，对拍按 rtol/atol 断言（不是逐位复刻 CUDA 内核的舍入顺序）。
+设备端内核（hipRTC / MFMA / 显存分配）属于 [NEEDS_HARDWARE_CHECK]，文档与代码均不声称可用。
+`optional` 的 17 个 MoE 方法未实现：`trainable_dense=True` 只覆盖 dense 模型。
